@@ -453,16 +453,18 @@ pub(crate) fn stamp_capture_artifacts(mask: &mut [u16], w: u32, h: u32, p: &Capt
     }
 
     // Punch hole + rim.
-    let hr = p.hole_radius as i32;
-    let hrr = p.hole_radius as f32 + 2.0;
-    for oy in -(hr + 2)..=(hr + 2) {
-        for ox in -(hr + 2)..=(hr + 2) {
-            if ((ox * ox + oy * oy) as f32).sqrt() <= hrr {
-                set(
-                    p.hole_x as i32 + ox,
-                    p.hole_y as i32 + oy,
-                    artifact_bits::HOLE,
-                );
+    if p.hole_radius > 0 {
+        let hr = p.hole_radius as i32;
+        let hrr = p.hole_radius as f32 + 2.0;
+        for oy in -(hr + 2)..=(hr + 2) {
+            for ox in -(hr + 2)..=(hr + 2) {
+                if ((ox * ox + oy * oy) as f32).sqrt() <= hrr {
+                    set(
+                        p.hole_x as i32 + ox,
+                        p.hole_y as i32 + oy,
+                        artifact_bits::HOLE,
+                    );
+                }
             }
         }
     }

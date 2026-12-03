@@ -361,13 +361,13 @@ pub(crate) struct PhoneShadowParams {
 
 impl PhoneShadowParams {
     pub(crate) fn sample(rng: &mut ChaCha8Rng, s: f32, enabled: bool) -> Self {
-        if !enabled || s <= 0.05 || rng.gen::<f32>() >= 0.42 {
+        if !enabled || s <= 0.05 || rng.gen::<f32>() >= 0.30 {
             return Self::default();
         }
         let angle_deg = rng.gen_range(-22.0..22.0f32);
         let rad = angle_deg.to_radians();
         Self {
-            strength: s * rng.gen_range(0.18..0.42),
+            strength: s * rng.gen_range(0.10..0.28),
             cx: rng.gen_range(0.25..0.75),
             cy: rng.gen_range(0.68..0.92),
             hw: rng.gen_range(0.11..0.18),
@@ -516,17 +516,14 @@ impl ToneCurveParams {
         if !enabled || s <= 0.05 {
             return Self::default();
         }
+        let wb_temp = s * rng.gen_range(-0.015..0.045);
         Self {
             enabled: true,
-            black_lift: s * rng.gen_range(10.0..24.0),
-            white_ceil: 255.0 - s * rng.gen_range(4.0..16.0),
-            contrast: s * rng.gen_range(0.08..0.26),
-            gamma_ev: s * rng.gen_range(-0.10..0.10),
-            wb_shift: [
-                1.0 + s * rng.gen_range(-0.030..0.040),
-                1.0,
-                1.0 + s * rng.gen_range(-0.040..0.030),
-            ],
+            black_lift: s * rng.gen_range(4.0..12.0),
+            white_ceil: 255.0 - s * rng.gen_range(2.0..8.0),
+            contrast: s * rng.gen_range(0.04..0.14),
+            gamma_ev: s * rng.gen_range(-0.08..0.08),
+            wb_shift: [1.0 + wb_temp, 1.0, 1.0 - wb_temp],
         }
     }
 

@@ -93,6 +93,11 @@ fn off() -> CaptureParams {
 /// ubiquitous Post-it corner artifacts.
 pub const DEFAULT_STICKY_PROB: f32 = 0.05;
 
+/// Default probability of placing a binder punch / staple hole on a photographed
+/// page. Kept realistically rare (`10%`) so punch holes do not stack with fold
+/// creases on most synthetic phone captures.
+pub const DEFAULT_HOLE_PROB: f32 = 0.10;
+
 /// Deterministic fast 2D hash returning a zero-mean value in `[-1.0, 1.0]`.
 #[inline]
 fn sticky_hash(x: u32, y: u32, seed: u64) -> f32 {
@@ -132,11 +137,28 @@ pub fn apply_with_sticky_prob(
     px: f32,
     sticky_prob: f32,
 ) -> CaptureParams {
+    apply_with_probs(buf, w, h, rng, strength, px, sticky_prob, DEFAULT_HOLE_PROB)
+}
+
+/// Like [`apply`], with explicit `sticky_prob` and `hole_prob` in `[0.0, 1.0]`
+/// controlling how often a corner sticky note or binder punch hole is placed.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_with_probs(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+    px: f32,
+    sticky_prob: f32,
+    hole_prob: f32,
+) -> CaptureParams {
     let s = strength.clamp(0.0, 1.0);
     if s <= 0.0 || w < 8 || h < 8 || buf.len() < w as usize * h as usize * 3 {
         return off();
     }
     let sticky_prob = sticky_prob.clamp(0.0, 1.0);
+    let hole_prob = hole_prob.clamp(0.0, 1.0);
     let base = w.min(h) as f32;
     let band = (w as f32 * 0.10) as u32;
     let vband = (h as f32 * 0.10) as u32;
@@ -175,6 +197,7 @@ pub fn apply_with_sticky_prob(
             ru(rng, h.saturating_sub(hm + hr + 3), h.saturating_sub(hm), h),
         ),
     };
+    let hole_roll: f32 = rng.gen();
     let sticky_roll: f32 = rng.gen();
     let sticky_size_frac: f32 = rng.gen_range(0.08..0.16);
     let mut p = CaptureParams {
@@ -196,7 +219,11 @@ pub fn apply_with_sticky_prob(
         residue_rects: Vec::new(),
         hole_x: hx,
         hole_y: hy,
-        hole_radius: hr,
+        hole_radius: if hole_prob > 0.0 && hole_roll < hole_prob {
+            hr
+        } else {
+            0
+        },
         sticky_corner: rng.gen_range(0..4u8),
         sticky_size: if sticky_prob > 0.0 && sticky_roll < sticky_prob {
             (base * sticky_size_frac).clamp(4.0, base) as u32
@@ -206,7 +233,7 @@ pub fn apply_with_sticky_prob(
         sticky_tone: rng.gen_range(0..4u8),
         exposure_lift: rng.gen_range(-1.0..1.0) * 15.0 * s,
         exposure_compress: 1.0 - rng.gen_range(0.0..0.12) * s,
-        banding_amplitude: rng.gen_range(1.5..4.0) * s,
+        banding_amplitude: rng.gen_range(0.8..2.4) * s,
         banding_period: rng
             .gen_range((3.0 * px).round().max(2.0) as u32..(7.0 * px).round().max(3.0) as u32),
         tape_serrated: true,
@@ -419,22 +446,24 @@ pub fn apply_with_sticky_prob(
         }
     }
     // Staple/punch hole: dark circle with a light rim, margin-safe.
-    let hrr = p.hole_radius as f32;
-    for oy in -(p.hole_radius as i32 + 2)..=p.hole_radius as i32 + 2 {
-        for ox in -(p.hole_radius as i32 + 2)..=p.hole_radius as i32 + 2 {
-            let d = ((ox * ox + oy * oy) as f32).sqrt();
-            let (px, py) = (p.hole_x as i32 + ox, p.hole_y as i32 + oy);
-            if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
-                continue;
-            }
-            let i = (py as u32 * w + px as u32) as usize * 3;
-            if d <= hrr {
-                for c in 0..3 {
-                    buf[i + c] = 25.0 + buf[i + c] * 0.1;
+    if p.hole_radius > 0 {
+        let hrr = p.hole_radius as f32;
+        for oy in -(p.hole_radius as i32 + 2)..=p.hole_radius as i32 + 2 {
+            for ox in -(p.hole_radius as i32 + 2)..=p.hole_radius as i32 + 2 {
+                let d = ((ox * ox + oy * oy) as f32).sqrt();
+                let (px, py) = (p.hole_x as i32 + ox, p.hole_y as i32 + oy);
+                if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
+                    continue;
                 }
-            } else if d <= hrr + 2.0 {
-                for c in 0..3 {
-                    buf[i + c] = (buf[i + c] + 40.0).clamp(0.0, 255.0);
+                let i = (py as u32 * w + px as u32) as usize * 3;
+                if d <= hrr {
+                    for c in 0..3 {
+                        buf[i + c] = 25.0 + buf[i + c] * 0.1;
+                    }
+                } else if d <= hrr + 2.0 {
+                    for c in 0..3 {
+                        buf[i + c] = (buf[i + c] + 40.0).clamp(0.0, 255.0);
+                    }
                 }
             }
         }
@@ -618,7 +647,7 @@ mod tests {
         for r in &p.residue_rects {
             assert!(r[0] + r[2] <= w && r[1] + r[3] <= h);
         }
-        assert!(p.hole_x < w && p.hole_y < h && p.hole_radius >= 3);
+        assert!(p.hole_x < w && p.hole_y < h && (p.hole_radius == 0 || p.hole_radius >= 3));
         assert!(
             (p.sticky_size == 0 || (p.sticky_size >= 4 && p.sticky_size <= w.min(h)))
                 && p.sticky_tone < 4
@@ -658,6 +687,36 @@ mod tests {
             let mut rng2 = ChaCha8Rng::seed_from_u64(seed + 500);
             let p_on = apply_with_sticky_prob(&mut buf2, w, h, &mut rng2, 0.7, 1.0, 1.0);
             assert!(p_on.sticky_size >= 4);
+        }
+    }
+
+    #[test]
+    fn hole_punch_default_rate_is_rare_and_override_works() {
+        let (w, h) = (64, 64);
+        let mut hits = 0usize;
+        for seed in 0..400u64 {
+            let mut buf = synth(w, h);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed + 20_000);
+            let p = apply(&mut buf, w, h, &mut rng, 0.7, 1.0);
+            if p.hole_radius > 0 {
+                hits += 1;
+            }
+        }
+        assert!(
+            hits >= 15 && hits <= 68,
+            "expected rare hole punches (~10%, 15..=68 / 400), got {hits}/400"
+        );
+
+        for seed in 0..20u64 {
+            let mut buf = synth(w, h);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed + 700);
+            let p_off = apply_with_probs(&mut buf, w, h, &mut rng, 0.7, 1.0, 0.0, 0.0);
+            assert_eq!(p_off.hole_radius, 0);
+
+            let mut buf2 = synth(w, h);
+            let mut rng2 = ChaCha8Rng::seed_from_u64(seed + 700);
+            let p_on = apply_with_probs(&mut buf2, w, h, &mut rng2, 0.7, 1.0, 0.0, 1.0);
+            assert!(p_on.hole_radius >= 3);
         }
     }
 

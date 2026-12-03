@@ -802,7 +802,7 @@ fn degrade_image_inner(
         (0.0f32, 0.0f32, [0.0f32; 3])
     } else {
         (
-            s * rng.gen_range(2.0..5.0) * rescale_k,
+            s * rng.gen_range(1.2..3.2) * rescale_k,
             s * rng.gen_range(0.0005..0.002),
             [
                 rng.gen_range(2.0..7.0) * s,
@@ -1957,7 +1957,7 @@ fn degrade_image_inner(
 
     // Paper-fold creases: dihedral bevel + organic wobble + ink-flake cracking.
     let mut fold_creases: Vec<[f32; 3]> = Vec::new();
-    let n_crease = if rng.gen::<f32>() < s * 0.5 {
+    let n_crease = if rng.gen::<f32>() < s * 0.40 {
         rng.gen_range(1..=2)
     } else {
         0
@@ -2113,14 +2113,14 @@ fn degrade_image_inner(
     };
     let focus_y = rng.gen_range(0.25..0.75);
     let focus_h = rng.gen_range(0.10..0.35);
-    let tilt_sigma = s * rng.gen_range(1.0..3.0) * rescale_k;
-    let blur_sigma = s * rng.gen_range(0.5..2.4) * rescale_k;
+    let tilt_sigma = s * rng.gen_range(0.55..1.75) * rescale_k;
+    let blur_sigma = s * rng.gen_range(0.25..1.35) * rescale_k;
     let (ca_optical_center, ca_cubic_weight, field_curvature) =
         if cfg.realism.enable_radial_optics && s > 0.05 {
             (
                 [rng.gen_range(0.44..0.56f32), rng.gen_range(0.44..0.56f32)],
                 0.75f32,
-                s * rng.gen_range(0.25..0.60),
+                s * rng.gen_range(0.15..0.38),
             )
         } else {
             ([0.5, 0.5], 0.0, 0.0)
@@ -2183,13 +2183,13 @@ fn degrade_image_inner(
     let gx = rng.gen_range(0.0..wf);
     let gy = rng.gen_range(0.0..hf);
     let glare_radius = wf.min(hf) * rng.gen_range(0.2..0.6);
-    let glare_alpha = s * rng.gen_range(0.25..0.60);
+    let glare_alpha = s * rng.gen_range(0.08..0.26);
     let shadow_angle_deg: f32 = rng.gen_range(0.0..360.0);
-    let shadow_strength = s * rng.gen_range(0.15..0.45);
-    let vignette_strength = s * rng.gen_range(0.05..0.25);
+    let shadow_strength = s * rng.gen_range(0.08..0.28);
+    let vignette_strength = s * rng.gen_range(0.03..0.15);
     let awb_angle_deg: f32 = rng.gen_range(0.0..360.0);
     let awb_warm_cool_strength = if cfg.realism.enable_awb && s > 0.05 {
-        s * rng.gen_range(0.18..0.55)
+        s * rng.gen_range(0.10..0.30)
     } else {
         0.0
     };
@@ -2322,7 +2322,7 @@ fn degrade_image_inner(
     tick!("usm");
 
     // --- 6. sensor noise (Poisson-Gaussian + 1/4-res chroma blotch) + 6b. capture downscale ---
-    let noise_sampled = s * rng.gen_range(3.0..14.0) * rescale_k;
+    let noise_sampled = s * rng.gen_range(1.8..8.5) * rescale_k;
     let noise_sigma = if toggles.skip_noise {
         0.0
     } else {
