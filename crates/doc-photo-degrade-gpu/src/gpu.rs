@@ -143,12 +143,11 @@ pub fn make_pipeline(device: &wgpu::Device, label: &str, source: &str) -> wgpu::
     })
 }
 
-/// Run a same-size pointwise kernel: upload src, dispatch, download.
-/// Shared by paper/noise/lighting/motion (resample keeps its own path
-/// because its dims can change).
+/// Fallible same-size pointwise kernel: validates dimensions and device
+/// buffer limits before uploading `src_host`, dispatching, and downloading.
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
-pub fn run_pointwise(
+pub fn try_run_pointwise(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     pipeline: &wgpu::ComputePipeline,
@@ -157,9 +156,24 @@ pub fn run_pointwise(
     w: u32,
     h: u32,
     prm: &[f32],
-) -> Vec<f32> {
+) -> Result<Vec<f32>, String> {
     use wgpu::util::DeviceExt;
-    let n = (w * h * 3) as usize;
+    let (elems, bytes) = GpuContext::checked_rgb_f32_bytes(w, h)?;
+    let limits = device.limits();
+    let max_binding = limits.max_storage_buffer_binding_size as u64;
+    let max_buf = limits.max_buffer_size;
+    if bytes > max_binding || bytes > max_buf {
+        return Err(format!(
+            "GPU storage buffer size {bytes} B exceeds device limit (max_storage_buffer_binding_size={max_binding} B, max_buffer_size={max_buf} B) for {tag} {w}x{h}"
+        ));
+    }
+    if src_host.len() != elems {
+        return Err(format!(
+            "{tag} input size mismatch: got {}, expected {} ({w}x{h}x3)",
+            src_host.len(),
+            elems
+        ));
+    }
     let src = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::cast_slice(src_host),
@@ -167,7 +181,7 @@ pub fn run_pointwise(
     });
     let dst = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: (n * std::mem::size_of::<f32>()) as u64,
+        size: bytes,
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST,
@@ -208,7 +222,7 @@ pub fn run_pointwise(
     });
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: (n * std::mem::size_of::<f32>()) as u64,
+        size: bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -219,25 +233,41 @@ pub fn run_pointwise(
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
     }
-    enc.copy_buffer_to_buffer(
-        &dst,
-        0,
-        &staging,
-        0,
-        (n * std::mem::size_of::<f32>()) as u64,
-    );
+    enc.copy_buffer_to_buffer(&dst, 0, &staging, 0, bytes);
     queue.submit(Some(enc.finish()));
     let slice = staging.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     device
         .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll failed");
-    let view = slice.get_mapped_range().expect("map failed");
+        .map_err(|e| format!("{tag} poll failed: {e:?}"))?;
+    let view = slice
+        .get_mapped_range()
+        .map_err(|e| format!("{tag} map failed: {e:?}"))?;
     let out: &[f32] = bytemuck::cast_slice(&view);
     let result = out.to_vec();
     drop(view);
     staging.unmap();
-    result
+    Ok(result)
+}
+
+/// Run a same-size pointwise kernel: upload src, dispatch, download.
+/// Shared by paper/noise/lighting/motion (resample keeps its own path
+/// because its dims can change). Panics on dimension overflow or device-limit
+/// violations; prefer [`try_run_pointwise`] for fallible callers.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_pointwise(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &wgpu::ComputePipeline,
+    tag: &str,
+    src_host: &[f32],
+    w: u32,
+    h: u32,
+    prm: &[f32],
+) -> Vec<f32> {
+    try_run_pointwise(device, queue, pipeline, tag, src_host, w, h, prm)
+        .expect("run_pointwise failed")
 }
 
 /// Reusable capacity-grown GPU scratch buffers pooled inside [`GpuContext`]
@@ -3066,5 +3096,51 @@ mod tests {
             .try_chain_full(&src, 4, 4, &cfg)
             .expect_err("oversized GPU buffer must return Err");
         assert!(err.contains("exceeds device limit"), "unexpected err: {err}");
+
+        let prm = [0.0f32; 16];
+        let pw_ovf = try_run_pointwise(
+            &ctx.device,
+            &ctx.queue,
+            &ctx.grain_pipeline,
+            "grain",
+            &src,
+            u32::MAX,
+            u32::MAX,
+            &prm,
+        )
+        .expect_err("pointwise overflow must return Err");
+        assert!(pw_ovf.contains("overflow"), "unexpected err: {pw_ovf}");
+
+        let pw_lim = try_run_pointwise(
+            &ctx.device,
+            &ctx.queue,
+            &ctx.grain_pipeline,
+            "grain",
+            &src,
+            65_536,
+            65_536,
+            &prm,
+        )
+        .expect_err("pointwise oversized buffer must return Err");
+        assert!(
+            pw_lim.contains("exceeds device limit"),
+            "unexpected err: {pw_lim}"
+        );
+
+        let pw_len = try_run_pointwise(
+            &ctx.device,
+            &ctx.queue,
+            &ctx.grain_pipeline,
+            "grain",
+            &src[..3],
+            4,
+            4,
+            &prm,
+        )
+        .expect_err("pointwise input len mismatch must return Err");
+        assert!(
+            pw_len.contains("input size mismatch"),
+            "unexpected err: {pw_len}"
+        );
     }
 }

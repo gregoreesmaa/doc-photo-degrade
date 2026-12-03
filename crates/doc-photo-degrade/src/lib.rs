@@ -815,16 +815,18 @@ fn degrade_image_inner(
         let mut ran_gpu_grain = false;
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu {
-            buf = g.grain(
-                &buf,
-                w,
-                h,
-                paper_grain_sigma,
-                gpu_backend::grain_seed32(file_seed),
-                paper_speckle_prob,
-                s,
-                warm,
-            );
+            use doc_photo_degrade_gpu::chain::ChainConfig;
+            let grain_cfg = ChainConfig {
+                grain_sigma: paper_grain_sigma,
+                grain_seed: gpu_backend::grain_seed32(file_seed),
+                grain_speckle_prob: paper_speckle_prob,
+                grain_strength: s,
+                grain_warm: warm,
+                run_grain: true,
+                ..ChainConfig::default()
+            };
+            let (grained, _, _) = g.try_chain(&buf, w, h, &grain_cfg)?;
+            buf = grained;
             ran_gpu_grain = true;
         }
         if !ran_gpu_grain {
