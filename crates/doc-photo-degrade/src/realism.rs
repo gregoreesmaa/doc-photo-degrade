@@ -119,6 +119,8 @@ pub struct RealismConfig {
     pub binding_sliver_stamp_prob: f32,
     /// Explicit WhatsApp/messaging JPEG tail (`q ∈ [40, 70]`) probability (`<= 0.05` cap).
     pub whatsapp_jpeg_tail_prob: f32,
+    /// Probability of placing a corner sticky note in capture handling (default `0.05` for phone, `0.0` for flat scanner).
+    pub sticky_prob: f32,
 }
 
 impl Default for RealismConfig {
@@ -170,6 +172,7 @@ impl RealismConfig {
             viewer_ui_chrome_prob: 0.0,
             binding_sliver_stamp_prob: 0.0,
             whatsapp_jpeg_tail_prob: 0.0,
+            sticky_prob: crate::capture::DEFAULT_STICKY_PROB,
         }
     }
 
@@ -215,6 +218,7 @@ impl RealismConfig {
             viewer_ui_chrome_prob: 0.0,
             binding_sliver_stamp_prob: 0.0,
             whatsapp_jpeg_tail_prob: 0.0,
+            sticky_prob: 0.0,
         }
     }
 
@@ -262,6 +266,7 @@ impl RealismConfig {
             viewer_ui_chrome_prob: 0.0,
             binding_sliver_stamp_prob: 0.0,
             whatsapp_jpeg_tail_prob: 0.0,
+            sticky_prob: crate::capture::DEFAULT_STICKY_PROB,
         }
     }
 

@@ -88,6 +88,24 @@ fn off() -> CaptureParams {
     }
 }
 
+/// Default probability of placing a corner sticky note on a photographed page.
+/// Kept realistically rare (`5%`) so synthetic phone captures do not exhibit
+/// ubiquitous Post-it corner artifacts.
+pub const DEFAULT_STICKY_PROB: f32 = 0.05;
+
+/// Deterministic fast 2D hash returning a zero-mean value in `[-1.0, 1.0]`.
+#[inline]
+fn sticky_hash(x: u32, y: u32, seed: u64) -> f32 {
+    let mut z = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let u = ((z >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
+    u * 2.0 - 1.0
+}
+
 /// `px` is the pixel-scale factor (1.0 = native): the motion-blur radius
 /// and sensor-banding period scale with it; `px = 1.0` is bit-identical to
 /// the legacy sampling. Relative-geometry knobs (tape, holes, fingerprints)
@@ -100,10 +118,25 @@ pub fn apply(
     strength: f32,
     px: f32,
 ) -> CaptureParams {
+    apply_with_sticky_prob(buf, w, h, rng, strength, px, DEFAULT_STICKY_PROB)
+}
+
+/// Like [`apply`], with an explicit `sticky_prob` in `[0.0, 1.0]` controlling
+/// how often a corner sticky note is placed.
+pub fn apply_with_sticky_prob(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+    px: f32,
+    sticky_prob: f32,
+) -> CaptureParams {
     let s = strength.clamp(0.0, 1.0);
     if s <= 0.0 || w < 8 || h < 8 || buf.len() < w as usize * h as usize * 3 {
         return off();
     }
+    let sticky_prob = sticky_prob.clamp(0.0, 1.0);
     let base = w.min(h) as f32;
     let band = (w as f32 * 0.10) as u32;
     let vband = (h as f32 * 0.10) as u32;
@@ -142,6 +175,8 @@ pub fn apply(
             ru(rng, h.saturating_sub(hm + hr + 3), h.saturating_sub(hm), h),
         ),
     };
+    let sticky_roll: f32 = rng.gen();
+    let sticky_size_frac: f32 = rng.gen_range(0.08..0.16);
     let mut p = CaptureParams {
         enabled: true,
         motion_angle_deg: rng.gen_range(0.0..180.0),
@@ -163,8 +198,12 @@ pub fn apply(
         hole_y: hy,
         hole_radius: hr,
         sticky_corner: rng.gen_range(0..4u8),
-        sticky_size: (base * rng.gen_range(0.12..0.22)).clamp(4.0, base) as u32,
-        sticky_tone: rng.gen_range(0..3u8),
+        sticky_size: if sticky_prob > 0.0 && sticky_roll < sticky_prob {
+            (base * sticky_size_frac).clamp(4.0, base) as u32
+        } else {
+            0
+        },
+        sticky_tone: rng.gen_range(0..4u8),
         exposure_lift: rng.gen_range(-1.0..1.0) * 15.0 * s,
         exposure_compress: 1.0 - rng.gen_range(0.0..0.12) * s,
         banding_amplitude: rng.gen_range(1.5..4.0) * s,
@@ -400,26 +439,122 @@ pub fn apply(
             }
         }
     }
-    // Sticky note: opaque pastel square overlapping a corner margin.
-    const PASTEL: [[f32; 3]; 3] = [
-        [255.0, 235.0, 130.0],
-        [255.0, 180.0, 200.0],
-        [190.0, 240.0, 180.0],
+    // Sticky note: muted matte paper square overlapping a corner margin, with
+    // soft directional drop shadow, subtle paper grain, and natural curl shading.
+    const PASTEL: [[f32; 3]; 4] = [
+        [238.0, 226.0, 178.0], // muted pale buff / cream-yellow
+        [228.0, 198.0, 200.0], // muted dusty rose
+        [206.0, 220.0, 198.0], // muted sage
+        [202.0, 214.0, 226.0], // muted pale blue
     ];
-    let col = PASTEL[p.sticky_tone as usize % 3];
     let sz = p.sticky_size.min(w).min(h);
-    let (ox, oy) = match p.sticky_corner % 4 {
-        0 => (0, 0),
-        1 => (w - sz, 0),
-        2 => (0, h - sz),
-        _ => (w - sz, h - sz),
-    };
-    for y in oy..oy + sz {
-        for x in ox..ox + sz {
-            let i = (y * w + x) as usize * 3;
-            buf[i] = col[0];
-            buf[i + 1] = col[1];
-            buf[i + 2] = col[2];
+    if sz > 0 {
+        let col = PASTEL[p.sticky_tone as usize % PASTEL.len()];
+        let (ox, oy) = match p.sticky_corner % 4 {
+            0 => (0, 0),
+            1 => (w - sz, 0),
+            2 => (0, h - sz),
+            _ => (w - sz, h - sz),
+        };
+        let sticky_seed: u64 = rng.gen();
+        let px_scale = px.max(0.5);
+        let shadow_px = ((2.0 + rng.gen::<f32>() * 2.0) * px_scale).clamp(2.0, 6.0);
+        let shadow_rad = shadow_px.ceil() as i32;
+        let shadow_alpha = rng.gen_range(0.16..0.26);
+        let grain_amp = rng.gen_range(3.5..6.5);
+        let fiber_phase = rng.gen_range(0.0..std::f32::consts::TAU);
+
+        // Directional shadow offset biased toward the interior of the page (bottom/right
+        // when at top-left, and always visible along the note's free edges).
+        let (sdx, sdy) = (
+            if ox == 0 { 1.5 * px_scale } else { -1.5 * px_scale },
+            if oy == 0 { 2.0 * px_scale } else { -1.5 * px_scale },
+        );
+
+        // Pass 1: soft 2-4 px drop shadow outside the sticky note footprint.
+        let sx0 = (ox as i32 - shadow_rad).max(0) as u32;
+        let sy0 = (oy as i32 - shadow_rad).max(0) as u32;
+        let sx1 = ((ox + sz) as i32 + shadow_rad).min(w as i32) as u32;
+        let sy1 = ((oy + sz) as i32 + shadow_rad).min(h as i32) as u32;
+        let rx0 = ox as f32 + sdx;
+        let ry0 = oy as f32 + sdy;
+        let rx1 = (ox + sz) as f32 + sdx;
+        let ry1 = (oy + sz) as f32 + sdy;
+        for y in sy0..sy1 {
+            for x in sx0..sx1 {
+                if x >= ox && x < ox + sz && y >= oy && y < oy + sz {
+                    continue;
+                }
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let dx = if fx < rx0 {
+                    rx0 - fx
+                } else if fx > rx1 {
+                    fx - rx1
+                } else {
+                    0.0
+                };
+                let dy = if fy < ry0 {
+                    ry0 - fy
+                } else if fy > ry1 {
+                    fy - ry1
+                } else {
+                    0.0
+                };
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < shadow_px {
+                    let t = 1.0 - d / shadow_px;
+                    let atten = 1.0 - shadow_alpha * t * t;
+                    let i = (y * w + x) as usize * 3;
+                    buf[i] = (buf[i] * atten).clamp(0.0, 255.0);
+                    buf[i + 1] = (buf[i + 1] * atten).clamp(0.0, 255.0);
+                    buf[i + 2] = (buf[i + 2] * atten).clamp(0.0, 255.0);
+                }
+            }
+        }
+
+        // Pass 2: matte paper body with subtle curl/luminance gradient, per-pixel
+        // paper grain, and softened 1-px free-edge anti-aliasing.
+        let inv_sz = 1.0 / (sz.max(1) as f32);
+        let free_left = ox > 0;
+        let free_right = ox + sz < w;
+        let free_top = oy > 0;
+        let free_bottom = oy + sz < h;
+        for y in oy..oy + sz {
+            let v = (y - oy) as f32 * inv_sz;
+            let curl_v = if oy == 0 { v } else { 1.0 - v };
+            let on_free_y = (free_top && y == oy) || (free_bottom && y + 1 == oy + sz);
+            for x in ox..ox + sz {
+                let u = (x - ox) as f32 * inv_sz;
+                let curl_u = if ox == 0 { u } else { 1.0 - u };
+                let on_free_x = (free_left && x == ox) || (free_right && x + 1 == ox + sz);
+
+                // Smooth paper curl & directional luminance rolloff (~5-7% across note).
+                let curl_shade = 1.025 - 0.035 * curl_v - 0.045 * (curl_v * curl_v * 0.65 + curl_u * curl_u * 0.35);
+                // Subtle low-frequency paper wave + fine per-pixel matte tooth grain.
+                let fiber = ((x as f32 * 0.17 + fiber_phase).sin()
+                    * (y as f32 * 0.13 - fiber_phase).cos())
+                    * 2.2;
+                let grain = sticky_hash(x, y, sticky_seed) * grain_amp;
+                let chroma_jitter = sticky_hash(x, y, sticky_seed ^ 0x55AA_55AA_1234_5678) * 1.1;
+
+                // Soften the 1-px outer free border so corners never look razor-sharp.
+                let alpha = if on_free_x && on_free_y {
+                    0.55
+                } else if on_free_x || on_free_y {
+                    0.78
+                } else {
+                    0.96
+                };
+
+                let i = (y * w + x) as usize * 3;
+                let r = (col[0] * curl_shade + fiber + grain + chroma_jitter).clamp(0.0, 255.0);
+                let g = (col[1] * curl_shade + fiber + grain).clamp(0.0, 255.0);
+                let b = (col[2] * curl_shade + fiber + grain - chroma_jitter).clamp(0.0, 255.0);
+                buf[i] = (buf[i] * (1.0 - alpha) + r * alpha).clamp(0.0, 255.0);
+                buf[i + 1] = (buf[i + 1] * (1.0 - alpha) + g * alpha).clamp(0.0, 255.0);
+                buf[i + 2] = (buf[i + 2] * (1.0 - alpha) + b * alpha).clamp(0.0, 255.0);
+            }
         }
     }
     p
@@ -484,12 +619,115 @@ mod tests {
             assert!(r[0] + r[2] <= w && r[1] + r[3] <= h);
         }
         assert!(p.hole_x < w && p.hole_y < h && p.hole_radius >= 3);
-        assert!(p.sticky_size >= 4 && p.sticky_size <= w.min(h) && p.sticky_tone < 3);
+        assert!(
+            (p.sticky_size == 0 || (p.sticky_size >= 4 && p.sticky_size <= w.min(h)))
+                && p.sticky_tone < 4
+        );
         assert!(
             (-15.0..=15.0).contains(&p.exposure_lift)
                 && (0.88..=1.0).contains(&p.exposure_compress)
         );
         assert!((0.0..=4.0).contains(&p.banding_amplitude) && (3..7).contains(&p.banding_period));
         assert!(buf.iter().all(|&v| (0.0..=255.0).contains(&v)));
+    }
+
+    #[test]
+    fn sticky_note_default_rate_is_rare_and_override_works() {
+        let (w, h) = (64, 64);
+        let mut hits = 0usize;
+        for seed in 0..400u64 {
+            let mut buf = synth(w, h);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed + 10_000);
+            let p = apply(&mut buf, w, h, &mut rng, 0.7, 1.0);
+            if p.sticky_size > 0 {
+                hits += 1;
+            }
+        }
+        assert!(
+            hits > 0 && hits <= 48,
+            "expected rare sticky notes (~5%, 1..=48 / 400), got {hits}/400"
+        );
+
+        for seed in 0..20u64 {
+            let mut buf = synth(w, h);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed + 500);
+            let p_off = apply_with_sticky_prob(&mut buf, w, h, &mut rng, 0.7, 1.0, 0.0);
+            assert_eq!(p_off.sticky_size, 0);
+
+            let mut buf2 = synth(w, h);
+            let mut rng2 = ChaCha8Rng::seed_from_u64(seed + 500);
+            let p_on = apply_with_sticky_prob(&mut buf2, w, h, &mut rng2, 0.7, 1.0, 1.0);
+            assert!(p_on.sticky_size >= 4);
+        }
+    }
+
+    #[test]
+    fn sticky_note_is_textured_muted_and_casts_drop_shadow() {
+        let (w, h) = (128, 128);
+        let mut a = vec![240.0f32; (w * h * 3) as usize];
+        let mut b = a.clone();
+        let mut ra = ChaCha8Rng::seed_from_u64(42);
+        let mut rb = ChaCha8Rng::seed_from_u64(42);
+        let pa = apply_with_sticky_prob(&mut a, w, h, &mut ra, 0.7, 1.0, 1.0);
+        let pb = apply_with_sticky_prob(&mut b, w, h, &mut rb, 0.7, 1.0, 1.0);
+        assert_eq!(a, b, "sticky note rendering must be deterministic");
+        assert!(pa.sticky_size >= 8);
+        assert_eq!(pa.sticky_size, pb.sticky_size);
+
+        let sz = pa.sticky_size;
+        let (ox, oy) = match pa.sticky_corner % 4 {
+            0 => (0, 0),
+            1 => (w - sz, 0),
+            2 => (0, h - sz),
+            _ => (w - sz, h - sz),
+        };
+        let mut min_luma = f32::INFINITY;
+        let mut max_luma = f32::NEG_INFINITY;
+        let mut max_chroma_span = 0.0f32;
+        for y in (oy + 1)..(oy + sz - 1) {
+            for x in (ox + 1)..(ox + sz - 1) {
+                let i = (y * w + x) as usize * 3;
+                let (r, g, b_ch) = (a[i], a[i + 1], a[i + 2]);
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b_ch;
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+                let span = r.max(g).max(b_ch) - r.min(g).min(b_ch);
+                max_chroma_span = max_chroma_span.max(span);
+            }
+        }
+        assert!(
+            max_luma - min_luma > 4.0,
+            "sticky note should have paper grain + curl shading, not flat RGB (range={})",
+            max_luma - min_luma
+        );
+        assert!(
+            max_chroma_span < 85.0,
+            "sticky note palette should be muted matte paper, not neon (chroma_span={max_chroma_span})"
+        );
+
+        // Compare against identical run with sticky_prob=0.0 to verify soft drop shadow outside note.
+        let mut no_sticky = vec![240.0f32; (w * h * 3) as usize];
+        let mut r0 = ChaCha8Rng::seed_from_u64(42);
+        let _ = apply_with_sticky_prob(&mut no_sticky, w, h, &mut r0, 0.7, 1.0, 0.0);
+        let mut darkened_border_px = 0usize;
+        let bx0 = ox.saturating_sub(3);
+        let by0 = oy.saturating_sub(3);
+        let bx1 = (ox + sz + 3).min(w);
+        let by1 = (oy + sz + 3).min(h);
+        for y in by0..by1 {
+            for x in bx0..bx1 {
+                if x >= ox && x < ox + sz && y >= oy && y < oy + sz {
+                    continue;
+                }
+                let i = (y * w + x) as usize * 3;
+                if a[i] < no_sticky[i] - 2.0 {
+                    darkened_border_px += 1;
+                }
+            }
+        }
+        assert!(
+            darkened_border_px > 0,
+            "expected soft drop shadow outside sticky note edges"
+        );
     }
 }

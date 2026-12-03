@@ -289,6 +289,7 @@ impl DegradeConfig {
             ("viewer_ui_chrome_prob", self.realism.viewer_ui_chrome_prob),
             ("binding_sliver_stamp_prob", self.realism.binding_sliver_stamp_prob),
             ("whatsapp_jpeg_tail_prob", self.realism.whatsapp_jpeg_tail_prob),
+            ("sticky_prob", self.realism.sticky_prob),
         ] {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
@@ -2306,7 +2307,8 @@ fn degrade_image_inner(
     tick!("chromatic");
 
     // --- 5c. capture optics & handling ---
-    let mut capture_p = capture::apply(&mut buf, w, h, &mut rng, s, rescale_k);
+    let mut capture_p =
+        capture::apply_with_sticky_prob(&mut buf, w, h, &mut rng, s, rescale_k, cfg.realism.sticky_prob);
     if let Some(ref mut am) = art_mask {
         masks::stamp_capture_artifacts(am, art_w, art_h, &capture_p);
     }

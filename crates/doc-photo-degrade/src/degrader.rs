@@ -496,6 +496,7 @@ pub struct DegraderBuilder {
     realism: Option<RealismConfig>,
     variance_v3: bool,
     whatsapp_jpeg_tail_prob: Option<f32>,
+    sticky_prob: Option<f32>,
 }
 
 impl Default for DegraderBuilder {
@@ -519,6 +520,7 @@ impl Default for DegraderBuilder {
             realism: None,
             variance_v3: false,
             whatsapp_jpeg_tail_prob: None,
+            sticky_prob: None,
         }
     }
 }
@@ -634,6 +636,12 @@ impl DegraderBuilder {
         self
     }
 
+    /// Set the corner sticky-note probability in `[0.0, 1.0]` (default `0.05` for phone, `0.0` for flat scanner).
+    pub fn sticky_prob(mut self, prob: f32) -> Self {
+        self.sticky_prob = Some(prob);
+        self
+    }
+
     /// Validate configuration, initialize the requested backend, and construct a [`Degrader`].
     pub fn build(self) -> Result<Degrader, DegradeError> {
         let mut cfg = DegradeConfig {
@@ -691,6 +699,15 @@ impl DegraderBuilder {
             }
             cfg.realism.whatsapp_jpeg_tail_prob =
                 p.clamp(0.0, crate::variance_v3::CAP_WHATSAPP_JPEG_TAIL);
+        }
+        if let Some(p) = self.sticky_prob {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(DegradeError::InvalidConfig {
+                    field: "sticky_prob",
+                    detail: format!("must be finite and in [0.0, 1.0], got {p}"),
+                });
+            }
+            cfg.realism.sticky_prob = p;
         }
 
         // Validate config fields with structured errors.
