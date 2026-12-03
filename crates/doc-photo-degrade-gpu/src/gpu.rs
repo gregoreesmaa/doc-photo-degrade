@@ -492,8 +492,12 @@ impl GpuContext {
             })
             .await
             .map_err(|e| format!("no GPU adapter: {e:?}"))?;
+        let required_limits = adapter.limits();
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
+            .request_device(&wgpu::DeviceDescriptor {
+                required_limits,
+                ..Default::default()
+            })
             .await
             .map_err(|e| format!("request_device failed: {e:?}"))?;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -927,10 +931,29 @@ impl GpuContext {
     /// lighting -> chromatic -> noise, with ONE upload, ONE encoder/submit
     /// (one compute pass per RUNNING stage), and ONE download. Returns
     /// `(pixels, out_w, out_h)`; rotation expands the canvas when enabled.
-    ///
-    /// Uses pooled capacity-grown GPU buffers (`up`, `ping`, `pong`, `sharp`,
-    /// `staging`) inside `GpuContext` to eliminate per-page VRAM allocation
-    /// churn across batch runs, and 2-pass separable H+V blur.
+    fn checked_rgb_f32_bytes(w: u32, h: u32) -> Result<(usize, u64), String> {
+        let pixels = (w as u64)
+            .checked_mul(h as u64)
+            .ok_or_else(|| format!("GPU buffer dimensions overflow u64: {w}x{h}"))?;
+        let elems_u64 = pixels
+            .checked_mul(3)
+            .ok_or_else(|| format!("GPU buffer element count overflow u64: {w}x{h}x3"))?;
+        let bytes = elems_u64
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or_else(|| format!("GPU buffer byte size overflow u64: {w}x{h}x3xf32"))?;
+        let elems = usize::try_from(elems_u64)
+            .map_err(|_| format!("GPU buffer element count overflow usize: {elems_u64}"))?;
+        Ok((elems, bytes))
+    }
+
+    /// Maximum storage buffer binding size reported by the active device.
+    pub fn max_storage_buffer_binding_size(&self) -> u64 {
+        self.device.limits().max_storage_buffer_binding_size as u64
+    }
+
+    /// Resident single-submit run of any subset of the dense pipeline stages
+    /// on this context's device. Panics on dimension overflow or device-limit
+    /// violations; prefer [`Self::try_chain_full`] for fallible callers.
     #[allow(dead_code)]
     pub fn chain_full(
         &self,
@@ -939,8 +962,33 @@ impl GpuContext {
         h: u32,
         cfg: &ChainConfig,
     ) -> (Vec<f32>, u32, u32) {
+        self.try_chain_full(src_host, w, h, cfg)
+            .expect("chain_full failed")
+    }
+
+    /// Fallible resident single-submit run of any subset of the dense pipeline
+    /// stages on this context's device. Checks `u64`/`usize` arithmetic and
+    /// `max_storage_buffer_binding_size` / `max_buffer_size` before allocating.
+    ///
+    /// Uses pooled capacity-grown GPU buffers (`up`, `ping`, `pong`, `sharp`,
+    /// `staging`) inside `GpuContext` to eliminate per-page VRAM allocation
+    /// churn across batch runs, and 2-pass separable H+V blur.
+    pub fn try_chain_full(
+        &self,
+        src_host: &[f32],
+        w: u32,
+        h: u32,
+        cfg: &ChainConfig,
+    ) -> Result<(Vec<f32>, u32, u32), String> {
         use wgpu::util::DeviceExt;
-        assert_eq!(src_host.len(), (w * h * 3) as usize, "chain input size");
+        let (src_elems, src_bytes) = Self::checked_rgb_f32_bytes(w, h)?;
+        if src_host.len() != src_elems {
+            return Err(format!(
+                "chain input size mismatch: got {}, expected {} ({w}x{h}x3)",
+                src_host.len(),
+                src_elems
+            ));
+        }
         let (w2, h2) = if cfg.run_rot {
             rotation_dims(cfg.rot_deg, w, h)
         } else {
@@ -951,11 +999,17 @@ impl GpuContext {
         } else {
             (w2, h2)
         };
-        let src_bytes = std::mem::size_of_val(src_host) as u64;
-        let nmax = (w * h).max(w2 * h2).max(out_w * out_h) * 3;
-        let bytes = (nmax as usize * std::mem::size_of::<f32>()) as u64;
-        let final_n = (out_w * out_h * 3) as usize;
-        let final_bytes = (final_n * std::mem::size_of::<f32>()) as u64;
+        let (_elems2, bytes2) = Self::checked_rgb_f32_bytes(w2, h2)?;
+        let (_final_n, final_bytes) = Self::checked_rgb_f32_bytes(out_w, out_h)?;
+        let bytes = src_bytes.max(bytes2).max(final_bytes);
+        let limits = self.device.limits();
+        let max_binding = limits.max_storage_buffer_binding_size as u64;
+        let max_buf = limits.max_buffer_size;
+        if bytes > max_binding || bytes > max_buf {
+            return Err(format!(
+                "GPU storage buffer size {bytes} B exceeds device limit (max_storage_buffer_binding_size={max_binding} B, max_buffer_size={max_buf} B) for {w}x{h} -> {out_w}x{out_h}"
+            ));
+        }
 
         let mut pool = self.pool.lock().expect("GPU buffer pool mutex poisoned");
         let storage_usage = wgpu::BufferUsages::STORAGE
@@ -984,12 +1038,11 @@ impl GpuContext {
         );
         let need_sharp_buf = cfg.run_blur && (cfg.tilt_active || cfg.field_curvature > 0.0);
         if need_sharp_buf {
-            let cur_blur_bytes = ((w2 * h2 * 3) as usize * std::mem::size_of::<f32>()) as u64;
             BufferPool::ensure(
                 &mut pool.sharp,
                 &self.device,
                 "chain-sharp",
-                cur_blur_bytes,
+                bytes2,
                 storage_usage,
             );
         }
@@ -1212,9 +1265,7 @@ impl GpuContext {
                         up
                     } else {
                         let sb = sharp_opt.expect("sharp pool buffer allocated");
-                        let cur_blur_bytes =
-                            ((w2 * h2 * 3) as usize * std::mem::size_of::<f32>()) as u64;
-                        enc.copy_buffer_to_buffer(buf_for(cur), 0, sb, 0, cur_blur_bytes);
+                        enc.copy_buffer_to_buffer(buf_for(cur), 0, sb, 0, bytes2);
                         sb
                     }
                 } else {
@@ -1446,7 +1497,7 @@ impl GpuContext {
         let result = out.to_vec();
         drop(view);
         staging.unmap();
-        (result, out_w, out_h)
+        Ok((result, out_w, out_h))
     }
 
     pub fn noise(&self, src_host: &[f32], w: u32, h: u32, sigma: f32, seed: u32) -> Vec<f32> {
@@ -2991,5 +3042,29 @@ mod tests {
         for (ch, &sd) in s.iter().enumerate() {
             assert!((sd - 3.0).abs() < 0.15, "noise3 ch{ch} std {sd}");
         }
+    }
+
+    #[test]
+    fn checked_rgb_f32_bytes_guards_overflow_and_limits() {
+        assert!(GpuContext::checked_rgb_f32_bytes(u32::MAX, u32::MAX).is_err());
+        let (elems, bytes) = GpuContext::checked_rgb_f32_bytes(16, 16).unwrap();
+        assert_eq!(elems, 16 * 16 * 3);
+        assert_eq!(bytes, 16 * 16 * 3 * 4);
+
+        let ctx = match try_ctx() {
+            Some(c) => c,
+            None => return,
+        };
+        assert!(ctx.max_storage_buffer_binding_size() >= 128 * 1024 * 1024);
+        let src = vec![0.0f32; 4 * 4 * 3];
+        let mut cfg = ChainConfig::default();
+        cfg.run_affine = true;
+        // Pick an output size whose f32 RGB buffer exceeds any storage buffer limit.
+        cfg.affine_nw = 65_536;
+        cfg.affine_nh = 65_536;
+        let err = ctx
+            .try_chain_full(&src, 4, 4, &cfg)
+            .expect_err("oversized GPU buffer must return Err");
+        assert!(err.contains("exceeds device limit"), "unexpected err: {err}");
     }
 }

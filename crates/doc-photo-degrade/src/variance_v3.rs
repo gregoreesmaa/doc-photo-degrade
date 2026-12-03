@@ -835,14 +835,8 @@ pub(crate) fn apply_binding_sliver_and_stamp(
     let place_top = avail_top >= stamp_r * 2 + 2 || (avail_top >= avail_bot && avail_top >= 12);
     let avail_v = if place_top { avail_top } else { avail_bot };
     if avail_v >= 12 {
-        let ry = stamp_r.min(avail_v / 2).max(5) as f32;
-        let rx = (ry * rng.gen_range(1.25..1.75)).min(w as f32 * 0.14);
-        let cy = if place_top {
-            (ry + 2.0).min(avail_top as f32 - ry)
-        } else {
-            (h as f32 - 1.0 - ry - 2.0).max(h as f32 - avail_bot as f32 + ry)
-        };
-        let cx = rng.gen_range((rx + 8.0).min(w as f32 * 0.45)..(w as f32 - rx - 8.0).max(w as f32 * 0.55));
+        let mut ry = stamp_r.min(avail_v / 2).max(5) as f32;
+        let mut rx = (ry * rng.gen_range(1.25..1.75)).min(w as f32 * 0.14);
         let is_oval = rng.gen_bool(0.55);
         let palette = [
             [64.0f32, 54.0, 136.0],  // archival violet-blue
@@ -854,40 +848,68 @@ pub(crate) fn apply_binding_sliver_and_stamp(
         let ang = rng.gen_range(-0.18..0.18f32);
         let (ca, sa) = (ang.cos(), ang.sin());
 
-        let x0 = (cx - rx - 4.0).max(0.0) as u32;
-        let x1 = ((cx + rx + 4.0).ceil() as u32).min(w - 1);
-        let y0 = (cy - ry - 4.0).max(0.0) as u32;
-        let y1 = ((cy + ry + 4.0).ceil() as u32).min(h - 1);
-        for y in y0..=y1 {
-            let dy = y as f32 - cy;
-            for x in x0..=x1 {
-                let dx = x as f32 - cx;
-                let lx = dx * ca + dy * sa;
-                let ly = -dx * sa + dy * ca;
-                let on_stamp = if is_oval {
-                    let r = (lx / rx).hypot(ly / ry);
-                    let outer_ring = (r - 1.0).abs() < 0.09;
-                    let inner_ring = (r - 0.78).abs() < 0.06;
-                    let center_bar = r < 0.68 && (ly / ry).abs() < 0.14;
-                    outer_ring || inner_ring || center_bar
-                } else {
-                    let ax = (lx / rx).abs();
-                    let ay = (ly / ry).abs();
-                    let in_outer = ax <= 1.0 && ay <= 1.0;
-                    let border = in_outer && (ax > 0.88 || ay > 0.82);
-                    let inner_line = ax < 0.78 && ((ay - 0.25).abs() < 0.09 || (ay + 0.25).abs() < 0.09);
-                    border || inner_line
-                };
-                if on_stamp {
-                    // Uneven rubber-stamp ink transfer texture.
-                    let n = (((x.wrapping_mul(1103515245) ^ y.wrapping_mul(2654435761)) >> 16)
-                        & 255) as f32
-                        / 255.0;
-                    let a = alpha_base * (0.55 + 0.45 * n);
-                    let idx = ((y * w + x) * 3) as usize;
-                    for c in 0..3 {
-                        buf[idx + c] =
-                            (buf[idx + c] * (1.0 - a) + ink_col[c] * a).clamp(0.0, 255.0);
+        // Account for rotation `ang` so the rotated vertical half-extent
+        // `rx*|sin(ang)| + ry*|cos(ang)|` fits strictly within `avail_v * 0.5`.
+        let max_half_v = avail_v as f32 * 0.5;
+        let rot_half_v = rx * sa.abs() + ry * ca.abs();
+        if rot_half_v > max_half_v && rot_half_v > 0.0 {
+            let scale = max_half_v / rot_half_v;
+            rx *= scale;
+            ry *= scale;
+        }
+        let eff_half_v = rx * sa.abs() + ry * ca.abs();
+        let eff_half_h = rx * ca.abs() + ry * sa.abs();
+        let cy = if place_top {
+            (eff_half_v + 2.0).min(avail_top as f32 - eff_half_v)
+        } else {
+            (h as f32 - 1.0 - eff_half_v - 2.0).max(h as f32 - avail_bot as f32 + eff_half_v)
+        };
+        let cx = rng.gen_range(
+            (eff_half_h + 8.0).min(w as f32 * 0.45)..(w as f32 - eff_half_h - 8.0).max(w as f32 * 0.55),
+        );
+
+        let x0 = (cx - eff_half_h - 4.0).max(0.0) as u32;
+        let x1 = ((cx + eff_half_h + 4.0).ceil() as u32).min(w - 1);
+        let (y_min_allowed, y_max_allowed) = if place_top {
+            (0u32, avail_top.saturating_sub(1).min(h.saturating_sub(1)))
+        } else {
+            (h.saturating_sub(avail_bot), h.saturating_sub(1))
+        };
+        let y0 = ((cy - eff_half_v - 4.0).max(0.0) as u32).max(y_min_allowed);
+        let y1 = ((cy + eff_half_v + 4.0).ceil() as u32).min(y_max_allowed);
+        if y0 <= y1 {
+            for y in y0..=y1 {
+                let dy = y as f32 - cy;
+                for x in x0..=x1 {
+                    let dx = x as f32 - cx;
+                    let lx = dx * ca + dy * sa;
+                    let ly = -dx * sa + dy * ca;
+                    let on_stamp = if is_oval {
+                        let r = (lx / rx).hypot(ly / ry);
+                        let outer_ring = (r - 1.0).abs() < 0.09;
+                        let inner_ring = (r - 0.78).abs() < 0.06;
+                        let center_bar = r < 0.68 && (ly / ry).abs() < 0.14;
+                        outer_ring || inner_ring || center_bar
+                    } else {
+                        let ax = (lx / rx).abs();
+                        let ay = (ly / ry).abs();
+                        let in_outer = ax <= 1.0 && ay <= 1.0;
+                        let border = in_outer && (ax > 0.88 || ay > 0.82);
+                        let inner_line =
+                            ax < 0.78 && ((ay - 0.25).abs() < 0.09 || (ay + 0.25).abs() < 0.09);
+                        border || inner_line
+                    };
+                    if on_stamp {
+                        // Uneven rubber-stamp ink transfer texture.
+                        let n = (((x.wrapping_mul(1103515245) ^ y.wrapping_mul(2654435761)) >> 16)
+                            & 255) as f32
+                            / 255.0;
+                        let a = alpha_base * (0.55 + 0.45 * n);
+                        let idx = ((y * w + x) * 3) as usize;
+                        for c in 0..3 {
+                            buf[idx + c] =
+                                (buf[idx + c] * (1.0 - a) + ink_col[c] * a).clamp(0.0, 255.0);
+                        }
                     }
                 }
             }
@@ -1305,5 +1327,40 @@ mod tests {
             lt65_rate <= 0.045,
             "expected q<65 rate near <=3%, got {lt65_rate:.4}"
         );
+    }
+
+    #[test]
+    fn library_stamp_never_bleeds_into_content_bbox() {
+        // Tight top/bottom quiet margins (18 px each) with content starting at y=22..h-22.
+        let (w, h) = (320u32, 240u32);
+        let mut params = DegradeParams {
+            width: w,
+            height: h,
+            src_width: w,
+            src_height: h,
+            orig_width: w,
+            orig_height: h,
+            frame_mode: "inset".to_string(),
+            frame_content_bbox: [24, 22, w - 25, h - 23],
+            ..Default::default()
+        };
+        params.scale_x = 1.0;
+        params.scale_y = 1.0;
+        for seed in 0..32u64 {
+            let mut buf = vec![240.0f32; (w * h * 3) as usize];
+            let res = apply_binding_sliver_and_stamp(&mut buf, &params, seed, 1.0);
+            assert!(res.library_stamp_present);
+            // Every pixel inside the content bbox [24..=w-25, 22..=h-23] must stay untouched!
+            for y in 22..=(h - 23) {
+                for x in 24..=(w - 25) {
+                    let idx = ((y * w + x) * 3) as usize;
+                    assert_eq!(
+                        &buf[idx..idx + 3],
+                        &[240.0, 240.0, 240.0],
+                        "seed {seed}: pixel ({x},{y}) inside content bbox was modified"
+                    );
+                }
+            }
+        }
     }
 }

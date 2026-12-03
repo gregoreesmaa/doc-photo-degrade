@@ -164,6 +164,19 @@ impl Gpu {
         self.lock().chain_full(src, w, h, cfg)
     }
 
+    /// Fallible resident single-submit run of a stage subset on the shared
+    /// device; returns `Err` cleanly on overflow or storage-buffer limit
+    /// violations instead of panicking.
+    pub fn try_chain(
+        &self,
+        src: &[f32],
+        w: u32,
+        h: u32,
+        cfg: &ChainConfig,
+    ) -> Result<(Vec<f32>, u32, u32), String> {
+        self.lock().try_chain_full(src, w, h, cfg)
+    }
+
     /// Stage-1 paper grain. Same knobs the CPU stage samples (sigma, speckle
     /// probability, warm tint, strength); the per-pixel stream is the GPU
     /// hash variant, so pixels differ from the CPU ChaCha run at the same

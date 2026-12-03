@@ -1248,6 +1248,8 @@ fn degrade_image_inner(
         variance_v3::apply_stage3_geometry_v3(&mut dst, w, h, file_seed, s, &cfg.realism);
     if geo_v3.modified_dst {
         warp_out_px = 0.0;
+        corner_detach_px = [[0.0; 2]; 4];
+        corner_detach_modes = [String::new(), String::new(), String::new(), String::new()];
         for i in 0..4 {
             let (cx, cy) = corners[i];
             corner_offsets[i] = [(dst[i].0 - cx as f64) as f32, (dst[i].1 - cy as f64) as f32];
@@ -1300,6 +1302,7 @@ fn degrade_image_inner(
     if !persp_applied {
         corner_offsets = [[0.0; 2]; 4];
         corner_detach_px = [[0.0; 2]; 4];
+        corner_detach_modes = [String::new(), String::new(), String::new(), String::new()];
         warp_fit_scale = 1.0;
         warp_out_px = 0.0;
     }
@@ -1347,7 +1350,7 @@ fn degrade_image_inner(
             ..ChainConfig::default()
         };
         if pre_cfg.run_bend || pre_cfg.run_persp {
-            let (chained, nw, nh) = g.chain(&buf, w, h, &pre_cfg);
+            let (chained, nw, nh) = g.try_chain(&buf, w, h, &pre_cfg)?;
             buf = chained;
             w = nw;
             h = nh;
@@ -1362,8 +1365,40 @@ fn degrade_image_inner(
     let pre_frame_h = h;
     let (frame_mode, frame_bbox, frame_quiet_px, frame_pad_px, frame_cut_px) =
         if use_detached && persp_applied {
-            let qm = quiet_margins(w, h, detached_bent_bbox);
-            ("detached", detached_bent_bbox, qm, [0u32; 4], [0u32; 4])
+            let post_persp_bbox = detached_bent_bbox.map(|[x0, y0, x1, y1]| {
+                if let Some(hfwd) = persp_hfwd {
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    let mut visit = |bx: f64, by: f64| {
+                        let (px, py) = apply_h(&hfwd, bx, by);
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                    };
+                    for k in 0..=16 {
+                        let t = k as f64 / 16.0;
+                        let lx = x0 as f64 + (x1 - x0) as f64 * t;
+                        let ly = y0 as f64 + (y1 - y0) as f64 * t;
+                        visit(lx, y0 as f64);
+                        visit(lx, y1 as f64);
+                        visit(x0 as f64, ly);
+                        visit(x1 as f64, ly);
+                    }
+                    [
+                        (min_x.floor().max(0.0) as u32).min(w.saturating_sub(1)),
+                        (min_y.floor().max(0.0) as u32).min(h.saturating_sub(1)),
+                        (max_x.ceil().max(0.0) as u32).min(w.saturating_sub(1)),
+                        (max_y.ceil().max(0.0) as u32).min(h.saturating_sub(1)),
+                    ]
+                } else {
+                    [x0, y0, x1, y1]
+                }
+            });
+            let qm = quiet_margins(w, h, post_persp_bbox);
+            ("detached", post_persp_bbox, qm, [0u32; 4], [0u32; 4])
         } else {
             let frame_roll: f32 = rng.gen();
             let fm: &str = if frame_roll < 0.70 { "inset" } else { "tight" };
@@ -2376,12 +2411,12 @@ fn degrade_image_inner(
                 affine_nh,
                 ..ChainConfig::default()
             };
-            let (chained, nw, nh) = g.chain(&buf, w, h, &post_cfg);
+            let (chained, nw, nh) = g.try_chain(&buf, w, h, &post_cfg)?;
             buf = chained;
             w = nw;
             h = nh;
             if run_affine {
-                rot_scale_fused = rot_stash.is_some();
+                rot_scale_fused = true;
             }
             clamp_buf(&mut buf);
             (sx, sy)
