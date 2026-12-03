@@ -493,6 +493,9 @@ pub struct DegraderBuilder {
     corner_detach: Option<CornerDetachConfig>,
     corner_inset_prob: Option<f32>,
     paper_stock: Option<PaperStock>,
+    realism: Option<RealismConfig>,
+    variance_v3: bool,
+    whatsapp_jpeg_tail_prob: Option<f32>,
 }
 
 impl Default for DegraderBuilder {
@@ -513,6 +516,9 @@ impl Default for DegraderBuilder {
             corner_detach: None,
             corner_inset_prob: None,
             paper_stock: None,
+            realism: None,
+            variance_v3: false,
+            whatsapp_jpeg_tail_prob: None,
         }
     }
 }
@@ -609,6 +615,25 @@ impl DegraderBuilder {
         self
     }
 
+    /// Override the [`RealismConfig`] directly.
+    pub fn realism(mut self, realism: RealismConfig) -> Self {
+        self.realism = Some(realism);
+        self
+    }
+
+    /// Enable all 7 `VARIANCE.md` v3 §4.3 real-world capture artifacts and the
+    /// WhatsApp/messaging JPEG tail at their bounded target midpoints.
+    pub fn variance_v3(mut self, enabled: bool) -> Self {
+        self.variance_v3 = enabled;
+        self
+    }
+
+    /// Set the explicit WhatsApp/messaging JPEG tail probability (`q ∈ [40, 70]`, clamped to `<= 0.05`).
+    pub fn whatsapp_jpeg_tail_prob(mut self, prob: f32) -> Self {
+        self.whatsapp_jpeg_tail_prob = Some(prob);
+        self
+    }
+
     /// Validate configuration, initialize the requested backend, and construct a [`Degrader`].
     pub fn build(self) -> Result<Degrader, DegradeError> {
         let mut cfg = DegradeConfig {
@@ -650,6 +675,22 @@ impl DegraderBuilder {
         }
         if let Some(stock) = self.paper_stock {
             cfg.realism.paper_stock = stock;
+        }
+        if let Some(r) = self.realism {
+            cfg.realism = r;
+        }
+        if self.variance_v3 {
+            cfg.realism.enable_variance_v3();
+        }
+        if let Some(p) = self.whatsapp_jpeg_tail_prob {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(DegradeError::InvalidConfig {
+                    field: "whatsapp_jpeg_tail_prob",
+                    detail: format!("must be finite and in [0.0, 1.0], got {p}"),
+                });
+            }
+            cfg.realism.whatsapp_jpeg_tail_prob =
+                p.clamp(0.0, crate::variance_v3::CAP_WHATSAPP_JPEG_TAIL);
         }
 
         // Validate config fields with structured errors.

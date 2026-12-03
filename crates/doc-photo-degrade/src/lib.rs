@@ -53,6 +53,7 @@ pub mod masks;
 pub mod paper;
 pub mod realism;
 pub mod reproject;
+pub mod variance_v3;
 pub mod wear;
 
 pub use banks::{PaperWeaveProfile, WeaveStock};
@@ -277,6 +278,20 @@ impl DegradeConfig {
         if let Some(q) = self.jpeg_quality {
             if !(1..=100).contains(&q) {
                 return Err(format!("jpeg_quality must be 1..=100, got {q}"));
+            }
+        }
+        for (name, p) in [
+            ("oblique_keystone_moire_prob", self.realism.oblique_keystone_moire_prob),
+            ("mobile_scanner_prob", self.realism.mobile_scanner_prob),
+            ("archival_pdf_jbig2_prob", self.realism.archival_pdf_jbig2_prob),
+            ("pwm_banding_prob", self.realism.pwm_banding_prob),
+            ("low_page_fill_prob", self.realism.low_page_fill_prob),
+            ("viewer_ui_chrome_prob", self.realism.viewer_ui_chrome_prob),
+            ("binding_sliver_stamp_prob", self.realism.binding_sliver_stamp_prob),
+            ("whatsapp_jpeg_tail_prob", self.realism.whatsapp_jpeg_tail_prob),
+        ] {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
             }
         }
         Ok(())
@@ -563,6 +578,77 @@ pub struct DegradeParams {
     pub edge_occluder_pen_px: f32,
     #[serde(default)]
     pub tape_style: String,
+
+    // --- Wave 4: VARIANCE.md v3 §4.1 & §4.3 real-world capture artifacts (all #[serde(default)]) ---
+    /// Oblique stand keystone tilt angle in degrees (`0.0` = off, `>12.0` when active).
+    #[serde(default)]
+    pub oblique_keystone_deg: f32,
+    /// Oblique keystone tilt axis (`"none"`, `"top"`, `"bottom"`, `"left"`, `"right"`).
+    #[serde(default)]
+    pub oblique_keystone_axis: String,
+    /// Screen moiré RGB beat amplitude (`0.0` = off).
+    #[serde(default)]
+    pub screen_moire_strength: f32,
+    /// Screen moiré spatial frequency (`0.0` = off).
+    #[serde(default)]
+    pub screen_moire_freq: f32,
+    /// Mobile scanner-app adaptive thresholding mode (`"none"`, `"magic_color"`, `"adaptive_bw"`).
+    #[serde(default)]
+    pub mobile_scanner_mode: String,
+    /// Mobile scanner-app adaptive thresholding blend strength (`0.0` = off).
+    #[serde(default)]
+    pub mobile_scanner_strength: f32,
+    /// Archival PDF-scan quantization mode (`"none"`, `"jbig2_1bit"`, `"mrc"`).
+    #[serde(default)]
+    pub archival_pdf_mode: String,
+    /// Archival PDF-scan 1-px thin-stroke dropout rate (`0.0` = off).
+    #[serde(default)]
+    pub archival_pdf_dropout: f32,
+    /// Rolling-shutter / fluorescent / LED PWM horizontal banding strength (`0.0` = off).
+    #[serde(default)]
+    pub pwm_banding_strength: f32,
+    /// PWM horizontal banding cycle count across image height (`0.0` = off).
+    #[serde(default)]
+    pub pwm_banding_cycles: f32,
+    /// Uncropped low page-fill area fraction (`0.0` = off, `~0.55..=0.80` when active).
+    #[serde(default)]
+    pub low_page_fill_frac: f32,
+    /// Uncropped low page-fill background scene (`"none"`, `"desk_wood"`, `"music_stand"`, `"piano_keybed"`, `"peeking_sheet"`).
+    #[serde(default)]
+    pub low_page_fill_bg: String,
+    /// Digital viewer / app screenshot UI chrome style (`"none"`, `"dark_pdf"`, `"light_viewer"`, `"forscore"`).
+    #[serde(default)]
+    pub viewer_ui_style: String,
+    /// Top viewer toolbar height in output px (`0` = off).
+    #[serde(default)]
+    pub viewer_ui_top_px: u32,
+    /// Bottom viewer status / page-number bar height in output px (`0` = off).
+    #[serde(default)]
+    pub viewer_ui_bottom_px: u32,
+    /// Right vertical viewer scrollbar width in output px (`0` = off).
+    #[serde(default)]
+    pub viewer_ui_scrollbar_px: u32,
+    /// Opposite-page gutter sliver edge (`"none"`, `"left"`, `"right"`).
+    #[serde(default)]
+    pub opposite_sliver_edge: String,
+    /// Opposite-page gutter sliver width fraction (`0.0` = off, strictly `<= 0.08`).
+    #[serde(default)]
+    pub opposite_sliver_frac: f32,
+    /// Spiral binding wire edge (`"none"`, `"left"`, `"right"`).
+    #[serde(default)]
+    pub spiral_binding_edge: String,
+    /// Spiral binding coil count (`0` = off).
+    #[serde(default)]
+    pub spiral_binding_coils: u32,
+    /// Whether an archival library ink stamp was placed in a quiet margin.
+    #[serde(default)]
+    pub library_stamp_present: bool,
+    /// Library ink stamp style (`"none"`, `"oval"`, `"rect"`).
+    #[serde(default)]
+    pub library_stamp_style: String,
+    /// Whether the explicit WhatsApp / messaging JPEG tail (`q ∈ [40, 70]`) triggered.
+    #[serde(default)]
+    pub whatsapp_jpeg_tail: bool,
 }
 
 /// Degrade an in-memory `RgbImage` on the CPU backend.
@@ -1158,12 +1244,32 @@ fn degrade_image_inner(
             );
         }
     }
-    let persp_fill = if use_detached { DESK_BG } else { PAPER_BG };
+    let geo_v3 =
+        variance_v3::apply_stage3_geometry_v3(&mut dst, w, h, file_seed, s, &cfg.realism);
+    if geo_v3.modified_dst {
+        warp_out_px = 0.0;
+        for i in 0..4 {
+            let (cx, cy) = corners[i];
+            corner_offsets[i] = [(dst[i].0 - cx as f64) as f32, (dst[i].1 - cy as f64) as f32];
+            warp_out_px = warp_out_px.max(
+                (-dst[i].0)
+                    .max(dst[i].0 - wf as f64)
+                    .max(-dst[i].1)
+                    .max(dst[i].1 - hf as f64)
+                    .max(0.0) as f32,
+            );
+        }
+    }
+    let persp_fill = if use_detached || geo_v3.modified_dst {
+        DESK_BG
+    } else {
+        PAPER_BG
+    };
     let mut persp_hfwd: Option<[f64; 9]> = None;
     #[cfg(feature = "gpu")]
     let mut persp_hinv: Option<[f64; 9]> = None;
     let mut persp_applied = false;
-    if use_detached || perspective_max_frac * wf.max(hf) > 0.5 {
+    if use_detached || geo_v3.modified_dst || perspective_max_frac * wf.max(hf) > 0.5 {
         let src_c = corners.map(|(x, y)| (x as f64, y as f64));
         if let Some(hfwd) = solve_homography(src_c, dst) {
             if let Some(hinv) = invert_3x3(hfwd) {
@@ -2351,11 +2457,17 @@ fn degrade_image_inner(
         };
     let tone_curve = realism::ToneCurveParams::sample(&mut rng, s, cfg.realism.enable_tone_curve);
 
-    // --- 7. JPEG compression round-trip (+ optional shifted double-JPEG) ---
-    let jpeg_quality: u8 = match cfg.jpeg_quality {
+    // --- 7. JPEG compression round-trip (+ optional shifted double-JPEG + WhatsApp tail) ---
+    let base_jpeg_quality: u8 = match cfg.jpeg_quality {
         Some(q) => q,
         None => ((80.0 - s * 30.0 + rng.gen_range(-8.0..8.0)).clamp(30.0, 95.0)) as u8,
     };
+    let (jpeg_quality, whatsapp_jpeg_tail) = variance_v3::sample_whatsapp_jpeg_tail(
+        base_jpeg_quality,
+        cfg.jpeg_quality,
+        file_seed,
+        cfg.realism.whatsapp_jpeg_tail_prob,
+    );
     let (double_jpeg_q1, double_jpeg_dx, double_jpeg_dy) =
         if cfg.realism.enable_double_jpeg && jpeg_quality < 95 && rng.gen::<f32>() < 0.28 * s {
             let q1 = rng
@@ -2512,6 +2624,29 @@ fn degrade_image_inner(
         edge_occluder_edge: 0,
         edge_occluder_pen_px: 0.0,
         tape_style,
+        oblique_keystone_deg: geo_v3.oblique_keystone_deg,
+        oblique_keystone_axis: geo_v3.oblique_keystone_axis.clone(),
+        screen_moire_strength: geo_v3.screen_moire_strength,
+        screen_moire_freq: geo_v3.screen_moire_freq,
+        mobile_scanner_mode: "none".to_string(),
+        mobile_scanner_strength: 0.0,
+        archival_pdf_mode: "none".to_string(),
+        archival_pdf_dropout: 0.0,
+        pwm_banding_strength: 0.0,
+        pwm_banding_cycles: 0.0,
+        low_page_fill_frac: geo_v3.low_page_fill_frac,
+        low_page_fill_bg: geo_v3.low_page_fill_bg.clone(),
+        viewer_ui_style: "none".to_string(),
+        viewer_ui_top_px: 0,
+        viewer_ui_bottom_px: 0,
+        viewer_ui_scrollbar_px: 0,
+        opposite_sliver_edge: "none".to_string(),
+        opposite_sliver_frac: 0.0,
+        spiral_binding_edge: "none".to_string(),
+        spiral_binding_coils: 0,
+        library_stamp_present: false,
+        library_stamp_style: "none".to_string(),
+        whatsapp_jpeg_tail,
     };
 
     let occluder =
@@ -2541,6 +2676,69 @@ fn degrade_image_inner(
     params.scanner_edge_mask = scan_art.edge_mask;
     params.scanner_edge_width_px = scan_art.edge_width_px;
     params.ccd_dust_lines = scan_art.ccd_lines;
+
+    // --- 6d. VARIANCE.md v3 §4.3 capture artifacts (zero-op when default-off) ---
+    variance_v3::apply_low_page_fill_background(&mut buf, &params, file_seed);
+    variance_v3::apply_screen_moire(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        geo_v3.screen_moire_strength,
+        geo_v3.screen_moire_freq,
+    );
+    let (pwm_str, pwm_cyc) = variance_v3::apply_pwm_banding(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        s,
+        cfg.realism.pwm_banding_prob,
+    );
+    params.pwm_banding_strength = pwm_str;
+    params.pwm_banding_cycles = pwm_cyc;
+    let (ms_mode, ms_str) = variance_v3::apply_mobile_scanner_threshold(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        s,
+        cfg.realism.mobile_scanner_prob,
+    );
+    params.mobile_scanner_mode = ms_mode;
+    params.mobile_scanner_strength = ms_str;
+    let (pdf_mode, pdf_drop) = variance_v3::apply_archival_pdf_jbig2(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        s,
+        cfg.realism.archival_pdf_jbig2_prob,
+    );
+    params.archival_pdf_mode = pdf_mode;
+    params.archival_pdf_dropout = pdf_drop;
+    let bind_out = variance_v3::apply_binding_sliver_and_stamp(
+        &mut buf,
+        &params,
+        file_seed,
+        cfg.realism.binding_sliver_stamp_prob,
+    );
+    params.opposite_sliver_edge = bind_out.opposite_sliver_edge;
+    params.opposite_sliver_frac = bind_out.opposite_sliver_frac;
+    params.spiral_binding_edge = bind_out.spiral_binding_edge;
+    params.spiral_binding_coils = bind_out.spiral_binding_coils;
+    params.library_stamp_present = bind_out.library_stamp_present;
+    params.library_stamp_style = bind_out.library_stamp_style;
+    let ui_out = variance_v3::apply_viewer_ui_chrome(
+        &mut buf,
+        &params,
+        file_seed,
+        cfg.realism.viewer_ui_chrome_prob,
+    );
+    params.viewer_ui_style = ui_out.style;
+    params.viewer_ui_top_px = ui_out.top_px;
+    params.viewer_ui_bottom_px = ui_out.bottom_px;
+    params.viewer_ui_scrollbar_px = ui_out.scrollbar_px;
     tick!("desk+sheen");
 
     let mut out_img = if tone_curve.enabled {

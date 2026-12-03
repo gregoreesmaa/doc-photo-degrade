@@ -126,6 +126,43 @@ struct Args {
     /// Per-corner probability of `"inset"` vs `"offset"` when corner detachment is active (default: 0.60).
     #[arg(long)]
     corner_inset_prob: Option<f32>,
+
+    /// Enable all 7 VARIANCE.md v3 §4.3 real-world capture artifacts + WhatsApp JPEG tail
+    /// at their bounded target midpoints.
+    #[arg(long, default_value_t = false)]
+    variance_v3: bool,
+
+    /// Explicit WhatsApp/messaging JPEG tail (`q ∈ [40, 70]`) probability (clamped to `<= 0.05`).
+    #[arg(long)]
+    whatsapp_jpeg_prob: Option<f32>,
+
+    /// Oblique stand keystone (`>12°`) + screen moiré probability (`0.0..=1.0`, §4.3 cap `0.05`).
+    #[arg(long)]
+    oblique_keystone_prob: Option<f32>,
+
+    /// Mobile scanner-app adaptive thresholding probability (`0.0..=1.0`, §4.3 cap `0.08`).
+    #[arg(long)]
+    mobile_scanner_prob: Option<f32>,
+
+    /// Archival PDF-scan JBIG2/DjVu/MRC 1-bit + 1-px dropout probability (`0.0..=1.0`, §4.3 cap `0.08`).
+    #[arg(long)]
+    archival_pdf_prob: Option<f32>,
+
+    /// Fluorescent / LED PWM horizontal banding probability (`0.0..=1.0`, §4.3 cap `0.04`).
+    #[arg(long)]
+    pwm_banding_prob: Option<f32>,
+
+    /// Uncropped low page-fill framing (`55–80%` fill) probability (`0.0..=1.0`, §4.3 cap `0.08`).
+    #[arg(long)]
+    low_page_fill_prob: Option<f32>,
+
+    /// Digital viewer / app screenshot UI chrome probability (`0.0..=1.0`, §4.3 cap `0.05`).
+    #[arg(long)]
+    viewer_ui_prob: Option<f32>,
+
+    /// Opposite-page sliver (`<=8%`) + spiral binding + library stamp probability (`0.0..=1.0`, §4.3 cap `0.12`).
+    #[arg(long)]
+    binding_sliver_prob: Option<f32>,
 }
 
 fn main() {
@@ -216,6 +253,34 @@ fn run(args: &Args) -> Result<(), String> {
     }
     if let Some(prob) = args.corner_inset_prob {
         base_cfg.corner_detach.inset_prob = prob.clamp(0.0, 1.0);
+    }
+    if args.variance_v3 {
+        base_cfg.realism.enable_variance_v3();
+    }
+    if let Some(p) = args.whatsapp_jpeg_prob {
+        base_cfg.realism.whatsapp_jpeg_tail_prob =
+            p.clamp(0.0, doc_photo_degrade::variance_v3::CAP_WHATSAPP_JPEG_TAIL);
+    }
+    if let Some(p) = args.oblique_keystone_prob {
+        base_cfg.realism.oblique_keystone_moire_prob = p;
+    }
+    if let Some(p) = args.mobile_scanner_prob {
+        base_cfg.realism.mobile_scanner_prob = p;
+    }
+    if let Some(p) = args.archival_pdf_prob {
+        base_cfg.realism.archival_pdf_jbig2_prob = p;
+    }
+    if let Some(p) = args.pwm_banding_prob {
+        base_cfg.realism.pwm_banding_prob = p;
+    }
+    if let Some(p) = args.low_page_fill_prob {
+        base_cfg.realism.low_page_fill_prob = p;
+    }
+    if let Some(p) = args.viewer_ui_prob {
+        base_cfg.realism.viewer_ui_chrome_prob = p;
+    }
+    if let Some(p) = args.binding_sliver_prob {
+        base_cfg.realism.binding_sliver_stamp_prob = p;
     }
     base_cfg.validate()?;
 

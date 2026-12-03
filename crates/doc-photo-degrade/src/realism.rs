@@ -101,6 +101,24 @@ pub struct RealismConfig {
     pub enable_edge_occluder: bool,
     /// Optional margin-safe music-stand bottom metal ledge.
     pub enable_stand_ledge: bool,
+
+    // --- Wave 4: VARIANCE.md v3 §4.1 & §4.3 Real-World Capture Artifacts (default off) ---
+    /// Oblique stand keystone (`>12°`, content-safe fitted) + screen moiré interference probability (`<= 0.05` cap).
+    pub oblique_keystone_moire_prob: f32,
+    /// Mobile scanner-app adaptive thresholding (CamScanner/Adobe Scan halo + thin-line erosion) probability (`<= 0.08` cap).
+    pub mobile_scanner_prob: f32,
+    /// Archival PDF-scan JBIG2/DjVu/MRC 1-bit quantization & 1-px dropout probability (`<= 0.08` cap).
+    pub archival_pdf_jbig2_prob: f32,
+    /// Rolling-shutter / fluorescent / LED PWM horizontal banding probability (`<= 0.04` cap).
+    pub pwm_banding_prob: f32,
+    /// Uncropped low page-fill framing (`55–80%` fill with desk/music-stand/keybed/peeking-sheet) probability (`<= 0.08` cap).
+    pub low_page_fill_prob: f32,
+    /// Digital viewer / app screenshot UI chrome (toolbar/scrollbar/page-number, content-safe) probability (`<= 0.05` cap).
+    pub viewer_ui_chrome_prob: f32,
+    /// Opposite-page sliver (`<=8%` width) + spiral binding wire + library ink stamp probability (`<= 0.12` cap).
+    pub binding_sliver_stamp_prob: f32,
+    /// Explicit WhatsApp/messaging JPEG tail (`q ∈ [40, 70]`) probability (`<= 0.05` cap).
+    pub whatsapp_jpeg_tail_prob: f32,
 }
 
 impl Default for RealismConfig {
@@ -144,6 +162,14 @@ impl RealismConfig {
             enable_gutter_emboss: true,
             enable_edge_occluder: true,
             enable_stand_ledge: false,
+            oblique_keystone_moire_prob: 0.0,
+            mobile_scanner_prob: 0.0,
+            archival_pdf_jbig2_prob: 0.0,
+            pwm_banding_prob: 0.0,
+            low_page_fill_prob: 0.0,
+            viewer_ui_chrome_prob: 0.0,
+            binding_sliver_stamp_prob: 0.0,
+            whatsapp_jpeg_tail_prob: 0.0,
         }
     }
 
@@ -181,6 +207,14 @@ impl RealismConfig {
             enable_gutter_emboss: false,
             enable_edge_occluder: false,
             enable_stand_ledge: false,
+            oblique_keystone_moire_prob: 0.0,
+            mobile_scanner_prob: 0.0,
+            archival_pdf_jbig2_prob: 0.0,
+            pwm_banding_prob: 0.0,
+            low_page_fill_prob: 0.0,
+            viewer_ui_chrome_prob: 0.0,
+            binding_sliver_stamp_prob: 0.0,
+            whatsapp_jpeg_tail_prob: 0.0,
         }
     }
 
@@ -220,7 +254,63 @@ impl RealismConfig {
             enable_gutter_emboss: false,
             enable_edge_occluder: false,
             enable_stand_ledge: false,
+            oblique_keystone_moire_prob: 0.0,
+            mobile_scanner_prob: 0.0,
+            archival_pdf_jbig2_prob: 0.0,
+            pwm_banding_prob: 0.0,
+            low_page_fill_prob: 0.0,
+            viewer_ui_chrome_prob: 0.0,
+            binding_sliver_stamp_prob: 0.0,
+            whatsapp_jpeg_tail_prob: 0.0,
         }
+    }
+
+    /// Enable all 7 `VARIANCE.md` v3 §4.3 real-world capture artifacts and the
+    /// WhatsApp/messaging JPEG tail at their bounded target midpoints.
+    pub fn enable_variance_v3(&mut self) {
+        use crate::variance_v3::*;
+        self.oblique_keystone_moire_prob = TARGET_OBLIQUE_KEYSTONE_MOIRE;
+        self.mobile_scanner_prob = TARGET_MOBILE_SCANNER;
+        self.archival_pdf_jbig2_prob = TARGET_ARCHIVAL_PDF_JBIG2;
+        self.pwm_banding_prob = TARGET_PWM_BANDING;
+        self.low_page_fill_prob = TARGET_LOW_PAGE_FILL;
+        self.viewer_ui_chrome_prob = TARGET_VIEWER_UI_CHROME;
+        self.binding_sliver_stamp_prob = TARGET_BINDING_SLIVER_STAMP;
+        self.whatsapp_jpeg_tail_prob = TARGET_WHATSAPP_JPEG_TAIL;
+    }
+
+    /// Return a copy with all `VARIANCE.md` v3 §4.3 capture artifacts and
+    /// WhatsApp JPEG tail enabled at their bounded target midpoints.
+    pub fn with_variance_v3(mut self) -> Self {
+        self.enable_variance_v3();
+        self
+    }
+
+    /// Clamp all `VARIANCE.md` v3 §4.1 & §4.3 probabilities to their hard upper-bound caps.
+    pub fn clamp_to_variance_v3_caps(&mut self) {
+        use crate::variance_v3::*;
+        self.oblique_keystone_moire_prob = self
+            .oblique_keystone_moire_prob
+            .clamp(0.0, CAP_OBLIQUE_KEYSTONE_MOIRE);
+        self.mobile_scanner_prob = self.mobile_scanner_prob.clamp(0.0, CAP_MOBILE_SCANNER);
+        self.archival_pdf_jbig2_prob = self
+            .archival_pdf_jbig2_prob
+            .clamp(0.0, CAP_ARCHIVAL_PDF_JBIG2);
+        self.pwm_banding_prob = self.pwm_banding_prob.clamp(0.0, CAP_PWM_BANDING);
+        self.low_page_fill_prob = self.low_page_fill_prob.clamp(0.0, CAP_LOW_PAGE_FILL);
+        self.viewer_ui_chrome_prob = self.viewer_ui_chrome_prob.clamp(0.0, CAP_VIEWER_UI_CHROME);
+        self.binding_sliver_stamp_prob = self
+            .binding_sliver_stamp_prob
+            .clamp(0.0, CAP_BINDING_SLIVER_STAMP);
+        self.whatsapp_jpeg_tail_prob = self
+            .whatsapp_jpeg_tail_prob
+            .clamp(0.0, CAP_WHATSAPP_JPEG_TAIL);
+    }
+
+    /// Set the explicit WhatsApp/messaging JPEG tail probability, clamped to the `<= 0.05` cap.
+    pub fn with_whatsapp_jpeg_tail(mut self, prob: f32) -> Self {
+        self.whatsapp_jpeg_tail_prob = prob.clamp(0.0, crate::variance_v3::CAP_WHATSAPP_JPEG_TAIL);
+        self
     }
 }
 
