@@ -98,6 +98,373 @@ pub const DEFAULT_STICKY_PROB: f32 = 0.05;
 /// creases on most synthetic phone captures.
 pub const DEFAULT_HOLE_PROB: f32 = 0.10;
 
+/// Default probability of placing procedural Spiral / Wire-O / Plastic-Comb
+/// binding along a quiet margin for sheet-music / `variance_v3` profiles.
+pub const DEFAULT_SHEET_MUSIC_SPIRAL_PROB: f32 = 0.12;
+
+/// Spiral binding edge: left margin (`0`).
+pub const SPIRAL_EDGE_LEFT: u8 = 0;
+/// Spiral binding edge: right margin (`1`).
+pub const SPIRAL_EDGE_RIGHT: u8 = 1;
+/// Spiral binding edge: top margin (`2`).
+pub const SPIRAL_EDGE_TOP: u8 = 2;
+
+/// Spiral binding style: helical single-wire coil (`0`).
+pub const SPIRAL_STYLE_WIRE_SPIRAL: u8 = 0;
+/// Spiral binding style: twin-loop Wire-O metallic double-ring (`1`).
+pub const SPIRAL_STYLE_TWIN_LOOP_WIRE_O: u8 = 1;
+/// Spiral binding style: plastic comb spine + curved flat teeth (`2`).
+pub const SPIRAL_STYLE_PLASTIC_COMB: u8 = 2;
+
+/// Sampled knobs for deterministic procedural Spiral / Wire-O / Plastic-Comb binding.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct SpiralBindingParams {
+    pub enabled: bool,
+    /// Binding edge: `0 = left`, `1 = right`, `2 = top`.
+    pub edge: u8,
+    /// Binding style: `0 = wire_spiral`, `1 = twin_loop_wire_o`, `2 = plastic_comb`.
+    pub style: u8,
+    pub pitch_px: f32,
+    pub hole_rx: f32,
+    pub hole_ry: f32,
+    pub wire_thickness_px: f32,
+    pub margin_inset_px: f32,
+}
+
+/// Sample and render deterministic procedural Spiral / Wire-O / Plastic-Comb
+/// binding along a margin-safe edge (`0=left`, `1=right`, `2=top`).
+///
+/// `avail_margins_lrt` specifies `[avail_left, avail_right, avail_top]` safe
+/// margin budgets in pixels (already clamped to `frame_quiet_px - frame_safe_px`).
+/// Every synthesized pixel (punched holes, curved wire/comb loops, specular
+/// ridge, and drop shadow) stays strictly within `[0, margin_inset_px)` of the
+/// chosen edge so notation/clefs are never occluded.
+pub fn apply_spiral_binding(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    spiral_prob: f32,
+    avail_margins_lrt: [u32; 3],
+    desk_rgb: [f32; 3],
+) -> SpiralBindingParams {
+    let prob = spiral_prob.clamp(0.0, 1.0);
+    if prob <= 0.0 || w < 24 || h < 24 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return SpiralBindingParams::default();
+    }
+    if rng.gen::<f32>() >= prob {
+        return SpiralBindingParams::default();
+    }
+
+    const MIN_MARGIN_PX: u32 = 6;
+    // Prefer left/right (42.5% each) and top (15%), falling back to any edge with enough quiet margin.
+    let roll: f32 = rng.gen();
+    let order: [u8; 3] = if roll < 0.425 {
+        [SPIRAL_EDGE_LEFT, SPIRAL_EDGE_RIGHT, SPIRAL_EDGE_TOP]
+    } else if roll < 0.85 {
+        [SPIRAL_EDGE_RIGHT, SPIRAL_EDGE_LEFT, SPIRAL_EDGE_TOP]
+    } else {
+        [SPIRAL_EDGE_TOP, SPIRAL_EDGE_LEFT, SPIRAL_EDGE_RIGHT]
+    };
+
+    let Some(edge) = order
+        .into_iter()
+        .find(|&e| avail_margins_lrt[e as usize] >= MIN_MARGIN_PX)
+    else {
+        return SpiralBindingParams::default();
+    };
+
+    let avail = avail_margins_lrt[edge as usize];
+    let style = rng.gen_range(0..3u8);
+    let min_dim = w.min(h) as f32;
+    let span = if edge == SPIRAL_EDGE_TOP {
+        w as f32
+    } else {
+        h as f32
+    };
+
+    let want_inset = (min_dim * rng.gen_range(0.032..0.058)).clamp(MIN_MARGIN_PX as f32, 96.0);
+    let margin_inset_px = want_inset.min(avail as f32);
+    if margin_inset_px < MIN_MARGIN_PX as f32 {
+        return SpiralBindingParams::default();
+    }
+
+    let n_coils = rng.gen_range(12.0..24.0f32);
+    let pitch_px = (span / n_coils).clamp(10.0, (span * 0.20).max(10.0));
+
+    let (hole_rx, hole_ry, wire_thickness_px) = match style {
+        SPIRAL_STYLE_WIRE_SPIRAL => {
+            let rx = (margin_inset_px * rng.gen_range(0.16..0.22)).clamp(1.2, margin_inset_px * 0.25);
+            let ry = (rx * rng.gen_range(0.95..1.15)).min(pitch_px * 0.28);
+            let wt = (pitch_px * rng.gen_range(0.09..0.15)).clamp(1.2, (ry * 1.15).max(1.8));
+            (rx, ry, wt)
+        }
+        SPIRAL_STYLE_TWIN_LOOP_WIRE_O => {
+            let rx = (margin_inset_px * rng.gen_range(0.17..0.23)).clamp(1.3, margin_inset_px * 0.26);
+            let ry = (rx * rng.gen_range(1.10..1.35)).min(pitch_px * 0.30);
+            let wt = (pitch_px * rng.gen_range(0.06..0.10)).clamp(1.0, (ry * 0.65).max(1.4));
+            (rx, ry, wt)
+        }
+        _ => {
+            // Plastic comb: elongated rectangular punch slots + wide curved plastic teeth.
+            let rx = (margin_inset_px * rng.gen_range(0.14..0.20)).clamp(1.2, margin_inset_px * 0.24);
+            let ry = (pitch_px * rng.gen_range(0.24..0.34)).clamp(rx * 1.35, pitch_px * 0.38);
+            let wt = (ry * rng.gen_range(1.30..1.65)).clamp(2.4, pitch_px * 0.54);
+            (rx, ry, wt)
+        }
+    };
+
+    let color_variant = rng.gen_range(0..5u8);
+    let params = SpiralBindingParams {
+        enabled: true,
+        edge,
+        style,
+        pitch_px,
+        hole_rx,
+        hole_ry,
+        wire_thickness_px,
+        margin_inset_px,
+    };
+    render_spiral_binding(buf, w, h, &params, desk_rgb, color_variant);
+    params
+}
+
+/// Render a pre-sampled [`SpiralBindingParams`] onto an RGB `f32` buffer (`0..=255`).
+///
+/// Strictly modifies only pixels within `[0, floor(margin_inset_px))` from the
+/// binding edge (`0=left`, `1=right`, `2=top`), guaranteeing zero modification
+/// outside the safe margin strip.
+pub fn render_spiral_binding(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    params: &SpiralBindingParams,
+    desk_rgb: [f32; 3],
+    color_variant: u8,
+) {
+    if !params.enabled || params.margin_inset_px < 4.0 || params.pitch_px < 4.0 {
+        return;
+    }
+    if w == 0 || h == 0 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return;
+    }
+
+    let dim_u = if params.edge == SPIRAL_EDGE_TOP { h } else { w };
+    let dim_v = if params.edge == SPIRAL_EDGE_TOP { w } else { h };
+    let max_u = (params.margin_inset_px.floor() as u32).min(dim_u);
+    if max_u == 0 || dim_v == 0 {
+        return;
+    }
+
+    let m = max_u as f32;
+    let pitch = params.pitch_px.max(4.0);
+    let rx = params.hole_rx.clamp(1.0, (m * 0.30).max(1.0));
+    let ry = params.hole_ry.clamp(1.0, (pitch * 0.42).max(1.0));
+    let hole_u = (m - rx - 1.8).max(m * 0.52).min((m - rx - 0.5).max(1.0));
+    let wt = params.wire_thickness_px.max(1.0);
+
+    // Metallic/plastic base color & specular intensity per style.
+    let (base_col, spec_gain) = match params.style {
+        SPIRAL_STYLE_PLASTIC_COMB => match color_variant % 5 {
+            0..=2 => ([24.0f32, 26.0, 30.0], 78.0f32), // glossy black plastic
+            3 => ([28.0, 38.0, 62.0], 68.0),           // dark navy plastic
+            _ => ([218.0, 216.0, 210.0], 42.0),        // off-white plastic
+        },
+        _ => match color_variant % 5 {
+            0..=1 => ([34.0f32, 36.0, 42.0], 95.0f32), // black anodized wire
+            2..=3 => ([146.0, 152.0, 160.0], 92.0),    // brushed silver steel
+            _ => ([64.0, 68.0, 74.0], 88.0),           // gunmetal wire
+        },
+    };
+
+    let spine_u = m * 0.24;
+    let half_pitch = pitch * 0.5;
+
+    for v_i in 0..dim_v {
+        let vf = v_i as f32 + 0.5;
+        // Periodic coil center along the binding edge, inset by half_pitch from ends.
+        let k = ((vf - half_pitch) / pitch).round().max(0.0);
+        let vc = half_pitch + k * pitch;
+        let dv = vf - vc;
+
+        for u_i in 0..max_u {
+            let uf = u_i as f32 + 0.5;
+            let (px, py) = match params.edge {
+                SPIRAL_EDGE_LEFT => (u_i, v_i),
+                SPIRAL_EDGE_RIGHT => (w - 1 - u_i, v_i),
+                _ => (v_i, u_i),
+            };
+            let idx = ((py * w + px) * 3) as usize;
+
+            // --- 1. Punched hole showing desk color + inner depth shadow + subtle paper rim ---
+            let du_h = uf - hole_u;
+            let d_hole = match params.style {
+                SPIRAL_STYLE_WIRE_SPIRAL => (du_h / rx).hypot(dv / ry),
+                SPIRAL_STYLE_TWIN_LOOP_WIRE_O => {
+                    let ax = (du_h / rx).abs();
+                    let ay = (dv / ry).abs();
+                    (ax.powi(4) + ay.powi(4)).powf(0.25)
+                }
+                _ => {
+                    // Rounded rectangular slot for plastic comb.
+                    let qx = (du_h.abs() - rx * 0.72).max(0.0) / (rx * 0.28).max(0.5);
+                    let qy = (dv.abs() - ry * 0.78).max(0.0) / (ry * 0.22).max(0.5);
+                    if du_h.abs() <= rx * 0.72 && dv.abs() <= ry * 0.78 {
+                        (du_h.abs() / rx).max(dv.abs() / ry)
+                    } else {
+                        (qx.hypot(qy) - 1.0) * 0.28 + 1.0
+                    }
+                }
+            };
+
+            let inside_hole = d_hole <= 1.05;
+            if d_hole <= 1.08 {
+                let aa = ((1.08 - d_hole) / 0.16).clamp(0.0, 1.0);
+                // Crescent depth shadow inside the punched paper thickness.
+                let sh_u = ((du_h + rx * 0.30) / rx).clamp(-1.0, 1.0);
+                let sh_v = ((dv + ry * 0.25) / ry).clamp(-1.0, 1.0);
+                let inner_sh = (0.56 + 0.26 * (1.0 - (sh_u * sh_u + sh_v * sh_v).sqrt().min(1.0)))
+                    .clamp(0.45, 0.85);
+                for c in 0..3 {
+                    let hole_c = (desk_rgb[c] * inner_sh).clamp(0.0, 255.0);
+                    buf[idx + c] = (buf[idx + c] * (1.0 - aa) + hole_c * aa).clamp(0.0, 255.0);
+                }
+            } else if d_hole <= 1.32 {
+                // Subtle beveled paper-cut rim around the punched hole.
+                let rim_t = 1.0 - (d_hole - 1.08) / 0.24;
+                let rim_delta = if du_h + dv < 0.0 {
+                    -10.0 * rim_t
+                } else {
+                    12.0 * rim_t
+                };
+                for c in 0..3 {
+                    buf[idx + c] = (buf[idx + c] + rim_delta).clamp(0.0, 255.0);
+                }
+            }
+
+            // --- 2. Curved wire / twin-loop / plastic-comb bridge + specular ridge + drop shadow ---
+            let u_end = hole_u + rx * 0.30;
+            if uf > u_end + 2.5 {
+                continue;
+            }
+            let t = (uf / hole_u.max(1.0)).clamp(0.0, 1.0);
+
+            match params.style {
+                SPIRAL_STYLE_WIRE_SPIRAL => {
+                    // Helical slanted single coil arching from edge into hole.
+                    let slant = (t - 0.5) * pitch * 0.26;
+                    let arch_v = 4.0 * t * (1.0 - t) * pitch * 0.05;
+                    let v_wire = slant + arch_v;
+                    let dv_w = dv - v_wire;
+                    let hw = (wt * 0.5).max(0.7);
+                    let dw = dv_w.abs();
+
+                    if uf <= u_end && dw <= hw + 0.6 {
+                        let aa = ((hw + 0.6 - dw) / 1.2).clamp(0.0, 1.0);
+                        let norm_r = (dw / hw).min(1.0);
+                        let cyl = 0.58 + 0.42 * (1.0 - norm_r * norm_r).sqrt();
+                        let arch_lit = 0.78 + 0.22 * (PI * t).sin();
+                        let spec_d = (dv_w + hw * 0.30) / (hw * 0.32).max(0.4);
+                        let spec = (-spec_d * spec_d).exp() * spec_gain * (0.65 + 0.35 * (PI * t).sin());
+                        for c in 0..3 {
+                            let col = (base_col[c] * cyl * arch_lit + spec).clamp(0.0, 255.0);
+                            buf[idx + c] = (buf[idx + c] * (1.0 - aa) + col * aa).clamp(0.0, 255.0);
+                        }
+                    } else if !inside_hole && uf <= u_end + 1.5 && dv_w > hw && dv_w <= hw + wt * 1.15 {
+                        let st = 1.0 - (dv_w - hw) / (wt * 1.15).max(1.0);
+                        let atten = 1.0 - 0.34 * st * st;
+                        for c in 0..3 {
+                            buf[idx + c] *= atten;
+                        }
+                    }
+                }
+                SPIRAL_STYLE_TWIN_LOOP_WIRE_O => {
+                    // Twin parallel curved metallic loops entering each hole.
+                    let sep = (ry * 0.50).max(wt * 0.85);
+                    let hw = (wt * 0.5).max(0.6);
+                    let arch = 4.0 * t * (1.0 - t) * (sep * 0.14);
+                    let centers = [-sep + arch, sep - arch];
+                    let mut painted = false;
+                    for &c_off in &centers {
+                        let dv_w = dv - c_off;
+                        let dw = dv_w.abs();
+                        if uf <= u_end && dw <= hw + 0.5 {
+                            let aa = ((hw + 0.5 - dw) / 1.0).clamp(0.0, 1.0);
+                            let norm_r = (dw / hw).min(1.0);
+                            let cyl = 0.55 + 0.45 * (1.0 - norm_r * norm_r).sqrt();
+                            let arch_lit = 0.76 + 0.24 * (PI * t).sin();
+                            let spec_d = (dv_w + hw * 0.28) / (hw * 0.32).max(0.35);
+                            let spec = (-spec_d * spec_d).exp() * spec_gain * (0.6 + 0.4 * (PI * t).sin());
+                            for c in 0..3 {
+                                let col = (base_col[c] * cyl * arch_lit + spec).clamp(0.0, 255.0);
+                                buf[idx + c] =
+                                    (buf[idx + c] * (1.0 - aa) + col * aa).clamp(0.0, 255.0);
+                            }
+                            painted = true;
+                            break;
+                        }
+                    }
+                    if !painted && !inside_hole && uf <= u_end + 1.5 {
+                        for &c_off in &centers {
+                            let dv_w = dv - c_off;
+                            if dv_w > hw && dv_w <= hw + wt * 1.1 {
+                                let st = 1.0 - (dv_w - hw) / (wt * 1.1).max(1.0);
+                                let atten = 1.0 - 0.30 * st * st;
+                                for c in 0..3 {
+                                    buf[idx + c] *= atten;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Plastic comb: continuous outer spine + broad curved teeth into each slot.
+                    let hw = (wt * 0.5 * (1.0 - 0.14 * t)).max(1.2);
+                    let on_spine = uf <= spine_u;
+                    let on_tooth = uf <= u_end && dv.abs() <= hw + 0.5;
+                    if on_spine || on_tooth {
+                        let aa = if on_spine {
+                            1.0
+                        } else {
+                            ((hw + 0.5 - dv.abs()) / 1.0).clamp(0.0, 1.0)
+                        };
+                        // Curved glossy highlight ridge along the arched crest of the plastic comb.
+                        let crest_d = (t - 0.36) / 0.16;
+                        let spec = (-crest_d * crest_d).exp() * spec_gain;
+                        let body_shade = 0.80 + 0.20 * (PI * t).sin();
+                        let bevel = if !on_spine && (hw - dv.abs()).abs() < 1.2 {
+                            -8.0
+                        } else {
+                            0.0
+                        };
+                        for c in 0..3 {
+                            let col =
+                                (base_col[c] * body_shade + spec + bevel).clamp(0.0, 255.0);
+                            buf[idx + c] = (buf[idx + c] * (1.0 - aa) + col * aa).clamp(0.0, 255.0);
+                        }
+                    } else if !inside_hole && uf <= u_end + 2.0 {
+                        let sh_v = dv - hw;
+                        if sh_v > 0.0 && sh_v <= 3.5 {
+                            let st = 1.0 - sh_v / 3.5;
+                            let atten = 1.0 - 0.32 * st * st;
+                            for c in 0..3 {
+                                buf[idx + c] *= atten;
+                            }
+                        } else if uf > spine_u && uf <= spine_u + 3.0 {
+                            let st = 1.0 - (uf - spine_u) / 3.0;
+                            let atten = 1.0 - 0.24 * st * st;
+                            for c in 0..3 {
+                                buf[idx + c] *= atten;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Deterministic fast 2D hash returning a zero-mean value in `[-1.0, 1.0]`.
 #[inline]
 fn sticky_hash(x: u32, y: u32, seed: u64) -> f32 {
@@ -788,5 +1155,144 @@ mod tests {
             darkened_border_px > 0,
             "expected soft drop shadow outside sticky note edges"
         );
+    }
+
+    #[test]
+    fn spiral_binding_is_deterministic_and_respects_prob_zero() {
+        let (w, h) = (320u32, 420u32);
+        let base = vec![245.0f32; (w * h * 3) as usize];
+        let desk = [48.0, 34.0, 24.0];
+
+        // prob=0.0 is a strict no-op.
+        let mut off_buf = base.clone();
+        let mut r0 = ChaCha8Rng::seed_from_u64(77);
+        let p_off = apply_spiral_binding(&mut off_buf, w, h, &mut r0, 0.0, [40, 40, 40], desk);
+        assert!(!p_off.enabled);
+        assert_eq!(off_buf, base);
+
+        // Same seed produces bit-identical pixels and identical SpiralBindingParams.
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let mut ra = ChaCha8Rng::seed_from_u64(4242);
+        let mut rb = ChaCha8Rng::seed_from_u64(4242);
+        let pa = apply_spiral_binding(&mut a, w, h, &mut ra, 1.0, [36, 36, 36], desk);
+        let pb = apply_spiral_binding(&mut b, w, h, &mut rb, 1.0, [36, 36, 36], desk);
+        assert!(pa.enabled);
+        assert_eq!(pa, pb);
+        assert_eq!(a, b);
+        assert_ne!(a, base);
+        assert!(a.iter().all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)));
+    }
+
+    #[test]
+    fn spiral_binding_preserves_notation_bbox_zero_pixels_modified() {
+        let (w, h) = (320u32, 420u32);
+        // Notation bbox is [24..296, 20..400], leaving [24, 24, 20] quiet px minus safe=4 => [20, 20, 16].
+        let avail = [20u32, 20u32, 16u32];
+        let base = vec![248.0f32; (w * h * 3) as usize];
+        let desk = [44.0, 48.0, 54.0];
+
+        for seed in 0..48u64 {
+            let mut buf = base.clone();
+            let mut rng = ChaCha8Rng::seed_from_u64(seed + 100);
+            let p = apply_spiral_binding(&mut buf, w, h, &mut rng, 1.0, avail, desk);
+            assert!(p.enabled);
+            assert!(
+                p.margin_inset_px <= avail[p.edge as usize] as f32,
+                "seed {seed}: margin_inset_px {} exceeded avail {}",
+                p.margin_inset_px,
+                avail[p.edge as usize]
+            );
+            // Verify ZERO pixels modified inside notation bbox [24..296, 20..400].
+            for y in 20..400u32 {
+                for x in 24..296u32 {
+                    let idx = ((y * w + x) * 3) as usize;
+                    assert_eq!(
+                        &buf[idx..idx + 3],
+                        &[248.0, 248.0, 248.0],
+                        "seed {seed} (edge={}, style={}): pixel ({x},{y}) inside notation bbox was modified",
+                        p.edge,
+                        p.style
+                    );
+                }
+            }
+        }
+
+        // If all margins are too tight (< 6 px), binding must cleanly disable itself.
+        let mut tight = base.clone();
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let p_tight = apply_spiral_binding(&mut tight, w, h, &mut rng, 1.0, [4, 3, 5], desk);
+        assert!(!p_tight.enabled);
+        assert_eq!(tight, base);
+    }
+
+    #[test]
+    fn spiral_binding_all_three_styles_on_left_right_and_top_edges() {
+        let (w, h) = (256u32, 320u32);
+        let base = vec![246.0f32; (w * h * 3) as usize];
+        let desk = [40.0, 32.0, 24.0];
+        let inset = 22.0f32;
+
+        for edge in [SPIRAL_EDGE_LEFT, SPIRAL_EDGE_RIGHT, SPIRAL_EDGE_TOP] {
+            let mut style_buffers: Vec<Vec<f32>> = Vec::new();
+            for style in [
+                SPIRAL_STYLE_WIRE_SPIRAL,
+                SPIRAL_STYLE_TWIN_LOOP_WIRE_O,
+                SPIRAL_STYLE_PLASTIC_COMB,
+            ] {
+                let params = SpiralBindingParams {
+                    enabled: true,
+                    edge,
+                    style,
+                    pitch_px: 20.0,
+                    hole_rx: 4.0,
+                    hole_ry: if style == SPIRAL_STYLE_PLASTIC_COMB { 6.0 } else { 4.2 },
+                    wire_thickness_px: if style == SPIRAL_STYLE_PLASTIC_COMB {
+                        7.5
+                    } else if style == SPIRAL_STYLE_TWIN_LOOP_WIRE_O {
+                        1.8
+                    } else {
+                        2.6
+                    },
+                    margin_inset_px: inset,
+                };
+                let mut buf = base.clone();
+                render_spiral_binding(&mut buf, w, h, &params, desk, 0);
+
+                // Count modified pixels inside the binding strip vs outside.
+                let mut changed_in_strip = 0usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let in_strip = match edge {
+                            SPIRAL_EDGE_LEFT => x < inset as u32,
+                            SPIRAL_EDGE_RIGHT => x >= w - inset as u32,
+                            _ => y < inset as u32,
+                        };
+                        let idx = ((y * w + x) * 3) as usize;
+                        let modified = buf[idx..idx + 3] != base[idx..idx + 3];
+                        if in_strip {
+                            if modified {
+                                changed_in_strip += 1;
+                            }
+                        } else {
+                            assert!(
+                                !modified,
+                                "edge={edge}, style={style}: pixel ({x},{y}) outside margin_inset_px={inset} was modified"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    changed_in_strip > 100,
+                    "edge={edge}, style={style}: expected visible binding pixels in margin strip, got {changed_in_strip}"
+                );
+                assert!(buf.iter().all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)));
+                style_buffers.push(buf);
+            }
+            // All 3 styles must render visually distinct patterns on the same edge.
+            assert_ne!(style_buffers[0], style_buffers[1], "edge={edge}: wire_spiral vs twin_loop_wire_o must differ");
+            assert_ne!(style_buffers[0], style_buffers[2], "edge={edge}: wire_spiral vs plastic_comb must differ");
+            assert_ne!(style_buffers[1], style_buffers[2], "edge={edge}: twin_loop_wire_o vs plastic_comb must differ");
+        }
     }
 }

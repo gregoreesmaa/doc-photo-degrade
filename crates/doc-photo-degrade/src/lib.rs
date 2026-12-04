@@ -57,7 +57,7 @@ pub mod variance_v3;
 pub mod wear;
 
 pub use banks::{PaperWeaveProfile, WeaveStock};
-pub use capture::CaptureParams;
+pub use capture::{CaptureParams, SpiralBindingParams};
 pub use codecs::{collect_inputs, decode_image, encode_jpeg, write_artifact};
 pub use degrader::{DegradeError, Degrader, DegraderBuilder, DocumentProfile};
 pub use geometry::{
@@ -290,6 +290,7 @@ impl DegradeConfig {
             ("binding_sliver_stamp_prob", self.realism.binding_sliver_stamp_prob),
             ("whatsapp_jpeg_tail_prob", self.realism.whatsapp_jpeg_tail_prob),
             ("sticky_prob", self.realism.sticky_prob),
+            ("spiral_prob", self.realism.spiral_prob),
         ] {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
@@ -650,6 +651,9 @@ pub struct DegradeParams {
     /// Whether the explicit WhatsApp / messaging JPEG tail (`q ∈ [40, 70]`) triggered.
     #[serde(default)]
     pub whatsapp_jpeg_tail: bool,
+    /// Deterministic procedural Spiral / Wire-O / Plastic-Comb binding parameters.
+    #[serde(default)]
+    pub spiral_binding: SpiralBindingParams,
 }
 
 /// Degrade an in-memory `RgbImage` on the CPU backend.
@@ -2686,6 +2690,7 @@ fn degrade_image_inner(
         library_stamp_present: false,
         library_stamp_style: "none".to_string(),
         whatsapp_jpeg_tail,
+        spiral_binding: SpiralBindingParams::default(),
     };
 
     let occluder =
@@ -2703,6 +2708,73 @@ fn degrade_image_inner(
         &occluder,
         file_seed,
     );
+    if cfg.realism.spiral_prob > 0.0 && s > 0.05 {
+        let safe_x = ((frame_safe_px as f32) * scale_x).ceil().max(2.0) as u32;
+        let safe_y = ((frame_safe_px as f32) * scale_y).ceil().max(2.0) as u32;
+        let mut avail_left = ((frame_quiet_px[0]
+            .saturating_sub(frame_cut_px[0])
+            .saturating_sub(frame_safe_px)) as f32
+            * scale_x)
+            .floor() as u32;
+        let mut avail_right = ((frame_quiet_px[2]
+            .saturating_sub(frame_cut_px[2])
+            .saturating_sub(frame_safe_px)) as f32
+            * scale_x)
+            .floor() as u32;
+        let mut avail_top = ((frame_quiet_px[1]
+            .saturating_sub(frame_cut_px[1])
+            .saturating_sub(frame_safe_px)) as f32
+            * scale_y)
+            .floor() as u32;
+        let [cx0, cy0, cx1, cy1] = params.frame_content_bbox;
+        if cx1 > cx0 && cy1 > cy0 {
+            let rctx = reproject::ReprojectContext::new(&params);
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for (px, py) in [
+                (cx0 as f64, cy0 as f64),
+                (cx1 as f64, cy0 as f64),
+                (cx1 as f64, cy1 as f64),
+                (cx0 as f64, cy1 as f64),
+            ] {
+                let (ox, oy) = rctx.persp_to_output(px, py);
+                min_x = min_x.min(ox);
+                min_y = min_y.min(oy);
+                max_x = max_x.max(ox);
+                max_y = max_y.max(oy);
+            }
+            let ox0 = (min_x.floor().max(0.0) as u32).min(w.saturating_sub(1));
+            let oy0 = (min_y.floor().max(0.0) as u32).min(h.saturating_sub(1));
+            let ox1 = (max_x.ceil().max(0.0) as u32).min(w.saturating_sub(1));
+            let oy1 = (max_y.ceil().max(0.0) as u32).min(h.saturating_sub(1));
+            if ox1 > ox0 && oy1 > oy0 {
+                avail_left = avail_left.min(ox0.saturating_sub(safe_x));
+                avail_right =
+                    avail_right.min(w.saturating_sub(1).saturating_sub(ox1).saturating_sub(safe_x));
+                avail_top = avail_top.min(oy0.saturating_sub(safe_y));
+            }
+        }
+        let desk_rgb = match desk_surface.as_str() {
+            "walnut" => [48.0f32, 34.0, 24.0],
+            "oak" => [112.0, 84.0, 56.0],
+            "granite_laminate" => [88.0, 90.0, 94.0],
+            "slate" => [44.0, 48.0, 54.0],
+            "cloth" => [58.0, 56.0, 52.0],
+            _ => DESK_BG,
+        };
+        let mut spiral_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x5350_4952_414C_4249);
+        params.spiral_binding = capture::apply_spiral_binding(
+            &mut buf,
+            w,
+            h,
+            &mut spiral_rng,
+            cfg.realism.spiral_prob,
+            [avail_left, avail_right, avail_top],
+            desk_rgb,
+        );
+    }
     let scan_art = realism::apply_scanner_artifacts(
         &mut buf,
         w,
@@ -3389,5 +3461,71 @@ mod tests {
         }
         let _ = expected_test_dims;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn spiral_binding_end_to_end_margin_safe_deterministic_and_covers_all_styles_edges() {
+        let mut page = RgbImage::from_pixel(240, 320, image::Rgb([250, 248, 242]));
+        // Centered notation block leaving generous quiet margins (48 px L/R, 48 px T/B).
+        for y in (48..272).step_by(8) {
+            for x in 48..192 {
+                page.put_pixel(x, y, image::Rgb([18, 18, 18]));
+            }
+        }
+
+        // Legacy default keeps spiral_binding off (zero determinism impact).
+        let legacy = degrade_image(page.clone(), &cfg_base(42, 0.5)).unwrap();
+        assert!(!legacy.params.spiral_binding.enabled);
+
+        // Enabled via DegraderBuilder::spiral_prob(1.0) on SheetMusic profile.
+        let deg = Degrader::builder()
+            .profile(DocumentProfile::SheetMusic)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .spiral_prob(1.0)
+            .build()
+            .unwrap();
+
+        let mut seen_edges = [false; 3];
+        let mut seen_styles = [false; 3];
+        for seed in 0..40u64 {
+            let r1 = deg.degrade_image(&page, seed).unwrap();
+            let sb = &r1.params.spiral_binding;
+            assert!(sb.enabled, "seed {seed}: expected spiral binding enabled");
+            assert!(sb.edge < 3 && sb.style < 3);
+            seen_edges[sb.edge as usize] = true;
+            seen_styles[sb.style as usize] = true;
+
+            // Strict margin-safe bound against frame_quiet_px[side] - frame_cut_px[side] - frame_safe_px.
+            let (side, scale) = match sb.edge {
+                0 => (0usize, r1.params.scale_x),
+                1 => (2usize, r1.params.scale_x),
+                _ => (1usize, r1.params.scale_y),
+            };
+            let max_safe = ((r1.params.frame_quiet_px[side]
+                .saturating_sub(r1.params.frame_cut_px[side])
+                .saturating_sub(r1.params.frame_safe_px)) as f32
+                * scale)
+                .floor();
+            assert!(
+                sb.margin_inset_px <= max_safe + 1e-3,
+                "seed {seed}: margin_inset_px {} > safe budget {max_safe}",
+                sb.margin_inset_px
+            );
+
+            if seed < 4 {
+                let r2 = deg.degrade_image(&page, seed).unwrap();
+                assert_eq!(r1.image.as_raw(), r2.image.as_raw());
+                assert_eq!(r1.params.spiral_binding, r2.params.spiral_binding);
+            }
+        }
+        assert!(
+            seen_edges.iter().all(|&b| b),
+            "expected all 3 edges (left/right/top) sampled, got {seen_edges:?}"
+        );
+        assert!(
+            seen_styles.iter().all(|&b| b),
+            "expected all 3 styles (wire_spiral/twin_loop/plastic_comb) sampled, got {seen_styles:?}"
+        );
     }
 }

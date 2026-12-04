@@ -121,6 +121,8 @@ pub struct RealismConfig {
     pub whatsapp_jpeg_tail_prob: f32,
     /// Probability of placing a corner sticky note in capture handling (default `0.05` for phone, `0.0` for flat scanner).
     pub sticky_prob: f32,
+    /// Probability of placing deterministic Spiral / Wire-O / Plastic-Comb binding along a quiet margin (`0.0` default; enabled in `SheetMusic` & `variance_v3`).
+    pub spiral_prob: f32,
 }
 
 impl Default for RealismConfig {
@@ -173,6 +175,7 @@ impl RealismConfig {
             binding_sliver_stamp_prob: 0.0,
             whatsapp_jpeg_tail_prob: 0.0,
             sticky_prob: crate::capture::DEFAULT_STICKY_PROB,
+            spiral_prob: 0.0,
         }
     }
 
@@ -219,6 +222,7 @@ impl RealismConfig {
             binding_sliver_stamp_prob: 0.0,
             whatsapp_jpeg_tail_prob: 0.0,
             sticky_prob: 0.0,
+            spiral_prob: 0.0,
         }
     }
 
@@ -267,6 +271,7 @@ impl RealismConfig {
             binding_sliver_stamp_prob: 0.0,
             whatsapp_jpeg_tail_prob: 0.0,
             sticky_prob: crate::capture::DEFAULT_STICKY_PROB,
+            spiral_prob: 0.0,
         }
     }
 
@@ -282,6 +287,9 @@ impl RealismConfig {
         self.viewer_ui_chrome_prob = TARGET_VIEWER_UI_CHROME;
         self.binding_sliver_stamp_prob = TARGET_BINDING_SLIVER_STAMP;
         self.whatsapp_jpeg_tail_prob = TARGET_WHATSAPP_JPEG_TAIL;
+        self.spiral_prob = self
+            .spiral_prob
+            .max(crate::capture::DEFAULT_SHEET_MUSIC_SPIRAL_PROB);
     }
 
     /// Return a copy with all `VARIANCE.md` v3 §4.3 capture artifacts and

@@ -312,6 +312,7 @@ impl DocumentProfile {
                     archival_paper_scale: 0.65,
                     enable_plate_mark: true,
                     enable_stand_ledge: true,
+                    spiral_prob: crate::capture::DEFAULT_SHEET_MUSIC_SPIRAL_PROB,
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -497,6 +498,7 @@ pub struct DegraderBuilder {
     variance_v3: bool,
     whatsapp_jpeg_tail_prob: Option<f32>,
     sticky_prob: Option<f32>,
+    spiral_prob: Option<f32>,
 }
 
 impl Default for DegraderBuilder {
@@ -521,6 +523,7 @@ impl Default for DegraderBuilder {
             variance_v3: false,
             whatsapp_jpeg_tail_prob: None,
             sticky_prob: None,
+            spiral_prob: None,
         }
     }
 }
@@ -642,6 +645,12 @@ impl DegraderBuilder {
         self
     }
 
+    /// Set the procedural Spiral / Wire-O / Plastic-Comb binding probability in `[0.0, 1.0]`.
+    pub fn spiral_prob(mut self, prob: f32) -> Self {
+        self.spiral_prob = Some(prob);
+        self
+    }
+
     /// Validate configuration, initialize the requested backend, and construct a [`Degrader`].
     pub fn build(self) -> Result<Degrader, DegradeError> {
         let mut cfg = DegradeConfig {
@@ -708,6 +717,15 @@ impl DegraderBuilder {
                 });
             }
             cfg.realism.sticky_prob = p;
+        }
+        if let Some(p) = self.spiral_prob {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(DegradeError::InvalidConfig {
+                    field: "spiral_prob",
+                    detail: format!("must be finite and in [0.0, 1.0], got {p}"),
+                });
+            }
+            cfg.realism.spiral_prob = p;
         }
 
         // Validate config fields with structured errors.
