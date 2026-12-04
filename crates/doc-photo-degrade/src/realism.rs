@@ -123,6 +123,12 @@ pub struct RealismConfig {
     pub sticky_prob: f32,
     /// Probability of placing deterministic Spiral / Wire-O / Plastic-Comb binding along a quiet margin (`0.0` default; enabled in `SheetMusic` & `variance_v3`).
     pub spiral_prob: f32,
+    /// Optional upper-bound cap on pencil marking probability (`None` = legacy `s * 0.6`).
+    pub pencil_prob_cap: Option<f32>,
+    /// Optional upper-bound cap on highlighter band probability (`None` = legacy `s * 0.4`).
+    pub highlighter_prob_cap: Option<f32>,
+    /// Optional minimum base JPEG quality (`None` = legacy `[30, 95]` formula; `Some(75)` remaps base quality into `[75, 95]`).
+    pub min_base_jpeg_quality: Option<u8>,
 }
 
 impl Default for RealismConfig {
@@ -176,6 +182,9 @@ impl RealismConfig {
             whatsapp_jpeg_tail_prob: 0.0,
             sticky_prob: crate::capture::DEFAULT_STICKY_PROB,
             spiral_prob: 0.0,
+            pencil_prob_cap: None,
+            highlighter_prob_cap: None,
+            min_base_jpeg_quality: None,
         }
     }
 
@@ -223,6 +232,9 @@ impl RealismConfig {
             whatsapp_jpeg_tail_prob: 0.0,
             sticky_prob: 0.0,
             spiral_prob: 0.0,
+            pencil_prob_cap: None,
+            highlighter_prob_cap: None,
+            min_base_jpeg_quality: None,
         }
     }
 
@@ -272,6 +284,9 @@ impl RealismConfig {
             whatsapp_jpeg_tail_prob: 0.0,
             sticky_prob: crate::capture::DEFAULT_STICKY_PROB,
             spiral_prob: 0.0,
+            pencil_prob_cap: None,
+            highlighter_prob_cap: None,
+            min_base_jpeg_quality: None,
         }
     }
 

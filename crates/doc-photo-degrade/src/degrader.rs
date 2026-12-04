@@ -24,6 +24,8 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use image::RgbImage;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 
 use crate::banks::PaperWeaveProfile;
 use crate::geometry::CornerDetachConfig;
@@ -319,6 +321,105 @@ impl DocumentProfile {
             }
         }
         cfg.toggles.fast_banks = fast_banks;
+        cfg.capture_profile = self.as_str().to_string();
+    }
+}
+
+/// Isolated domain tag for deterministic per-file [`ProfileMix`] sampling
+/// (never perturbs the main pipeline RNG stream).
+const TAG_PROFILE_MIX: u64 = 0x5634_5052_4F46_4D58;
+
+/// Multi-profile capture distribution sampled deterministically per file seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ProfileMix {
+    /// Fixed single [`DocumentProfile`] (default; preserves existing behavior bit-identically).
+    #[default]
+    Single,
+    /// `VARIANCE.md` v4 deterministic per-file capture profile mix:
+    /// - `65%` [`DocumentProfile::SheetMusic`] (stand-mounted / clean-ish music photo, `q >= 75` for `>= 94%` of pages)
+    /// - `15%` [`DocumentProfile::PhonePhoto`] (handheld oblique/lighting)
+    /// - `10%` [`DocumentProfile::PhotocopyXerox`] (high-contrast B&W xerox/scanner)
+    /// - `10%` [`DocumentProfile::BookGutterBend`] (open book spine/gutter)
+    ///
+    /// Clamps `pencil_prob <= 0.12`, `highlighter_prob <= 0.10`,
+    /// `low_jpeg_q_lt70_prob <= 0.06`, and enables margin-safe `spiral_binding`
+    /// at `~12%` across portrait and landscape pages.
+    VarianceV4,
+}
+
+impl ProfileMix {
+    /// Parse a profile mix from its canonical name (or common alias), case-insensitively.
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "single" | "none" | "fixed" => Some(ProfileMix::Single),
+            "variance_v4" | "variance-v4" | "variancev4" | "v4" => Some(ProfileMix::VarianceV4),
+            _ => None,
+        }
+    }
+
+    /// Canonical snake_case profile-mix name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProfileMix::Single => "single",
+            ProfileMix::VarianceV4 => "variance_v4",
+        }
+    }
+
+    /// Deterministically sample a [`DocumentProfile`] for `file_seed`, or `None` for [`ProfileMix::Single`].
+    pub fn sample_profile(&self, file_seed: u64) -> Option<DocumentProfile> {
+        match self {
+            ProfileMix::Single => None,
+            ProfileMix::VarianceV4 => {
+                let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_PROFILE_MIX);
+                let r: f32 = rng.gen();
+                Some(if r < 0.65 {
+                    DocumentProfile::SheetMusic
+                } else if r < 0.80 {
+                    DocumentProfile::PhonePhoto
+                } else if r < 0.90 {
+                    DocumentProfile::PhotocopyXerox
+                } else {
+                    DocumentProfile::BookGutterBend
+                })
+            }
+        }
+    }
+
+    /// Apply this profile mix for `file_seed` onto `cfg`, returning the sampled
+    /// [`DocumentProfile`] when active. Preserves `seed`, `max_width`, `train_width`,
+    /// `masks`, and `toggles.fast_banks`.
+    pub fn apply_for_seed(&self, cfg: &mut DegradeConfig, file_seed: u64) -> Option<DocumentProfile> {
+        let profile = self.sample_profile(file_seed)?;
+        profile.apply_to_config(cfg);
+        if matches!(self, ProfileMix::VarianceV4) {
+            cfg.realism.pencil_prob_cap = Some(0.12);
+            cfg.realism.highlighter_prob_cap = Some(0.10);
+            cfg.realism.min_base_jpeg_quality = Some(75);
+            cfg.realism.whatsapp_jpeg_tail_prob = 0.04;
+            // ~12% overall spiral binding rate (0% on BookGutterBend so open-book gutter
+            // never collides with spiral coils; 13.5% on the other 90% => ~12.15% overall).
+            cfg.realism.spiral_prob = if matches!(profile, DocumentProfile::BookGutterBend) {
+                0.0
+            } else {
+                0.135
+            };
+        }
+        Some(profile)
+    }
+}
+
+impl fmt::Display for ProfileMix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProfileMix {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_name(s).ok_or_else(|| format!("unknown profile mix `{s}`"))
     }
 }
 
@@ -341,6 +442,9 @@ impl FromStr for DocumentProfile {
 pub struct Degrader {
     config: DegradeConfig,
     profile: DocumentProfile,
+    profile_mix: ProfileMix,
+    scale_min_override: Option<f32>,
+    jpeg_quality_override: Option<Option<u8>>,
     #[cfg(feature = "gpu")]
     gpu: Option<Gpu>,
 }
@@ -349,6 +453,7 @@ impl fmt::Debug for Degrader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Degrader")
             .field("profile", &self.profile)
+            .field("profile_mix", &self.profile_mix)
             .field("active_backend", &self.active_backend())
             .field("config", &self.config)
             .finish()
@@ -390,6 +495,11 @@ impl Degrader {
         self.profile
     }
 
+    /// The [`ProfileMix`] configured on this degrader.
+    pub fn profile_mix(&self) -> ProfileMix {
+        self.profile_mix
+    }
+
     /// Base [`DegradeConfig`] used for degradation calls.
     pub fn config(&self) -> &DegradeConfig {
         &self.config
@@ -401,6 +511,15 @@ impl Degrader {
             return Err(DegradeError::EmptyImage);
         }
         let mut cfg = self.config.clone();
+        if self.profile_mix != ProfileMix::Single {
+            self.profile_mix.apply_for_seed(&mut cfg, seed);
+            if let Some(sm) = self.scale_min_override {
+                cfg.scale_min = sm;
+            }
+            if let Some(jq) = self.jpeg_quality_override {
+                cfg.jpeg_quality = jq;
+            }
+        }
         cfg.seed = seed;
         #[cfg(feature = "gpu")]
         {
@@ -481,6 +600,7 @@ impl Degrader {
 pub struct DegraderBuilder {
     seed: u64,
     profile: DocumentProfile,
+    profile_mix: ProfileMix,
     strength: Option<f32>,
     backend: BackendPreference,
     max_width: u32,
@@ -506,6 +626,7 @@ impl Default for DegraderBuilder {
         Self {
             seed: 0,
             profile: DocumentProfile::PhonePhoto,
+            profile_mix: ProfileMix::Single,
             strength: None,
             backend: BackendPreference::Auto,
             max_width: 2480,
@@ -539,6 +660,12 @@ impl DegraderBuilder {
     /// Select a domain [`DocumentProfile`].
     pub fn profile(mut self, profile: DocumentProfile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Select a per-seed [`ProfileMix`] (e.g. [`ProfileMix::VarianceV4`]).
+    pub fn profile_mix(mut self, profile_mix: ProfileMix) -> Self {
+        self.profile_mix = profile_mix;
         self
     }
 
@@ -770,6 +897,9 @@ impl DegraderBuilder {
         Ok(Degrader {
             config: cfg,
             profile: self.profile,
+            profile_mix: self.profile_mix,
+            scale_min_override: self.scale_min,
+            jpeg_quality_override: self.jpeg_quality,
             #[cfg(feature = "gpu")]
             gpu,
         })
@@ -911,5 +1041,141 @@ mod tests {
     fn auto_gpu_constructs_cleanly() {
         let degrader = Degrader::auto_gpu().expect("auto_gpu must fall back to CPU if needed");
         assert!(matches!(degrader.active_backend(), "gpu" | "cpu"));
+    }
+
+    #[test]
+    fn profile_mix_variance_v4_determinism_distribution_and_json_fields() {
+        assert_eq!(
+            ProfileMix::from_str_name("variance_v4"),
+            Some(ProfileMix::VarianceV4)
+        );
+        assert_eq!(
+            ProfileMix::from_str_name("variance-v4"),
+            Some(ProfileMix::VarianceV4)
+        );
+        assert_eq!(ProfileMix::VarianceV4.as_str(), "variance_v4");
+        assert_eq!(ProfileMix::Single.as_str(), "single");
+
+        let degrader = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV4)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .expect("VarianceV4 builder must succeed");
+        assert_eq!(degrader.profile_mix(), ProfileMix::VarianceV4);
+
+        // Portrait page with generous quiet margins (22% each side) so spiral binding can attach.
+        let portrait = sample_doc(128, 160);
+        // Landscape page to also cover landscape top/left spiral binding.
+        let landscape = sample_doc(160, 128);
+
+        // 1. Determinism check on both portrait and landscape.
+        let det_a = degrader.degrade_image(&portrait, 777).unwrap();
+        let det_b = degrader.degrade_image(&portrait, 777).unwrap();
+        assert_eq!(det_a.image.as_raw(), det_b.image.as_raw());
+        assert_eq!(det_a.params.capture_profile, det_b.params.capture_profile);
+        assert_eq!(det_a.params.binding_mode, det_b.params.binding_mode);
+        assert_eq!(det_a.params.jpeg_quality, det_b.params.jpeg_quality);
+
+        // 2. Distribution across N=200 seeds (alternating portrait & landscape).
+        const N: usize = 200;
+        let mut profile_counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut binding_counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut pencil_hits = 0usize;
+        let mut highlight_hits = 0usize;
+        let mut q_lt70_hits = 0usize;
+        let mut spiral_hits = 0usize;
+
+        for i in 0..N {
+            let seed = 10_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+            let page = if i % 4 == 0 { &landscape } else { &portrait };
+            let res = degrader.degrade_image(page, seed).unwrap();
+            let p = &res.params;
+
+            *profile_counts
+                .entry(p.capture_profile.clone())
+                .or_insert(0) += 1;
+            *binding_counts.entry(p.binding_mode.clone()).or_insert(0) += 1;
+
+            if p.pencil_count > 0 {
+                pencil_hits += 1;
+            }
+            if p.highlight != "none" && !p.highlight.is_empty() {
+                highlight_hits += 1;
+            }
+            if p.jpeg_quality < 70 {
+                q_lt70_hits += 1;
+            }
+            if p.spiral_binding.enabled {
+                spiral_hits += 1;
+                assert!(
+                    matches!(
+                        p.binding_mode.as_str(),
+                        "spiral_left" | "spiral_right" | "spiral_top" | "comb"
+                    ),
+                    "unexpected binding_mode {} when spiral_binding.enabled=true",
+                    p.binding_mode
+                );
+            }
+
+            // 3. JSON serialization round-trip of capture_profile & binding_mode.
+            if i < 10 {
+                let json = serde_json::to_string(p).expect("serialize DegradeParams");
+                assert!(json.contains("\"capture_profile\""));
+                assert!(json.contains("\"binding_mode\""));
+                let back: crate::DegradeParams =
+                    serde_json::from_str(&json).expect("deserialize DegradeParams");
+                assert_eq!(back.capture_profile, p.capture_profile);
+                assert_eq!(back.binding_mode, p.binding_mode);
+            }
+        }
+
+        // All 4 VarianceV4 profiles must be present.
+        for expected in [
+            "sheet-music",
+            "phone-photo",
+            "photocopy-xerox",
+            "book-gutter-bend",
+        ] {
+            let cnt = *profile_counts.get(expected).unwrap_or(&0);
+            assert!(
+                cnt > 0,
+                "VarianceV4 missing profile `{expected}`; counts={profile_counts:?}"
+            );
+        }
+        // SheetMusic should be the dominant profile (~65%).
+        let sm_cnt = *profile_counts.get("sheet-music").unwrap_or(&0);
+        assert!(
+            sm_cnt >= 100 && sm_cnt <= 160,
+            "expected SheetMusic ~65% of {N}, got {sm_cnt} ({profile_counts:?})"
+        );
+        // BookGutterBend should emit binding_mode = "book_gutter".
+        assert!(
+            *binding_counts.get("book_gutter").unwrap_or(&0) > 0,
+            "expected book_gutter binding_mode; counts={binding_counts:?}"
+        );
+
+        let pencil_pct = pencil_hits as f64 / N as f64;
+        let highlight_pct = highlight_hits as f64 / N as f64;
+        let q_lt70_pct = q_lt70_hits as f64 / N as f64;
+        let spiral_pct = spiral_hits as f64 / N as f64;
+
+        assert!(
+            pencil_pct <= 0.15,
+            "pencil rate {pencil_pct:.3} exceeded 15% ({pencil_hits}/{N})"
+        );
+        assert!(
+            highlight_pct <= 0.13,
+            "highlighter rate {highlight_pct:.3} exceeded 13% ({highlight_hits}/{N})"
+        );
+        assert!(
+            q_lt70_pct <= 0.10,
+            "q<70 rate {q_lt70_pct:.3} exceeded 10% ({q_lt70_hits}/{N})"
+        );
+        assert!(
+            spiral_pct >= 0.05,
+            "spiral_binding rate {spiral_pct:.3} below 5% ({spiral_hits}/{N})"
+        );
     }
 }

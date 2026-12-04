@@ -4,7 +4,7 @@
 use clap::Parser;
 use doc_photo_degrade::{
     collect_inputs, encode_jpeg, write_artifact, DegradeConfig, DocumentProfile, MaskFormat,
-    MaskRequest, Preset, StageToggles,
+    MaskRequest, Preset, ProfileMix, StageToggles,
 };
 use image::ImageFormat;
 use std::path::PathBuf;
@@ -27,6 +27,12 @@ struct Args {
     /// or `sheet-music`. Explicit CLI flags override profile defaults.
     #[arg(long)]
     profile: Option<String>,
+
+    /// Per-file deterministic profile mix: `single` or `variance_v4`
+    /// (65% sheet-music, 15% phone-photo, 10% photocopy-xerox, 10% book-gutter-bend,
+    /// clamped pencil/highlighter/low-JPEG, ~12% margin-safe spiral binding).
+    #[arg(long, conflicts_with = "profile")]
+    profile_mix: Option<String>,
 
     /// Pipeline preset: `full` or `reduced`.
     #[arg(long)]
@@ -190,6 +196,15 @@ fn run(args: &Args) -> Result<(), String> {
         ..DegradeConfig::default()
     };
 
+    let selected_profile_mix = if let Some(ref mix_name) = args.profile_mix {
+        let m = ProfileMix::from_str_name(mix_name).ok_or_else(|| {
+            format!("--profile-mix must be one of [single, variance_v4], got `{mix_name}`")
+        })?;
+        Some(m)
+    } else {
+        None
+    };
+
     let selected_profile = if let Some(ref name) = args.profile {
         let p = DocumentProfile::from_str_name(name).ok_or_else(|| {
             let valid = DocumentProfile::ALL
@@ -304,6 +319,9 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(p) = selected_profile {
         println!("document profile: {}", p.as_str());
     }
+    if let Some(m) = selected_profile_mix {
+        println!("profile mix: {}", m.as_str());
+    }
     if base_cfg.toggles.preset_name() != "full" {
         println!("pipeline preset: {}", base_cfg.toggles.preset_name());
     }
@@ -335,6 +353,35 @@ fn run(args: &Args) -> Result<(), String> {
                         .seed
                         .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                     let mut cfg = base_cfg_r.clone();
+                    if let Some(mix) = selected_profile_mix {
+                        if mix != ProfileMix::Single {
+                            mix.apply_for_seed(&mut cfg, file_seed);
+                            if let Some(s) = args.strength {
+                                cfg.strength = s.clamp(0.0, 1.0);
+                            }
+                            if let Some(sm) = args.scale_min {
+                                cfg.scale_min = sm;
+                            }
+                            if let Some(q) = args.jpeg_quality {
+                                cfg.jpeg_quality = Some(q);
+                            }
+                            if args.reduced {
+                                let fb = cfg.toggles.fast_banks;
+                                cfg.toggles = StageToggles::reduced();
+                                cfg.toggles.fast_banks = fb;
+                            }
+                            if args.no_corner_detach {
+                                cfg.corner_detach =
+                                    doc_photo_degrade::CornerDetachConfig::disabled();
+                            }
+                            if let Some(prob) = args.corner_inset_prob {
+                                cfg.corner_detach.inset_prob = prob.clamp(0.0, 1.0);
+                            }
+                            if args.variance_v3 {
+                                cfg.realism.enable_variance_v3();
+                            }
+                        }
+                    }
                     cfg.seed = file_seed;
 
                     #[cfg(feature = "gpu")]

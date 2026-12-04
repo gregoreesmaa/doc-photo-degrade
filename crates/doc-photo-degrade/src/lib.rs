@@ -59,7 +59,7 @@ pub mod wear;
 pub use banks::{PaperWeaveProfile, WeaveStock};
 pub use capture::{CaptureParams, SpiralBindingParams};
 pub use codecs::{collect_inputs, decode_image, encode_jpeg, write_artifact};
-pub use degrader::{DegradeError, Degrader, DegraderBuilder, DocumentProfile};
+pub use degrader::{DegradeError, Degrader, DegraderBuilder, DocumentProfile, ProfileMix};
 pub use geometry::{
     content_bbox, content_bbox_thresh, margin_safe_crop, quiet_margins, CornerDetachConfig,
 };
@@ -226,6 +226,9 @@ pub struct DegradeConfig {
     /// Optional multi-task ground-truth mask export (default: [`MaskRequest::none()`],
     /// zero overhead when disabled).
     pub masks: MaskRequest,
+    /// Active capture profile name recorded in [`DegradeParams::capture_profile`]
+    /// (default `"phone-photo"`).
+    pub capture_profile: String,
 }
 
 impl Default for DegradeConfig {
@@ -241,6 +244,7 @@ impl Default for DegradeConfig {
             realism: RealismConfig::default(),
             corner_detach: CornerDetachConfig::default(),
             masks: MaskRequest::none(),
+            capture_profile: DocumentProfile::PhonePhoto.as_str().to_string(),
         }
     }
 }
@@ -294,6 +298,21 @@ impl DegradeConfig {
         ] {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
+            }
+        }
+        for (name, opt_p) in [
+            ("pencil_prob_cap", self.realism.pencil_prob_cap),
+            ("highlighter_prob_cap", self.realism.highlighter_prob_cap),
+        ] {
+            if let Some(p) = opt_p {
+                if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                    return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
+                }
+            }
+        }
+        if let Some(q) = self.realism.min_base_jpeg_quality {
+            if !(1..=95).contains(&q) {
+                return Err(format!("min_base_jpeg_quality must be 1..=95, got {q}"));
             }
         }
         Ok(())
@@ -654,6 +673,14 @@ pub struct DegradeParams {
     /// Deterministic procedural Spiral / Wire-O / Plastic-Comb binding parameters.
     #[serde(default)]
     pub spiral_binding: SpiralBindingParams,
+    /// Active capture profile name (e.g. `"sheet-music"`, `"phone-photo"`,
+    /// `"photocopy-xerox"`, `"book-gutter-bend"`).
+    #[serde(default)]
+    pub capture_profile: String,
+    /// Active page binding mode (e.g. `"none"`, `"spiral_left"`, `"spiral_right"`,
+    /// `"spiral_top"`, `"comb"`, `"book_gutter"`).
+    #[serde(default)]
+    pub binding_mode: String,
 }
 
 /// Degrade an in-memory `RgbImage` on the CPU backend.
@@ -1831,7 +1858,11 @@ fn degrade_image_inner(
     }
 
     // Pencil markings: thin gray polylines in quiet areas.
-    let n_pencil = if rng.gen::<f32>() < s * 0.6 {
+    let pencil_prob = match cfg.realism.pencil_prob_cap {
+        Some(cap) => (s * 0.6).min(cap),
+        None => s * 0.6,
+    };
+    let n_pencil = if rng.gen::<f32>() < pencil_prob {
         rng.gen_range(1..=3)
     } else {
         0
@@ -1935,7 +1966,11 @@ fn degrade_image_inner(
     }
 
     // Marker highlighter: translucent wash band, content stays readable.
-    if rng.gen::<f32>() < s * 0.4 {
+    let highlight_prob = match cfg.realism.highlighter_prob_cap {
+        Some(cap) => (s * 0.4).min(cap),
+        None => s * 0.4,
+    };
+    if rng.gen::<f32>() < highlight_prob {
         let palette = [
             ("yellow", [255.0, 232.0, 110.0]),
             ("pink", [255.0, 165.0, 195.0]),
@@ -2503,7 +2538,17 @@ fn degrade_image_inner(
     // --- 7. JPEG compression round-trip (+ optional shifted double-JPEG + WhatsApp tail) ---
     let base_jpeg_quality: u8 = match cfg.jpeg_quality {
         Some(q) => q,
-        None => ((80.0 - s * 30.0 + rng.gen_range(-8.0..8.0)).clamp(30.0, 95.0)) as u8,
+        None => {
+            let raw_q = ((80.0 - s * 30.0 + rng.gen_range(-8.0..8.0)).clamp(30.0, 95.0)) as u8;
+            if let Some(min_q) = cfg.realism.min_base_jpeg_quality {
+                let t = ((raw_q as f32) - 30.0) / 65.0;
+                ((min_q as f32) + t * (95.0 - (min_q as f32)))
+                    .round()
+                    .clamp(min_q as f32, 95.0) as u8
+            } else {
+                raw_q
+            }
+        }
     };
     let (jpeg_quality, whatsapp_jpeg_tail) = variance_v3::sample_whatsapp_jpeg_tail(
         base_jpeg_quality,
@@ -2691,6 +2736,8 @@ fn degrade_image_inner(
         library_stamp_style: "none".to_string(),
         whatsapp_jpeg_tail,
         spiral_binding: SpiralBindingParams::default(),
+        capture_profile: cfg.capture_profile.clone(),
+        binding_mode: "none".to_string(),
     };
 
     let occluder =
@@ -2840,6 +2887,29 @@ fn degrade_image_inner(
     params.spiral_binding_coils = bind_out.spiral_binding_coils;
     params.library_stamp_present = bind_out.library_stamp_present;
     params.library_stamp_style = bind_out.library_stamp_style;
+    params.binding_mode = if params.spiral_binding.enabled {
+        if params.spiral_binding.style == capture::SPIRAL_STYLE_PLASTIC_COMB {
+            "comb".to_string()
+        } else {
+            match params.spiral_binding.edge {
+                capture::SPIRAL_EDGE_LEFT => "spiral_left".to_string(),
+                capture::SPIRAL_EDGE_RIGHT => "spiral_right".to_string(),
+                capture::SPIRAL_EDGE_TOP => "spiral_top".to_string(),
+                _ => "spiral_left".to_string(),
+            }
+        }
+    } else if !params.spiral_binding_edge.is_empty() && params.spiral_binding_edge != "none" {
+        match params.spiral_binding_edge.as_str() {
+            "left" => "spiral_left".to_string(),
+            "right" => "spiral_right".to_string(),
+            "top" => "spiral_top".to_string(),
+            _ => "spiral_left".to_string(),
+        }
+    } else if cfg.capture_profile == "book-gutter-bend" || params.curl_side == "spine" {
+        "book_gutter".to_string()
+    } else {
+        "none".to_string()
+    };
     let ui_out = variance_v3::apply_viewer_ui_chrome(
         &mut buf,
         &params,
@@ -3048,6 +3118,7 @@ mod tests {
             realism: RealismConfig::default(),
             corner_detach: CornerDetachConfig::disabled(),
             masks: MaskRequest::none(),
+            capture_profile: DocumentProfile::PhonePhoto.as_str().to_string(),
         }
     }
 
