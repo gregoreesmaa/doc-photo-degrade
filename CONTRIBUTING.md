@@ -8,7 +8,7 @@ Thank you for your interest in contributing to `doc-photo-degrade`! We welcome b
 
 ### Prerequisites
 
-- **Rust toolchain** (Edition 2021, stable `rustc` & `cargo`).
+- **Rust toolchain** (Edition 2021, MSRV **1.88+**, stable `rustc` & `cargo`).
 - **Optional GPU adapter** (Vulkan, DirectX 12, or Metal) to exercise live WGPU compute tests. On headless or GPU-less machines, GPU integration tests skip cleanly without failing.
 
 ### Verification Commands
@@ -19,7 +19,7 @@ Run the full check suite before opening a pull request:
 # 1. Run all unit & integration tests across both crates (CPU + WGPU if available)
 cargo test --workspace
 
-# 2. Verify the pure-CPU build (no wgpu / pollster dependency)
+# 2. Verify the minimal pure-CPU library build (no wgpu / pollster / clap dependency)
 cargo test -p doc-photo-degrade --no-default-features
 
 # 3. Enforce zero Clippy warnings across all workspace targets

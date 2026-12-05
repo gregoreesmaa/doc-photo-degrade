@@ -13,26 +13,31 @@ doc-photo-degrade/
 ├── crates/
 │   ├── doc-photo-degrade/          # Library (`doc_photo_degrade`) + CLI (`doc-photo-degrade`)
 │   │   └── src/
-│   │       ├── lib.rs              # Pipeline orchestrator, DegradeConfig, DegradeParams, presets
-│   │       ├── main.rs             # Multi-threaded CLI driver + GPU warmup
-│   │       ├── geometry.rs         # Margin-safe bbox/crop/pad, homography, spine map, ink grid
-│   │       ├── paper.rs            # Paper aging (yellowing, mottling, foxing, fibers, cockle, water)
+│   │       ├── lib.rs              # Pipeline orchestrator, DegradeConfig, DegradeParams (schema_version=1), presets
+│   │       ├── main.rs             # Multi-threaded CLI driver (`cli` feature) + GPU warmup
+│   │       ├── degrader.rs         # Degrader/DegraderBuilder, DocumentProfile, ProfileMix (variance_v4), ConfigOverrides
+│   │       ├── reproject.rs        # Exact non-linear bend + projective forward/backward coordinate reprojection
+│   │       ├── masks.rs            # Multi-task GT mask export (uv_flow, illumination, clean_ink, artifacts)
+│   │       ├── realism.rs          # Wave 2/3 photorealism, DeskLut, phone+hand shadow, scanner artifacts, edge occluders
+│   │       ├── variance_v3.rs      # 7 real-world capture artifacts + WhatsApp JPEG tail control
+│   │       ├── geometry.rs         # Margin-safe bbox/crop/pad, detached corners, homography, spine map, ink grid
+│   │       ├── paper.rs            # Paper aging (yellowing, mottling, foxing, fibers, cockle, water, PaperStock)
 │   │       ├── ink.rs              # Ink wear (fading, dropout, broken strokes, bleed-through, toner)
 │   │       ├── wear.rs             # Heavy wear (washout, banding, streaks, misregistration, eraser, stains)
-│   │       ├── capture.rs          # Capture/handling (exposure, sensor banding, motion blur, tape, holes)
+│   │       ├── capture.rs          # Capture/handling (exposure, sensor banding, motion blur, tape, holes, spiral binding)
 │   │       ├── banks.rs            # Seeded 256×256 tiled Gaussian banks + precomputed lighting/stamps
-│   │       ├── codecs.rs           # zune-png/zune-jpeg decode, SIMD jpeg-encoder, fast_image_resize, atomic IO
+│   │       ├── codecs.rs           # Hardened zune-png (pre-decode dim check, RGBA/LumaA white composite), zune-jpeg, SIMD jpeg-encoder, atomic IO
 │   │       └── gpu_backend.rs      # Feature-gated (`gpu`) bridge wrapping Mutex<GpuContext>
 │   └── doc-photo-degrade-gpu/      # Standalone WGPU compute crate (`doc_photo_degrade_gpu`)
 │       └── src/
 │           ├── lib.rs              # Public re-exports
-│           ├── gpu.rs              # GpuContext::try_new(), WGSL compute kernels, single-stage + chain runners
+│           ├── gpu.rs              # GpuContext::try_new(), WGSL compute kernels, buffer-limit checks, single-stage + chain runners
 │           └── chain.rs            # ChainConfig, tilt-capable Gaussian blur shader, rotation frame math
 ```
 
-### Feature Gate
+### Feature Gates & MSRV
 
-`doc-photo-degrade` enables `gpu = ["dep:doc-photo-degrade-gpu", "dep:pollster"]` by default. Compiling with `--no-default-features` strips `wgpu`, `pollster`, and `doc-photo-degrade-gpu` completely, producing a pure-CPU binary and library.
+Workspace MSRV is **Rust 1.88**. `doc-photo-degrade` enables `default = ["gpu", "cli"]` where `gpu = ["dep:doc-photo-degrade-gpu", "dep:pollster"]` and `cli = ["dep:clap"]`. Compiling with `--no-default-features` strips `wgpu`, `pollster`, `doc-photo-degrade-gpu`, and `clap` completely, producing a minimal pure-CPU library.
 
 ---
 
@@ -46,11 +51,11 @@ On the GPU path, each page executes **two resident chain submissions** (plus an 
    - Runs page bend (edge curl, book-spine gutter, or hand-held ripple) and inverse-homography perspective warp in one submit.
    - Reads back to host so CPU framing can inspect the warped page.
 2. **CPU Mid-Pipeline (Framing + Sparse Physical Effects):**
-   - Margin-safe framing (`content_bbox` → `quiet_margins` → desk inset or clamped tight crop).
-   - Ink-aware physical artifacts (tears, coffee ring, pencil strokes, folded corner, highlighter, fold creases).
-   - Heavy wear (`wear::apply`) and capture/handling defects (`capture::apply`).
-3. **Segment 2 (Post-Framing):** `run_blur` (uniform or tilt-shift) → `run_light` → `run_ca` → `run_noise` → `run_affine`
-   - All optical, lighting, chromatic aberration, sensor noise, and final geometric stages execute in one resident submit without intermediate host readbacks.
+   - Margin-safe framing (`content_bbox` → `quiet_margins` → independent corner detachment with safe identity fallback, or desk inset / clamped tight crop).
+   - Ink-aware physical artifacts (tears, coffee ring, pencil strokes, folded corner, highlighter, fold creases) and heavy wear (`wear::apply`).
+3. **Segment 2 (Post-Framing Optics & Capture Parity):** `run_blur` (uniform or tilt-shift) → `run_light` → `run_ca` → `run_noise` → `run_affine`
+   - Optics run before capture/USM in full parity with the CPU stage order, while all dense optical, lighting, chromatic aberration, sensor noise, and final geometric stages execute in resident GPU memory without intermediate host readbacks.
+   - All GPU dispatch paths propagate `Err(String)` rather than panicking; if a page exceeds device storage-buffer limits, `BackendPreference::Auto` falls back cleanly to CPU.
 
 ### Why Split at Framing?
 
@@ -84,10 +89,10 @@ Although `wgpu::Device`, `wgpu::Queue`, and `wgpu::ComputePipeline` are `Send + 
 
 A core invariant of `doc-photo-degrade` is that **document content never leaves the frame** due to geometric augmentation or cropping:
 
-### 4.1 Tear-Free Book-Spine Gutter (`spine_map`)
+### 4.1 Tear-Free Book-Spine Gutter (`spine_map`) & Margin-Clamped Edge Curl
 In `geometry.rs`, the spine gutter compresses horizontal coordinates smoothly toward `spine_cx` with width `spine_w` and `depth = ((curl_px / w) * 2.0).min(0.15)`:
 $$t = \frac{x - c_x}{w_{\text{spine}}}, \qquad g = e^{-t^2}, \qquad s_x = c_x + (x - c_x)(1 - d \cdot g)$$
-Because $0 \le d \le 0.15$, $\frac{ds_x}{dx} > 0$ everywhere — the map is continuous and strictly monotonic, so horizontal lines (text baselines, table borders, musical staves) compress naturally into the gutter without tearing or folding over.
+Because $0 \le d \le 0.15$, $\frac{ds_x}{dx} > 0$ everywhere — the map is continuous and strictly monotonic, so horizontal lines (text baselines, table borders, musical staves) compress naturally into the gutter without tearing or folding over. For edge curls, Stage-2 `curl_px` is clamped against pre-bend `quiet_margins` so curled edges never clip document ink.
 
 ### 4.2 Shrink-to-Fit Perspective Warp
 Each of the 4 page corners is jittered by up to `perspective_max_frac = strength * 0.07`. Inward motion is preserved completely; outward motion is clamped per axis to a **0.4% quiet-margin bleed sliver**:
@@ -107,7 +112,7 @@ The resulting scale factor (`warp_fit_scale`) and maximum outward excursion (`wa
 - Rotation ($\theta \in [-10^\circ, +10^\circ] \cdot \text{strength}$) expands the output canvas to:
   $$w_2 = \lceil w |\cos\theta| + h |\sin\theta| \rceil, \qquad h_2 = \lceil w |\sin\theta| + h |\cos\theta| \rceil$$
   so rotated corners are never truncated.
-- Sparse physical artifacts (tears, coffee rings, pencil marks, dog-ear folds) query `ink_grid` (cell size `max(round(64 * rescale_k), 8)`) via `pick_quiet_cell` and only place opaque damage in low-ink regions (`< 6%–10%` ink density).
+- Sparse physical artifacts (tears, coffee rings, pencil marks, dog-ear folds) query `ink_grid` (cell size `max(round(64 * rescale_k), 8)`) via `pick_quiet_cell` and only place opaque damage in low-ink regions (`< 6%–10%` ink density). `apply_scanner_artifacts`, `EdgeOccluder`, and spiral/wire-O/plastic-comb binding are likewise content-bounds gated, and detached-corner projection falls back safely to the identity quad if constraints cannot be satisfied.
 
 ### 4.5 Coordinate Reprojection
 Because `DegradeParams` records `src_width`, `src_height`, `rescale_k`, `corner_offsets`, `frame_mode`, `frame_pad_px`, `frame_cut_px`, `rotation_deg`, `scale_x`, `scale_y`, and final `width`/`height`, downstream training loaders can forward-project any source bounding box or polygon through `perspective → framing → rotation → capture downscale` via `transform_point_linear`, `transform_bbox`, and `transform_polygon` (exact when page bend is disabled, e.g. `OfficeScan`/`PhotocopyXerox` or `--skip-bend`; demonstrated in `examples/04_reproject_bboxes.rs`).
@@ -116,12 +121,12 @@ Because `DegradeParams` records `src_width`, `src_height`, `rescale_k`, `corner_
 
 ## 5. Deterministic PRNG Contract
 
-### Batch Seed Stride
-For directory inputs, file index `i` (sorted deterministically by `collect_inputs`) receives:
+### Order-Independent Directory Seeding
+For directory inputs, each file derives an order-independent seed from `(master_seed, filename)` via `dir_file_seed(master_seed, filename)` rather than directory index:
 ```rust
-let file_seed = master_seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+let file_seed = dir_file_seed(master_seed, filename);
 ```
-Per-file streams are strictly independent; thread count and execution order never affect output bytes.
+Per-file streams are strictly independent; adding or removing sibling files, thread count, and execution order never affect a file's output bytes.
 
 ### CPU Streams
 - Primary pipeline RNG: `ChaCha8Rng::seed_from_u64(file_seed)`.

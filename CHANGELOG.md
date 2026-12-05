@@ -5,6 +5,47 @@ All notable changes to `doc-photo-degrade` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`--profile-mix variance_v4` (`ProfileMix::VarianceV4`) & `ConfigOverrides`:**
+  - Deterministic per-file multi-profile mix: 65% `sheet-music`, 15% `phone-photo`, 10% `photocopy-xerox` (flat `±1.5°` geometry with perspective, glare, and vignette disabled), and 10% `book-gutter-bend` (edge-gutter spine), with ~12% margin-safe spiral/wire-O/plastic-comb binding and unified `ConfigOverrides` merging.
+  - Records `capture_profile` and `binding_mode` in `DegradeParams`.
+- **`--variance-v3` Real-World Capture Artifacts & WhatsApp JPEG Tail Control (`variance_v3.rs`):**
+  - Adds 7 bounded real-world capture artifacts (oblique stand keystone `>12°` + screen moiré, mobile scanner-app adaptive thresholding, archival PDF-scan JBIG2/DjVu/MRC 1-bit + 1-px dropout, fluorescent/LED PWM horizontal banding, etc.) plus explicit WhatsApp/messaging JPEG tail control (`q ∈ [40, 70]`).
+- **Deterministic Margin-Safe Spiral / Wire-O / Plastic-Comb Binding (`capture.rs`):**
+  - Renders margin-safe binding hardware along the page edge without occluding document content.
+- **Sidecar Schema Versioning:**
+  - Added `DegradeParams.schema_version = 1` for explicit backward-compatible sidecar versioning.
+- **Packaging & MSRV:**
+  - Added `cli` default Cargo feature (`default = ["gpu", "cli"]`) gating `clap`, allowing library consumers to opt out of CLI dependencies via `default-features = false`.
+  - Declared workspace MSRV `rust-version = "1.88"`.
+  - Added public paired clean/phone-photo dataset showcase ([`gregoreesmaa/synthetic-handwritten-music-5k`](https://huggingface.co/datasets/gregoreesmaa/synthetic-handwritten-music-5k)).
+
+### Changed
+
+- **Order-Independent Directory Seeding (`dir_file_seed(master_seed, filename)`):**
+  - Directory batches now derive each file's seed from `(master_seed, filename)` rather than sorted directory index, so adding or removing files never shifts sibling seeds.
+- **Calibration & Performance:**
+  - Calibrated default `phone-photo` blur, grain, lighting, AWB/tone-curve, hole-punch, and rare (5%) realistic corner sticky-note rates.
+  - Optimized CPU hot paths, WGPU buffer pooling & separable blur, and mask I/O.
+
+### Fixed
+
+- **Codec & Input Safety:**
+  - Added pre-decode PNG header dimension validation to prevent OOM DoS on malformed headers.
+  - Composited RGBA and LumaA inputs cleanly over white paper instead of dropping alpha channels.
+  - Added `NaN` validation on `strength` parameters.
+- **Geometry Safety:**
+  - Clamped Stage-2 `curl_px` to pre-bend `quiet_margins` so edge curls never clip content.
+  - Added content-bounds gating to `apply_scanner_artifacts` and `EdgeOccluder`.
+  - Projected detached bounding boxes post-perspective, clamped rotated stamps, and added a safe detached-corner identity fallback.
+- **GPU Parity & Robustness:**
+  - Fixed GPU stage-order inversion so optics run before capture/USM in parity with CPU.
+  - Routed Stage-1 grain through `try_chain` and replaced `.expect()` panics with `Err(String)` propagation.
+  - Validated pointwise/chain GPU buffer limits with automatic CPU fallback under `BackendPreference::Auto`, and fixed `rot_scale_fused` provenance recording.
+
 ## [0.3.0] - 2026-11-24
 
 Hyper-realism, physical paper-texture engines, independent per-corner detachment, and smartphone ISP release.

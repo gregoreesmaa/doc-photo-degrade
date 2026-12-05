@@ -1,8 +1,9 @@
 # `doc-photo-degrade`
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust 2021](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 [![WGPU Compute](https://img.shields.io/badge/gpu-WGPU%20compute-purple.svg)](ARCHITECTURE.md)
+[![HF Dataset Showcase](https://img.shields.io/badge/HuggingFace-synthetic--handwritten--music--5k-yellow.svg)](https://huggingface.co/datasets/gregoreesmaa/synthetic-handwritten-music-5k)
 
 > **Stop starving your GPUs with Python document augmenters.**
 > `doc-photo-degrade` is a deterministic, margin-safe Rust + WGPU physics engine that turns clean PDFs and renders into photorealistic phone captures — with exact JSON provenance and label reprojection — at **~0.43 s/page** (WGPU fused) and **~0.54 s/page** (parallel Rust CPU) on full 2480 px pages.
@@ -12,9 +13,11 @@ Modern OCR, layout analysis, and document-AI models don't fail on clean digital 
 `doc-photo-degrade` solves all three problems at once:
 
 - **Physical realism across 10+ ordered stages (v0.3.0)** — 5 physical paper-texture engines (256×256 seamless laid/wove/cold-press micro-weave, Y-sorted curved cellulose fibers & recycled pulp flecks, archival edge oxidation / ferric foxing / corner finger-oil / watermarks, `PaperStock` micro-surface BRDF with OBA & capillary ink spread, and fused 6-octave phasor 3D cockling + raking-light paper-tooth bump + plate-mark/gutter emboss), 3D bend-coupled Lambertian normals, independent per-corner detachment (`inset` + margin-safe `offset`) with exact 2-Quad SDF desk & contact drop-shadows, handheld phone+hand cast shadows, anisotropic specular bloom, off-axis cubic radial CA + Petzval field-curvature corner softness, filmic smartphone tone-mapping LUT, 1/4-res High-ISO chroma blotch noise, edge-aware HDR USM, optional shifted double-JPEG, capillary tide-ring stains, dihedral creases with ink-flake cracking, Xerox drum ghosting, thermal receipt fade/scratches, flatbed scanner lid bar + CCD lines, richer LUT desks (`walnut`, `oak`, `granite_laminate`, `slate`, `cloth`), margin-safe fingertip/binder-clip/music-stand occluders, serrated scotch tape, and desk-through punch holes.
-- **Mathematically margin-safe geometry & independent corner detachment** — each of the 4 page corners can detach inward (`inset`, revealing desk) or outward (`offset`, binary-searched against exact projective content safety) so document content is never clipped out of frame.
-- **Exact JSON provenance, non-linear label reprojection & GT masks** — every degraded image is paired with a structured `DegradeParams` JSON sidecar; `transform_point_exact`, `unproject_point_exact`, `transform_bbox_exact`, and `transform_polygon_exact` map coordinates through **all 5 geometric stages including non-linear page bend** (`< 0.2 px` rendered centroid accuracy, `< 1e-9 px` algebraic round-trip), and `--export-masks` emits pixel-aligned UV flow, illumination, clean-ink, and artifact bitmasks for multi-task training.
-- **Deterministic & fast** — multi-threaded Rust + SIMD codecs (`zune-png`, `zune-jpeg`, `jpeg-encoder` with true `4:2:0` chroma subsampling, `fast_image_resize`) + two-segment resident WGPU compute chains, with automatic, panic-free CPU fallback.
+- **Mathematically margin-safe geometry & independent corner detachment** — each of the 4 page corners can detach inward (`inset`, revealing desk) or outward (`offset`, binary-searched against exact projective content safety with a safe identity fallback), Stage-2 `curl_px` is clamped to pre-bend `quiet_margins`, and scanner artifacts / edge occluders / spiral-binding elements are content-bounds gated so document content is never clipped or occluded.
+- **Exact JSON provenance, non-linear label reprojection & GT masks** — every degraded image is paired with a versioned (`schema_version = 1`) `DegradeParams` JSON sidecar (including `capture_profile` and `binding_mode`); `transform_point_exact`, `unproject_point_exact`, `transform_bbox_exact`, and `transform_polygon_exact` map coordinates through **all 5 geometric stages including non-linear page bend** (`< 0.2 px` rendered centroid accuracy, `< 1e-9 px` algebraic round-trip), and `--export-masks` emits pixel-aligned UV flow, illumination, clean-ink, and artifact bitmasks for multi-task training.
+- **Deterministic, hardened & fast** — multi-threaded Rust + hardened SIMD codecs (`zune-png` with pre-decode header dimension checks to prevent OOM DoS, RGBA/LumaA white compositing, `zune-jpeg`, `jpeg-encoder` with true `4:2:0` chroma subsampling, `fast_image_resize`) + two-segment resident WGPU compute chains with stage-order parity and panic-free `BackendPreference::Auto` CPU fallback on adapter or buffer limits.
+
+> **Real-World Paired Dataset Showcase:** See [**`gregoreesmaa/synthetic-handwritten-music-5k`**](https://huggingface.co/datasets/gregoreesmaa/synthetic-handwritten-music-5k) on Hugging Face for 5,000 paired clean / phone-photo musical scores degraded with `doc-photo-degrade`.
 
 ---
 
@@ -80,6 +83,10 @@ doc-photo-degrade --input page.png --out-dir out --profile book-gutter-bend
 
 # Engraving-preserving degradation tuned for dense sheet music & fine staff lines
 doc-photo-degrade --input page.png --out-dir out --profile sheet-music
+
+# Per-file deterministic profile mix (65% sheet-music, 15% phone-photo,
+# 10% flat photocopy-xerox, 10% edge-gutter book-gutter-bend, ~12% spiral binding)
+doc-photo-degrade --input ./clean_pages --out-dir out --profile-mix variance_v4 --variance-v3 --format jpeg
 ```
 
 ### High-Throughput Training Flags
@@ -103,8 +110,10 @@ Key CLI flags:
 | `--input <PATH>` | *(required)* | Input PNG/JPEG file or directory (non-recursive) |
 | `--out-dir <DIR>` | `out` | Output directory for `<stem><suffix>.png\|jpg` + `<stem><suffix>_params.json` |
 | `--profile <NAME>` | `phone-photo` | Domain preset (`phone-photo`, `archival-manuscript`, `thermal-receipt`, `office-scan`, `photocopy-xerox`, `book-gutter-bend`, `sheet-music`) |
-| `--seed <U64>` | `0` | Master seed (directory file `i` derives `seed + i * 0x9E3779B97F4A7C15`) |
-| `--strength <F32>` | `0.5` | Global degradation intensity in `[0.0, 1.0]` |
+| `--profile-mix <MIX>` | `single` | Per-file deterministic profile mix (`single` or `variance_v4`: 65% `sheet-music`, 15% `phone-photo`, 10% flat `photocopy-xerox` `±1.5°` no persp/glare/vignette, 10% edge-gutter `book-gutter-bend`, ~12% margin-safe spiral/wire-O/plastic-comb binding, unified `ConfigOverrides` merging) |
+| `--variance-v3` | `false` | Enable all 7 real-world capture artifacts (oblique keystone + moiré, mobile scanner thresholding, archival PDF JBIG2/DjVu/MRC 1-bit dropout, PWM banding, etc.) + WhatsApp JPEG tail control |
+| `--seed <U64>` | `0` | Master seed (directory inputs derive order-independent `dir_file_seed(master_seed, filename)`) |
+| `--strength <F32>` | `0.5` | Global degradation intensity in `[0.0, 1.0]` (`NaN` rejected) |
 | `--max-width <U32>` | `2480` | Cap input width before degradation (`0` = keep native) |
 | `--train-width <U32>` | `0` | Downscale to training width before degradation and rescale pixel statistics (`0` = full-res) |
 | `--scale-min <F32>` | `0.5` | Minimum random output capture downscale factor in `(0.0, 1.0]` (`1.0` = keep size) |
@@ -146,10 +155,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For GPU-less or minimal-dependency builds, disable the default `gpu` feature:
+For GPU-less or minimal library-only builds (MSRV **Rust 1.88**), disable the default `gpu` and `cli` features (`cli` gates `clap`):
 
 ```toml
+# Pure-CPU library without WGPU or clap
 doc-photo-degrade = { version = "0.3", default-features = false }
+
+# Library with WGPU compute, without CLI/clap
+doc-photo-degrade = { version = "0.3", default-features = false, features = ["gpu"] }
 ```
 
 ---
@@ -193,13 +206,13 @@ Why the two-segment split? Framing must measure the post-perspective dark-pixel 
 
 `doc-photo-degrade` is built for reproducible dataset generation:
 
-- **Per-file independent seeds:** Every image in a batch derives its own seed (`seed.wrapping_add(i * 0x9E37_79B9_7F4A_7C15)`). Multi-threaded directory runs produce **bit-identical** outputs regardless of thread scheduling or completion order.
-- **Per-backend determinism:**
+- **Order-independent per-file seeds:** Every image in a directory batch derives its own seed via `dir_file_seed(master_seed, filename)` rather than directory index. Adding, removing, or renaming unrelated files never shifts sibling seeds, and multi-threaded directory runs produce **bit-identical** outputs regardless of thread scheduling or completion order.
+- **Per-backend determinism & stage-order parity:**
   - **CPU backend (`--cpu`):** Every random draw comes from a seeded `ChaCha8Rng` (and independent SplitMix64-avalanched `ChaCha8Rng` streams for `--fast-banks`). Same seed + same config ⇒ bit-identical bytes across runs.
-  - **WGPU backend (`--gpu` / auto):** Dense paper-grain and sensor-noise kernels use deterministic per-pixel WGSL hash streams with distinct stream IDs (`grain_seed32` vs `noise_seed32`, XOR-folded from the 64-bit file seed). Outputs are **bit-identical across GPU runs**, but intentionally differ at the pixel level from CPU runs at the same seed.
-- **Fallible GPU initialization:** `GpuContext::try_new()` / `Gpu::new()` never panics on headless or GPU-less machines. Default auto mode falls back cleanly to CPU; passing `--gpu` returns a structured error if no usable adapter exists.
-- **Explicit provenance:** Every `<stem>_params.json` sidecar records `"backend": "gpu" | "cpu"`, `"preset": "full" | "reduced" | "custom"`, `"rot_scale_fused": true | false`, and every geometric and photometric parameter.
-- **Crash-safe writes:** All output images and JSON sidecars are written to a sibling `*.tmp` file and atomically renamed into place so an interrupted batch never leaves a half-written artifact.
+  - **WGPU backend (`--gpu` / auto):** Dense paper-grain and sensor-noise kernels use deterministic per-pixel WGSL hash streams with distinct stream IDs (`grain_seed32` vs `noise_seed32`, XOR-folded from the 64-bit file seed), and optics run before capture/USM in full parity with the CPU path. Outputs are **bit-identical across GPU runs**, while intentionally differing at the pixel level from CPU runs at the same seed.
+- **Fallible GPU initialization & buffer-limit fallback:** `GpuContext::try_new()` / `Gpu::new()` and all WGPU dispatch paths propagate `Err(String)` instead of panicking on headless hosts, missing adapters, or oversized storage-buffer limits. `BackendPreference::Auto` falls back cleanly to CPU; passing `--gpu` returns a structured error.
+- **Explicit versioned provenance:** Every `<stem>_params.json` sidecar records `"schema_version": 1`, `"backend": "gpu" | "cpu"`, `"preset": "full" | "reduced" | "custom"`, `"capture_profile"`, `"binding_mode"`, `"rot_scale_fused": true | false`, and every geometric and photometric parameter.
+- **Hardened codecs & crash-safe writes:** PNG decoding validates header dimensions before allocation (preventing OOM DoS), composites RGBA/LumaA alpha cleanly over white, and rejects `NaN` `strength` values. All output images and JSON sidecars are written to a sibling `*.tmp` file and atomically renamed into place so an interrupted batch never leaves a half-written artifact.
 
 ---
 
@@ -235,6 +248,7 @@ Explore the library API directly with Cargo:
 - **Architecture & Math:** [ARCHITECTURE.md](ARCHITECTURE.md)
 - **Contributing & Dev Setup:** [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Changelog:** [CHANGELOG.md](CHANGELOG.md)
+- **Paired Dataset Showcase:** <https://huggingface.co/datasets/gregoreesmaa/synthetic-handwritten-music-5k>
 - **Repository:** <https://github.com/gregoreesmaa/doc-photo-degrade>
 
 ## License & Citation
