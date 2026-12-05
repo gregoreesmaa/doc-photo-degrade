@@ -194,20 +194,23 @@ pub fn apply_spiral_binding(
 
     let (hole_rx, hole_ry, wire_thickness_px) = match style {
         SPIRAL_STYLE_WIRE_SPIRAL => {
-            let rx = (margin_inset_px * rng.gen_range(0.16..0.22)).clamp(1.2, margin_inset_px * 0.25);
+            let rx =
+                (margin_inset_px * rng.gen_range(0.16..0.22)).clamp(1.2, margin_inset_px * 0.25);
             let ry = (rx * rng.gen_range(0.95..1.15)).min(pitch_px * 0.28);
             let wt = (pitch_px * rng.gen_range(0.09..0.15)).clamp(1.2, (ry * 1.15).max(1.8));
             (rx, ry, wt)
         }
         SPIRAL_STYLE_TWIN_LOOP_WIRE_O => {
-            let rx = (margin_inset_px * rng.gen_range(0.17..0.23)).clamp(1.3, margin_inset_px * 0.26);
+            let rx =
+                (margin_inset_px * rng.gen_range(0.17..0.23)).clamp(1.3, margin_inset_px * 0.26);
             let ry = (rx * rng.gen_range(1.10..1.35)).min(pitch_px * 0.30);
             let wt = (pitch_px * rng.gen_range(0.06..0.10)).clamp(1.0, (ry * 0.65).max(1.4));
             (rx, ry, wt)
         }
         _ => {
             // Plastic comb: elongated rectangular punch slots + wide curved plastic teeth.
-            let rx = (margin_inset_px * rng.gen_range(0.14..0.20)).clamp(1.2, margin_inset_px * 0.24);
+            let rx =
+                (margin_inset_px * rng.gen_range(0.14..0.20)).clamp(1.2, margin_inset_px * 0.24);
             let ry = (pitch_px * rng.gen_range(0.24..0.34)).clamp(rx * 1.35, pitch_px * 0.38);
             let wt = (ry * rng.gen_range(1.30..1.65)).clamp(2.4, pitch_px * 0.54);
             (rx, ry, wt)
@@ -365,12 +368,17 @@ pub fn render_spiral_binding(
                         let cyl = 0.58 + 0.42 * (1.0 - norm_r * norm_r).sqrt();
                         let arch_lit = 0.78 + 0.22 * (PI * t).sin();
                         let spec_d = (dv_w + hw * 0.30) / (hw * 0.32).max(0.4);
-                        let spec = (-spec_d * spec_d).exp() * spec_gain * (0.65 + 0.35 * (PI * t).sin());
+                        let spec =
+                            (-spec_d * spec_d).exp() * spec_gain * (0.65 + 0.35 * (PI * t).sin());
                         for c in 0..3 {
                             let col = (base_col[c] * cyl * arch_lit + spec).clamp(0.0, 255.0);
                             buf[idx + c] = (buf[idx + c] * (1.0 - aa) + col * aa).clamp(0.0, 255.0);
                         }
-                    } else if !inside_hole && uf <= u_end + 1.5 && dv_w > hw && dv_w <= hw + wt * 1.15 {
+                    } else if !inside_hole
+                        && uf <= u_end + 1.5
+                        && dv_w > hw
+                        && dv_w <= hw + wt * 1.15
+                    {
                         let st = 1.0 - (dv_w - hw) / (wt * 1.15).max(1.0);
                         let atten = 1.0 - 0.34 * st * st;
                         for c in 0..3 {
@@ -394,7 +402,8 @@ pub fn render_spiral_binding(
                             let cyl = 0.55 + 0.45 * (1.0 - norm_r * norm_r).sqrt();
                             let arch_lit = 0.76 + 0.24 * (PI * t).sin();
                             let spec_d = (dv_w + hw * 0.28) / (hw * 0.32).max(0.35);
-                            let spec = (-spec_d * spec_d).exp() * spec_gain * (0.6 + 0.4 * (PI * t).sin());
+                            let spec =
+                                (-spec_d * spec_d).exp() * spec_gain * (0.6 + 0.4 * (PI * t).sin());
                             for c in 0..3 {
                                 let col = (base_col[c] * cyl * arch_lit + spec).clamp(0.0, 255.0);
                                 buf[idx + c] =
@@ -439,8 +448,7 @@ pub fn render_spiral_binding(
                             0.0
                         };
                         for c in 0..3 {
-                            let col =
-                                (base_col[c] * body_shade + spec + bevel).clamp(0.0, 255.0);
+                            let col = (base_col[c] * body_shade + spec + bevel).clamp(0.0, 255.0);
                             buf[idx + c] = (buf[idx + c] * (1.0 - aa) + col * aa).clamp(0.0, 255.0);
                         }
                     } else if !inside_hole && uf <= u_end + 2.0 {
@@ -863,8 +871,16 @@ pub fn apply_with_probs(
         // Directional shadow offset biased toward the interior of the page (bottom/right
         // when at top-left, and always visible along the note's free edges).
         let (sdx, sdy) = (
-            if ox == 0 { 1.5 * px_scale } else { -1.5 * px_scale },
-            if oy == 0 { 2.0 * px_scale } else { -1.5 * px_scale },
+            if ox == 0 {
+                1.5 * px_scale
+            } else {
+                -1.5 * px_scale
+            },
+            if oy == 0 {
+                2.0 * px_scale
+            } else {
+                -1.5 * px_scale
+            },
         );
 
         // Pass 1: soft 2-4 px drop shadow outside the sticky note footprint.
@@ -926,7 +942,9 @@ pub fn apply_with_probs(
                 let on_free_x = (free_left && x == ox) || (free_right && x + 1 == ox + sz);
 
                 // Smooth paper curl & directional luminance rolloff (~5-7% across note).
-                let curl_shade = 1.025 - 0.035 * curl_v - 0.045 * (curl_v * curl_v * 0.65 + curl_u * curl_u * 0.35);
+                let curl_shade = 1.025
+                    - 0.035 * curl_v
+                    - 0.045 * (curl_v * curl_v * 0.65 + curl_u * curl_u * 0.35);
                 // Subtle low-frequency paper wave + fine per-pixel matte tooth grain.
                 let fiber = ((x as f32 * 0.17 + fiber_phase).sin()
                     * (y as f32 * 0.13 - fiber_phase).cos())
@@ -1070,7 +1088,7 @@ mod tests {
             }
         }
         assert!(
-            hits >= 15 && hits <= 68,
+            (15..=68).contains(&hits),
             "expected rare hole punches (~10%, 15..=68 / 400), got {hits}/400"
         );
 
@@ -1181,7 +1199,9 @@ mod tests {
         assert_eq!(pa, pb);
         assert_eq!(a, b);
         assert_ne!(a, base);
-        assert!(a.iter().all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)));
+        assert!(a
+            .iter()
+            .all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)));
     }
 
     #[test]
@@ -1246,7 +1266,11 @@ mod tests {
                     style,
                     pitch_px: 20.0,
                     hole_rx: 4.0,
-                    hole_ry: if style == SPIRAL_STYLE_PLASTIC_COMB { 6.0 } else { 4.2 },
+                    hole_ry: if style == SPIRAL_STYLE_PLASTIC_COMB {
+                        6.0
+                    } else {
+                        4.2
+                    },
                     wire_thickness_px: if style == SPIRAL_STYLE_PLASTIC_COMB {
                         7.5
                     } else if style == SPIRAL_STYLE_TWIN_LOOP_WIRE_O {
@@ -1286,13 +1310,24 @@ mod tests {
                     changed_in_strip > 100,
                     "edge={edge}, style={style}: expected visible binding pixels in margin strip, got {changed_in_strip}"
                 );
-                assert!(buf.iter().all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)));
+                assert!(buf
+                    .iter()
+                    .all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)));
                 style_buffers.push(buf);
             }
             // All 3 styles must render visually distinct patterns on the same edge.
-            assert_ne!(style_buffers[0], style_buffers[1], "edge={edge}: wire_spiral vs twin_loop_wire_o must differ");
-            assert_ne!(style_buffers[0], style_buffers[2], "edge={edge}: wire_spiral vs plastic_comb must differ");
-            assert_ne!(style_buffers[1], style_buffers[2], "edge={edge}: twin_loop_wire_o vs plastic_comb must differ");
+            assert_ne!(
+                style_buffers[0], style_buffers[1],
+                "edge={edge}: wire_spiral vs twin_loop_wire_o must differ"
+            );
+            assert_ne!(
+                style_buffers[0], style_buffers[2],
+                "edge={edge}: wire_spiral vs plastic_comb must differ"
+            );
+            assert_ne!(
+                style_buffers[1], style_buffers[2],
+                "edge={edge}: twin_loop_wire_o vs plastic_comb must differ"
+            );
         }
     }
 }

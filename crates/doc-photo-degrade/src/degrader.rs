@@ -270,6 +270,7 @@ impl DocumentProfile {
                     enable_drum_ghost: true,
                     enable_scanner_bar: true,
                     xerox_heavy: true,
+                    flat_geometry: true,
                     paper_weave: PaperWeaveProfile::photocopy(),
                     pulp_inclusions: PulpInclusionConfig::photocopy(),
                     ..RealismConfig::flat_scanner()
@@ -289,6 +290,7 @@ impl DocumentProfile {
                     allow_ink_spread: true,
                     archival_paper_scale: 0.75,
                     enable_gutter_emboss: true,
+                    force_edge_gutter_spine: true,
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -389,7 +391,11 @@ impl ProfileMix {
     /// Apply this profile mix for `file_seed` onto `cfg`, returning the sampled
     /// [`DocumentProfile`] when active. Preserves `seed`, `max_width`, `train_width`,
     /// `masks`, and `toggles.fast_banks`.
-    pub fn apply_for_seed(&self, cfg: &mut DegradeConfig, file_seed: u64) -> Option<DocumentProfile> {
+    pub fn apply_for_seed(
+        &self,
+        cfg: &mut DegradeConfig,
+        file_seed: u64,
+    ) -> Option<DocumentProfile> {
         let profile = self.sample_profile(file_seed)?;
         profile.apply_to_config(cfg);
         if matches!(self, ProfileMix::VarianceV4) {
@@ -437,14 +443,132 @@ impl FromStr for DocumentProfile {
     }
 }
 
+/// Explicit user overrides re-applied cleanly on top of any [`DocumentProfile`]
+/// or per-seed [`ProfileMix`] selection, shared between [`Degrader`] and the CLI.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigOverrides {
+    pub strength: Option<f32>,
+    pub scale_min: Option<f32>,
+    pub jpeg_quality: Option<Option<u8>>,
+    pub preset: Option<Preset>,
+    pub toggles: Option<StageToggles>,
+    pub reduced: bool,
+    pub skip_grain: bool,
+    pub skip_bend: bool,
+    pub skip_chromatic: bool,
+    pub skip_noise: bool,
+    pub coarsen_ink: bool,
+    pub coarsen_aging: bool,
+    pub fast_banks: Option<bool>,
+    pub corner_detach: Option<CornerDetachConfig>,
+    pub corner_inset_prob: Option<f32>,
+    pub paper_stock: Option<PaperStock>,
+    pub realism: Option<RealismConfig>,
+    pub variance_v3: bool,
+    pub whatsapp_jpeg_tail_prob: Option<f32>,
+    pub sticky_prob: Option<f32>,
+    pub spiral_prob: Option<f32>,
+    pub oblique_keystone_moire_prob: Option<f32>,
+    pub mobile_scanner_prob: Option<f32>,
+    pub archival_pdf_jbig2_prob: Option<f32>,
+    pub pwm_banding_prob: Option<f32>,
+    pub low_page_fill_prob: Option<f32>,
+    pub viewer_ui_chrome_prob: Option<f32>,
+    pub binding_sliver_stamp_prob: Option<f32>,
+}
+
+impl ConfigOverrides {
+    /// Merge every explicitly set user override onto `cfg` without clobbering
+    /// unset profile/mix defaults.
+    pub fn apply_to(&self, cfg: &mut DegradeConfig) {
+        if let Some(preset) = self.preset {
+            let fb = cfg.toggles.fast_banks;
+            *cfg = cfg.clone().with_preset(preset);
+            cfg.toggles.fast_banks = fb;
+        }
+        if let Some(s) = self.strength {
+            cfg.strength = s;
+        }
+        if let Some(sm) = self.scale_min {
+            cfg.scale_min = sm;
+        }
+        if let Some(jq) = self.jpeg_quality {
+            cfg.jpeg_quality = jq;
+        }
+        if self.reduced {
+            let fb = cfg.toggles.fast_banks;
+            cfg.toggles = StageToggles::reduced();
+            cfg.toggles.fast_banks = fb;
+        }
+        if let Some(toggles) = self.toggles {
+            cfg.toggles = toggles;
+        }
+        cfg.toggles.skip_grain |= self.skip_grain;
+        cfg.toggles.skip_bend |= self.skip_bend;
+        cfg.toggles.skip_chromatic |= self.skip_chromatic;
+        cfg.toggles.skip_noise |= self.skip_noise;
+        cfg.toggles.coarsen_ink |= self.coarsen_ink;
+        cfg.toggles.coarsen_aging |= self.coarsen_aging;
+        if let Some(fb) = self.fast_banks {
+            cfg.toggles.fast_banks = fb;
+        }
+        if let Some(cd) = self.corner_detach {
+            cfg.corner_detach = cd;
+        }
+        if let Some(p) = self.corner_inset_prob {
+            cfg.corner_detach.inset_prob = p.clamp(0.0, 1.0);
+        }
+        if let Some(stock) = self.paper_stock {
+            cfg.realism.paper_stock = stock;
+        }
+        if let Some(r) = self.realism {
+            cfg.realism = r;
+        }
+        if self.variance_v3 {
+            cfg.realism.enable_variance_v3();
+        }
+        if let Some(p) = self.whatsapp_jpeg_tail_prob {
+            cfg.realism.whatsapp_jpeg_tail_prob =
+                p.clamp(0.0, crate::variance_v3::CAP_WHATSAPP_JPEG_TAIL);
+        }
+        if let Some(p) = self.sticky_prob {
+            cfg.realism.sticky_prob = p;
+        }
+        if let Some(p) = self.spiral_prob {
+            cfg.realism.spiral_prob = p;
+        }
+        if let Some(p) = self.oblique_keystone_moire_prob {
+            cfg.realism.oblique_keystone_moire_prob = p;
+        }
+        if let Some(p) = self.mobile_scanner_prob {
+            cfg.realism.mobile_scanner_prob = p;
+        }
+        if let Some(p) = self.archival_pdf_jbig2_prob {
+            cfg.realism.archival_pdf_jbig2_prob = p;
+        }
+        if let Some(p) = self.pwm_banding_prob {
+            cfg.realism.pwm_banding_prob = p;
+        }
+        if let Some(p) = self.low_page_fill_prob {
+            cfg.realism.low_page_fill_prob = p;
+        }
+        if let Some(p) = self.viewer_ui_chrome_prob {
+            cfg.realism.viewer_ui_chrome_prob = p;
+        }
+        if let Some(p) = self.binding_sliver_stamp_prob {
+            cfg.realism.binding_sliver_stamp_prob = p;
+        }
+    }
+}
+
 /// Reusable, thread-safe document degrader owning an optional shared WGPU
 /// context and validated [`DegradeConfig`].
 pub struct Degrader {
     config: DegradeConfig,
     profile: DocumentProfile,
     profile_mix: ProfileMix,
-    scale_min_override: Option<f32>,
-    jpeg_quality_override: Option<Option<u8>>,
+    overrides: ConfigOverrides,
+    backend_pref: BackendPreference,
     #[cfg(feature = "gpu")]
     gpu: Option<Gpu>,
 }
@@ -513,21 +637,29 @@ impl Degrader {
         let mut cfg = self.config.clone();
         if self.profile_mix != ProfileMix::Single {
             self.profile_mix.apply_for_seed(&mut cfg, seed);
-            if let Some(sm) = self.scale_min_override {
-                cfg.scale_min = sm;
-            }
-            if let Some(jq) = self.jpeg_quality_override {
-                cfg.jpeg_quality = jq;
-            }
+            self.overrides.apply_to(&mut cfg);
         }
         cfg.seed = seed;
         #[cfg(feature = "gpu")]
         {
-            crate::degrade_image_gpu(img.clone(), &cfg, self.gpu.as_ref())
-                .map_err(DegradeError::Processing)
+            if let Some(gpu) = self.gpu.as_ref() {
+                match crate::degrade_image_gpu(img.clone(), &cfg, Some(gpu)) {
+                    Ok(res) => return Ok(res),
+                    Err(e)
+                        if self.backend_pref == BackendPreference::Auto
+                            && e.contains("exceeds device limit") =>
+                    {
+                        return crate::degrade_image(img.clone(), &cfg)
+                            .map_err(DegradeError::Processing);
+                    }
+                    Err(e) => return Err(DegradeError::Processing(e)),
+                }
+            }
+            crate::degrade_image(img.clone(), &cfg).map_err(DegradeError::Processing)
         }
         #[cfg(not(feature = "gpu"))]
         {
+            let _ = self.backend_pref;
             crate::degrade_image(img.clone(), &cfg).map_err(DegradeError::Processing)
         }
     }
@@ -788,44 +920,9 @@ impl DegraderBuilder {
             ..DegradeConfig::default()
         };
 
-        // Apply profile defaults first, then explicit builder overrides.
+        // Apply profile defaults first, then explicit builder overrides via ConfigOverrides.
         self.profile.apply_to_config(&mut cfg);
 
-        if let Some(s) = self.strength {
-            cfg.strength = s;
-        }
-        if let Some(sm) = self.scale_min {
-            cfg.scale_min = sm;
-        }
-        if let Some(jq) = self.jpeg_quality {
-            cfg.jpeg_quality = jq;
-        }
-        if let Some(preset) = self.preset {
-            let fb = cfg.toggles.fast_banks;
-            cfg = cfg.with_preset(preset);
-            cfg.toggles.fast_banks = fb;
-        }
-        if let Some(toggles) = self.toggles {
-            cfg.toggles = toggles;
-        }
-        if let Some(fb) = self.fast_banks {
-            cfg.toggles.fast_banks = fb;
-        }
-        if let Some(cd) = self.corner_detach {
-            cfg.corner_detach = cd;
-        }
-        if let Some(p) = self.corner_inset_prob {
-            cfg.corner_detach.inset_prob = p.clamp(0.0, 1.0);
-        }
-        if let Some(stock) = self.paper_stock {
-            cfg.realism.paper_stock = stock;
-        }
-        if let Some(r) = self.realism {
-            cfg.realism = r;
-        }
-        if self.variance_v3 {
-            cfg.realism.enable_variance_v3();
-        }
         if let Some(p) = self.whatsapp_jpeg_tail_prob {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(DegradeError::InvalidConfig {
@@ -833,8 +930,6 @@ impl DegraderBuilder {
                     detail: format!("must be finite and in [0.0, 1.0], got {p}"),
                 });
             }
-            cfg.realism.whatsapp_jpeg_tail_prob =
-                p.clamp(0.0, crate::variance_v3::CAP_WHATSAPP_JPEG_TAIL);
         }
         if let Some(p) = self.sticky_prob {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
@@ -843,7 +938,6 @@ impl DegraderBuilder {
                     detail: format!("must be finite and in [0.0, 1.0], got {p}"),
                 });
             }
-            cfg.realism.sticky_prob = p;
         }
         if let Some(p) = self.spiral_prob {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
@@ -852,8 +946,26 @@ impl DegraderBuilder {
                     detail: format!("must be finite and in [0.0, 1.0], got {p}"),
                 });
             }
-            cfg.realism.spiral_prob = p;
         }
+
+        let overrides = ConfigOverrides {
+            strength: self.strength,
+            scale_min: self.scale_min,
+            jpeg_quality: self.jpeg_quality,
+            preset: self.preset,
+            toggles: self.toggles,
+            fast_banks: self.fast_banks,
+            corner_detach: self.corner_detach,
+            corner_inset_prob: self.corner_inset_prob,
+            paper_stock: self.paper_stock,
+            realism: self.realism,
+            variance_v3: self.variance_v3,
+            whatsapp_jpeg_tail_prob: self.whatsapp_jpeg_tail_prob,
+            sticky_prob: self.sticky_prob,
+            spiral_prob: self.spiral_prob,
+            ..ConfigOverrides::default()
+        };
+        overrides.apply_to(&mut cfg);
 
         // Validate config fields with structured errors.
         if !cfg.strength.is_finite() || !(0.0..=1.0).contains(&cfg.strength) {
@@ -898,8 +1010,8 @@ impl DegraderBuilder {
             config: cfg,
             profile: self.profile,
             profile_mix: self.profile_mix,
-            scale_min_override: self.scale_min,
-            jpeg_quality_override: self.jpeg_quality,
+            overrides,
+            backend_pref: self.backend,
             #[cfg(feature = "gpu")]
             gpu,
         })
@@ -1093,9 +1205,7 @@ mod tests {
             let res = degrader.degrade_image(page, seed).unwrap();
             let p = &res.params;
 
-            *profile_counts
-                .entry(p.capture_profile.clone())
-                .or_insert(0) += 1;
+            *profile_counts.entry(p.capture_profile.clone()).or_insert(0) += 1;
             *binding_counts.entry(p.binding_mode.clone()).or_insert(0) += 1;
 
             if p.pencil_count > 0 {
@@ -1147,7 +1257,7 @@ mod tests {
         // SheetMusic should be the dominant profile (~65%).
         let sm_cnt = *profile_counts.get("sheet-music").unwrap_or(&0);
         assert!(
-            sm_cnt >= 100 && sm_cnt <= 160,
+            (100..=160).contains(&sm_cnt),
             "expected SheetMusic ~65% of {N}, got {sm_cnt} ({profile_counts:?})"
         );
         // BookGutterBend should emit binding_mode = "book_gutter".
@@ -1177,5 +1287,135 @@ mod tests {
             spiral_pct >= 0.05,
             "spiral_binding rate {spiral_pct:.3} below 5% ({spiral_hits}/{N})"
         );
+    }
+
+    #[test]
+    fn validate_rejects_nan_strength_and_corner_inset_prob() {
+        let cfg = DegradeConfig {
+            strength: f32::NAN,
+            ..DegradeConfig::default()
+        };
+        assert!(cfg.validate().is_err(), "NaN strength must be rejected");
+
+        let cfg2 = DegradeConfig {
+            strength: f32::INFINITY,
+            ..DegradeConfig::default()
+        };
+        assert!(cfg2.validate().is_err(), "Inf strength must be rejected");
+
+        let mut cfg3 = DegradeConfig::default();
+        cfg3.corner_detach.inset_prob = f32::NAN;
+        assert!(
+            cfg3.validate().is_err(),
+            "NaN corner_detach.inset_prob must be rejected"
+        );
+    }
+
+    #[test]
+    fn stage2_curl_px_clamped_to_pre_bend_quiet_margins() {
+        // Content starts at x=5..123, y=5..123 on a 128x128 page => tight quiet margins (~5 px).
+        let mut img = RgbImage::from_pixel(128, 128, Rgb([255, 255, 255]));
+        for y in 5..123 {
+            img.put_pixel(5, y, Rgb([10, 10, 10]));
+            img.put_pixel(122, y, Rgb([10, 10, 10]));
+        }
+        for x in 5..123 {
+            img.put_pixel(x, 5, Rgb([10, 10, 10]));
+            img.put_pixel(x, 122, Rgb([10, 10, 10]));
+        }
+        for seed in 0..24u64 {
+            let mut cfg = DegradeConfig::default().with_seed(seed).with_strength(1.0);
+            cfg.scale_min = 1.0;
+            let res = crate::degrade_image(img.clone(), &cfg).unwrap();
+            let p = &res.params;
+            assert_eq!(p.schema_version, 1);
+            // Unclamped curl_px at s=1.0, w=128 would be up to 10.24 px, exceeding the 5px margin.
+            // With safe_px=3 and quiet=5, edge curl_px must be <= 2.0 px, ripple <= 4.0 px.
+            if matches!(p.curl_side.as_str(), "left" | "right" | "top" | "bottom") {
+                assert!(
+                    p.curl_px <= 2.01,
+                    "seed {seed}: edge curl_px={} exceeded quiet margin clamp (2.0)",
+                    p.curl_px
+                );
+            } else if p.curl_side == "ripple" {
+                assert!(
+                    p.curl_px <= 4.01,
+                    "seed {seed}: ripple curl_px={} exceeded quiet margin clamp (4.0)",
+                    p.curl_px
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn photocopy_xerox_flat_geometry_and_book_gutter_edge_spine() {
+        let img = sample_doc(128, 128);
+
+        // PhotocopyXerox: zero 3D perspective, zero glare, zero vignette, |rotation_deg| <= 1.5.
+        let xerox = Degrader::builder()
+            .profile(DocumentProfile::PhotocopyXerox)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        for seed in 0..16u64 {
+            let res = xerox.degrade_image(&img, seed).unwrap();
+            let p = &res.params;
+            assert_eq!(
+                p.perspective_max_frac, 0.0,
+                "seed {seed}: xerox must disable 3D perspective"
+            );
+            assert_eq!(p.glare_alpha, 0.0, "seed {seed}: xerox must disable glare");
+            assert_eq!(
+                p.vignette_strength, 0.0,
+                "seed {seed}: xerox must disable vignette"
+            );
+            assert!(
+                p.rotation_deg.abs() <= 1.501,
+                "seed {seed}: xerox rotation {} exceeded +/-1.5 deg",
+                p.rotation_deg
+            );
+            assert_eq!(p.schema_version, 1);
+        }
+
+        // BookGutterBend: always spine mode with bend_spine_cx biased toward left/right edge.
+        let book = Degrader::builder()
+            .profile(DocumentProfile::BookGutterBend)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        for seed in 0..16u64 {
+            let res = book.degrade_image(&img, seed).unwrap();
+            let p = &res.params;
+            assert_eq!(
+                p.curl_side, "spine",
+                "seed {seed}: BookGutterBend must force spine bend"
+            );
+            let frac = p.bend_spine_cx / 128.0;
+            assert!(
+                (0.0..=0.141).contains(&frac) || (0.859..=1.0).contains(&frac),
+                "seed {seed}: BookGutterBend spine_cx frac {frac:.3} not in edge gutter"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_mix_preserves_explicit_builder_overrides() {
+        let img = sample_doc(96, 96);
+        let degrader = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV4)
+            .preset(Preset::Reduced)
+            .strength(0.25)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        for seed in 0..10u64 {
+            let res = degrader.degrade_image(&img, seed).unwrap();
+            assert!((res.params.strength - 0.25).abs() < 1e-6);
+            assert_eq!(res.params.preset, "reduced");
+            assert_eq!(res.params.noise_sigma, 0.0);
+        }
     }
 }

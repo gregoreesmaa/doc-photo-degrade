@@ -314,7 +314,9 @@ pub(crate) fn compute_detached_corners(
     };
 
     let alpha = if content_ok(build_dst(1.0)) {
-        1.0
+        Some(1.0)
+    } else if !content_ok(build_dst(0.0)) {
+        None
     } else {
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
         for _ in 0..12 {
@@ -325,7 +327,16 @@ pub(crate) fn compute_detached_corners(
                 hi = mid;
             }
         }
-        lo
+        Some(lo)
+    };
+
+    let Some(alpha) = alpha else {
+        return (
+            src_c,
+            [[0.0f32; 2]; 4],
+            [[0.0f32; 2]; 4],
+            [String::new(), String::new(), String::new(), String::new()],
+        );
     };
 
     let dst = build_dst(alpha);

@@ -129,6 +129,12 @@ pub struct RealismConfig {
     pub highlighter_prob_cap: Option<f32>,
     /// Optional minimum base JPEG quality (`None` = legacy `[30, 95]` formula; `Some(75)` remaps base quality into `[75, 95]`).
     pub min_base_jpeg_quality: Option<u8>,
+    /// Flat scanner/photocopy geometry mode: disables 3D perspective warp, glare,
+    /// and vignette, and clamps rotation to `±1.5°`.
+    pub flat_geometry: bool,
+    /// Force Stage-2 page bend into edge-gutter spine mode (`bend_spine_cx` biased
+    /// toward left `0.0..0.14w` or right `0.86..1.0w` binding edge).
+    pub force_edge_gutter_spine: bool,
 }
 
 impl Default for RealismConfig {
@@ -185,6 +191,8 @@ impl RealismConfig {
             pencil_prob_cap: None,
             highlighter_prob_cap: None,
             min_base_jpeg_quality: None,
+            flat_geometry: false,
+            force_edge_gutter_spine: false,
         }
     }
 
@@ -235,6 +243,8 @@ impl RealismConfig {
             pencil_prob_cap: None,
             highlighter_prob_cap: None,
             min_base_jpeg_quality: None,
+            flat_geometry: false,
+            force_edge_gutter_spine: false,
         }
     }
 
@@ -287,6 +297,8 @@ impl RealismConfig {
             pencil_prob_cap: None,
             highlighter_prob_cap: None,
             min_base_jpeg_quality: None,
+            flat_geometry: false,
+            force_edge_gutter_spine: false,
         }
     }
 
@@ -1009,6 +1021,7 @@ pub(crate) struct ScannerArtifactParams {
     pub ccd_lines: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_scanner_artifacts(
     buf: &mut [f32],
     w: u32,
@@ -1017,6 +1030,7 @@ pub(crate) fn apply_scanner_artifacts(
     s: f32,
     enabled: bool,
     xerox_heavy: bool,
+    avail_margins: [u32; 4],
 ) -> ScannerArtifactParams {
     if !enabled || w < 32 || h < 32 {
         return ScannerArtifactParams::default();
@@ -1024,7 +1038,6 @@ pub(crate) fn apply_scanner_artifacts(
     let (wsz, hsz) = (w as usize, h as usize);
     let min_d = w.min(h) as f32;
     let bar_w = ((min_d * rng.gen_range(0.005..0.016)).round() as usize).clamp(4, 28);
-    let falloff = (bar_w / 3).max(2) as f32;
     let dark_lvl = if xerox_heavy {
         rng.gen_range(12.0..28.0)
     } else {
@@ -1038,39 +1051,62 @@ pub(crate) fn apply_scanner_artifacts(
         edge_mask |= choices[rng.gen_range(0..4)];
     }
 
-    let blend_edge = |buf: &mut [f32], idx: usize, dist: usize| {
-        let t = ((bar_w.saturating_sub(dist)) as f32 / falloff).clamp(0.0, 1.0);
+    let blend_edge = |buf: &mut [f32], idx: usize, dist: usize, bw: usize| {
+        let falloff = (bw / 3).max(2) as f32;
+        let t = ((bw.saturating_sub(dist)) as f32 / falloff).clamp(0.0, 1.0);
         let a = t * t * (3.0 - 2.0 * t);
         for c in 0..3 {
             buf[idx + c] = buf[idx + c] * (1.0 - a) + dark_lvl * a;
         }
     };
+    let mut applied_mask = 0u8;
+    let mut max_applied_w = 0usize;
     if (edge_mask & 1) != 0 {
-        for y in 0..hsz {
-            for x in 0..bar_w.min(wsz) {
-                blend_edge(buf, (y * wsz + x) * 3, x);
+        let bw = bar_w.min(wsz).min(avail_margins[0] as usize);
+        if bw > 0 {
+            applied_mask |= 1;
+            max_applied_w = max_applied_w.max(bw);
+            for y in 0..hsz {
+                for x in 0..bw {
+                    blend_edge(buf, (y * wsz + x) * 3, x, bw);
+                }
             }
         }
     }
     if (edge_mask & 2) != 0 {
-        for y in 0..hsz {
-            for d in 0..bar_w.min(wsz) {
-                blend_edge(buf, (y * wsz + (wsz - 1 - d)) * 3, d);
+        let bw = bar_w.min(wsz).min(avail_margins[2] as usize);
+        if bw > 0 {
+            applied_mask |= 2;
+            max_applied_w = max_applied_w.max(bw);
+            for y in 0..hsz {
+                for d in 0..bw {
+                    blend_edge(buf, (y * wsz + (wsz - 1 - d)) * 3, d, bw);
+                }
             }
         }
     }
     if (edge_mask & 4) != 0 {
-        for y in 0..bar_w.min(hsz) {
-            for x in 0..wsz {
-                blend_edge(buf, (y * wsz + x) * 3, y);
+        let bw = bar_w.min(hsz).min(avail_margins[1] as usize);
+        if bw > 0 {
+            applied_mask |= 4;
+            max_applied_w = max_applied_w.max(bw);
+            for y in 0..bw {
+                for x in 0..wsz {
+                    blend_edge(buf, (y * wsz + x) * 3, y, bw);
+                }
             }
         }
     }
     if (edge_mask & 8) != 0 {
-        for d in 0..bar_w.min(hsz) {
-            let y = hsz - 1 - d;
-            for x in 0..wsz {
-                blend_edge(buf, (y * wsz + x) * 3, d);
+        let bw = bar_w.min(hsz).min(avail_margins[3] as usize);
+        if bw > 0 {
+            applied_mask |= 8;
+            max_applied_w = max_applied_w.max(bw);
+            for d in 0..bw {
+                let y = hsz - 1 - d;
+                for x in 0..wsz {
+                    blend_edge(buf, (y * wsz + x) * 3, d, bw);
+                }
             }
         }
     }
@@ -1107,8 +1143,8 @@ pub(crate) fn apply_scanner_artifacts(
         }
     }
     ScannerArtifactParams {
-        edge_mask,
-        edge_width_px: bar_w as u32,
+        edge_mask: applied_mask,
+        edge_width_px: max_applied_w as u32,
         ccd_lines,
     }
 }
@@ -1349,7 +1385,8 @@ impl EdgeOccluder {
         } else {
             "binder_clip"
         };
-        let min_d = params.src_width.min(params.src_height).max(1) as f32;
+        let rctx = ReprojectContext::new(params);
+        let min_d = rctx.w0.min(rctx.h0).max(1) as f32;
         let min_pen = (min_d * 0.012).max(10.0);
         let order: [u8; 3] = if kind == "finger" {
             [0, 2, 3]
@@ -1369,15 +1406,37 @@ impl EdgeOccluder {
                     } else {
                         rng.gen_range(0.018..0.038)
                     };
-                return Self {
-                    kind,
-                    edge: e as u8,
-                    along_frac: rng.gen_range(0.18..0.82),
-                    pen_px: want.min(avail),
-                    half_w_px: (want * rng.gen_range(0.55..0.85)).max(8.0),
-                    tilt_rad: rng.gen_range(-0.28..0.28),
-                    skin_idx: rng.gen_range(0..6),
+                let along_frac = rng.gen_range(0.18..0.82);
+                let mut half_w_px = (want * rng.gen_range(0.55..0.85)).max(8.0);
+                let tilt_rad: f32 = rng.gen_range(-0.28..0.28);
+                let skin_idx = rng.gen_range(0..6);
+                let sin_abs = tilt_rad.sin().abs();
+                let overhang = half_w_px * sin_abs;
+                let max_pen = avail - overhang;
+                let pen_px = if max_pen >= min_pen {
+                    want.min(max_pen)
+                } else {
+                    // Shrink half_w_px if needed so pen_px + hw * |sin(tilt)| <= avail.
+                    let rem_for_overhang = (avail - min_pen).max(0.0);
+                    if sin_abs > 1e-4 {
+                        half_w_px = half_w_px.min(rem_for_overhang / sin_abs);
+                    }
+                    if half_w_px < 6.0 {
+                        continue;
+                    }
+                    min_pen.min(avail - half_w_px * sin_abs)
                 };
+                if pen_px >= min_pen * 0.5 && pen_px + half_w_px * sin_abs <= avail + 1e-3 {
+                    return Self {
+                        kind,
+                        edge: e as u8,
+                        along_frac,
+                        pen_px,
+                        half_w_px,
+                        tilt_rad,
+                        skin_idx,
+                    };
+                }
             }
         }
         Self::default()

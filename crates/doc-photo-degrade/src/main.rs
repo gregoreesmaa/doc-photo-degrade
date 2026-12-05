@@ -3,8 +3,8 @@
 
 use clap::Parser;
 use doc_photo_degrade::{
-    collect_inputs, encode_jpeg, write_artifact, DegradeConfig, DocumentProfile, MaskFormat,
-    MaskRequest, Preset, ProfileMix, StageToggles,
+    collect_inputs, encode_jpeg, write_artifact, ConfigOverrides, DegradeConfig, DocumentProfile,
+    MaskFormat, MaskRequest, Preset, ProfileMix,
 };
 use image::ImageFormat;
 use std::path::PathBuf;
@@ -38,8 +38,8 @@ struct Args {
     #[arg(long)]
     preset: Option<String>,
 
-    /// Master seed. For directory input, file `i` uses
-    /// `seed + i * 0x9E3779B97F4A7C15` (wrapping multiply stride).
+    /// Master seed. For single-file input, used directly. For directory input,
+    /// each file derives an order-independent seed by hashing `(seed, filename)`.
     #[arg(long, default_value_t = 0)]
     seed: u64,
 
@@ -179,6 +179,19 @@ fn main() {
     }
 }
 
+/// Portable, order-independent per-file seed for directory runs:
+/// FNV-1a 64-bit over the filename bytes mixed with `master_seed` + SplitMix64 finalizer.
+fn dir_file_seed(master_seed: u64, filename: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ master_seed;
+    for &b in filename.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
 fn run(args: &Args) -> Result<(), String> {
     let fmt = match args.format.to_ascii_lowercase().as_str() {
         "png" => ImageFormat::Png,
@@ -220,40 +233,17 @@ fn run(args: &Args) -> Result<(), String> {
         None
     };
 
-    if let Some(ref preset_name) = args.preset {
+    let parsed_preset = if let Some(ref preset_name) = args.preset {
         let preset = match preset_name.trim().to_ascii_lowercase().as_str() {
             "full" => Preset::Full,
             "reduced" => Preset::Reduced,
             other => return Err(format!("--preset must be full|reduced, got `{other}`")),
         };
-        let fb = base_cfg.toggles.fast_banks;
-        base_cfg = base_cfg.with_preset(preset);
-        base_cfg.toggles.fast_banks = fb;
-    }
+        Some(preset)
+    } else {
+        None
+    };
 
-    if let Some(s) = args.strength {
-        base_cfg.strength = s.clamp(0.0, 1.0);
-    }
-    if let Some(sm) = args.scale_min {
-        base_cfg.scale_min = sm;
-    }
-    if let Some(q) = args.jpeg_quality {
-        base_cfg.jpeg_quality = Some(q);
-    }
-    if args.reduced {
-        let fb = base_cfg.toggles.fast_banks;
-        base_cfg.toggles = StageToggles::reduced();
-        base_cfg.toggles.fast_banks = fb;
-    }
-    base_cfg.toggles.skip_grain |= args.skip_grain;
-    base_cfg.toggles.skip_bend |= args.skip_bend;
-    base_cfg.toggles.skip_chromatic |= args.skip_chromatic;
-    base_cfg.toggles.skip_noise |= args.skip_noise;
-    base_cfg.toggles.coarsen_ink |= args.coarsen_ink;
-    base_cfg.toggles.coarsen_aging |= args.coarsen_aging;
-    if args.fast_banks {
-        base_cfg.toggles.fast_banks = true;
-    }
     let mask_fmt = MaskFormat::from_str_name(&args.mask_format).ok_or_else(|| {
         format!(
             "--mask-format must be npy-png|png16, got `{}`",
@@ -263,40 +253,38 @@ fn run(args: &Args) -> Result<(), String> {
     if args.export_masks {
         base_cfg.masks = MaskRequest::all();
     }
-    if args.no_corner_detach {
-        base_cfg.corner_detach = doc_photo_degrade::CornerDetachConfig::disabled();
-    }
-    if let Some(prob) = args.corner_inset_prob {
-        base_cfg.corner_detach.inset_prob = prob.clamp(0.0, 1.0);
-    }
-    if args.variance_v3 {
-        base_cfg.realism.enable_variance_v3();
-    }
-    if let Some(p) = args.whatsapp_jpeg_prob {
-        base_cfg.realism.whatsapp_jpeg_tail_prob =
-            p.clamp(0.0, doc_photo_degrade::variance_v3::CAP_WHATSAPP_JPEG_TAIL);
-    }
-    if let Some(p) = args.oblique_keystone_prob {
-        base_cfg.realism.oblique_keystone_moire_prob = p;
-    }
-    if let Some(p) = args.mobile_scanner_prob {
-        base_cfg.realism.mobile_scanner_prob = p;
-    }
-    if let Some(p) = args.archival_pdf_prob {
-        base_cfg.realism.archival_pdf_jbig2_prob = p;
-    }
-    if let Some(p) = args.pwm_banding_prob {
-        base_cfg.realism.pwm_banding_prob = p;
-    }
-    if let Some(p) = args.low_page_fill_prob {
-        base_cfg.realism.low_page_fill_prob = p;
-    }
-    if let Some(p) = args.viewer_ui_prob {
-        base_cfg.realism.viewer_ui_chrome_prob = p;
-    }
-    if let Some(p) = args.binding_sliver_prob {
-        base_cfg.realism.binding_sliver_stamp_prob = p;
-    }
+
+    let overrides = ConfigOverrides {
+        strength: args.strength.map(|s| s.clamp(0.0, 1.0)),
+        scale_min: args.scale_min,
+        jpeg_quality: args.jpeg_quality.map(Some),
+        preset: parsed_preset,
+        reduced: args.reduced,
+        skip_grain: args.skip_grain,
+        skip_bend: args.skip_bend,
+        skip_chromatic: args.skip_chromatic,
+        skip_noise: args.skip_noise,
+        coarsen_ink: args.coarsen_ink,
+        coarsen_aging: args.coarsen_aging,
+        fast_banks: if args.fast_banks { Some(true) } else { None },
+        corner_detach: if args.no_corner_detach {
+            Some(doc_photo_degrade::CornerDetachConfig::disabled())
+        } else {
+            None
+        },
+        corner_inset_prob: args.corner_inset_prob,
+        variance_v3: args.variance_v3,
+        whatsapp_jpeg_tail_prob: args.whatsapp_jpeg_prob,
+        oblique_keystone_moire_prob: args.oblique_keystone_prob,
+        mobile_scanner_prob: args.mobile_scanner_prob,
+        archival_pdf_jbig2_prob: args.archival_pdf_prob,
+        pwm_banding_prob: args.pwm_banding_prob,
+        low_page_fill_prob: args.low_page_fill_prob,
+        viewer_ui_chrome_prob: args.viewer_ui_prob,
+        binding_sliver_stamp_prob: args.binding_sliver_prob,
+        ..ConfigOverrides::default()
+    };
+    overrides.apply_to(&mut base_cfg);
     base_cfg.validate()?;
 
     let inputs = collect_inputs(&args.input)?;
@@ -336,56 +324,47 @@ fn run(args: &Args) -> Result<(), String> {
     let first_err = std::sync::Mutex::new(None::<String>);
     let print_lock = std::sync::Mutex::new(());
     let (stop_r, err_r, pl_r) = (&stop, &first_err, &print_lock);
+    let is_dir_input = args.input.is_dir();
     let base_cfg_r = &base_cfg;
+    let overrides_r = &overrides;
     #[cfg(feature = "gpu")]
     let gpu_r = gpu.as_ref();
+    #[cfg(feature = "gpu")]
+    let allow_cpu_fallback = !args.gpu && !args.cpu;
 
     std::thread::scope(|scope| {
-        for (ci, chunk) in inputs.chunks(chunk_size).enumerate() {
-            let base = ci * chunk_size;
+        for chunk in inputs.chunks(chunk_size) {
             scope.spawn(move || {
-                for (j, path) in chunk.iter().enumerate() {
+                for path in chunk {
                     if stop_r.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    let i = base + j;
-                    let file_seed = args
-                        .seed
-                        .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let file_seed = if is_dir_input {
+                        let fname = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default();
+                        dir_file_seed(args.seed, &fname)
+                    } else {
+                        args.seed
+                    };
                     let mut cfg = base_cfg_r.clone();
                     if let Some(mix) = selected_profile_mix {
                         if mix != ProfileMix::Single {
                             mix.apply_for_seed(&mut cfg, file_seed);
-                            if let Some(s) = args.strength {
-                                cfg.strength = s.clamp(0.0, 1.0);
-                            }
-                            if let Some(sm) = args.scale_min {
-                                cfg.scale_min = sm;
-                            }
-                            if let Some(q) = args.jpeg_quality {
-                                cfg.jpeg_quality = Some(q);
-                            }
-                            if args.reduced {
-                                let fb = cfg.toggles.fast_banks;
-                                cfg.toggles = StageToggles::reduced();
-                                cfg.toggles.fast_banks = fb;
-                            }
-                            if args.no_corner_detach {
-                                cfg.corner_detach =
-                                    doc_photo_degrade::CornerDetachConfig::disabled();
-                            }
-                            if let Some(prob) = args.corner_inset_prob {
-                                cfg.corner_detach.inset_prob = prob.clamp(0.0, 1.0);
-                            }
-                            if args.variance_v3 {
-                                cfg.realism.enable_variance_v3();
-                            }
+                            overrides_r.apply_to(&mut cfg);
                         }
                     }
                     cfg.seed = file_seed;
 
                     #[cfg(feature = "gpu")]
-                    let res = doc_photo_degrade::degrade_file_gpu(path, &cfg, gpu_r);
+                    let res = match doc_photo_degrade::degrade_file_gpu(path, &cfg, gpu_r) {
+                        Ok(out) => Ok(out),
+                        Err(e) if allow_cpu_fallback && e.contains("exceeds device limit") => {
+                            doc_photo_degrade::degrade_file(path, &cfg)
+                        }
+                        Err(e) => Err(e),
+                    };
                     #[cfg(not(feature = "gpu"))]
                     let res = doc_photo_degrade::degrade_file(path, &cfg);
 

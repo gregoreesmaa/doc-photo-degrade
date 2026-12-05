@@ -174,7 +174,11 @@ impl Gpu {
         h: u32,
         cfg: &ChainConfig,
     ) -> Result<(Vec<f32>, u32, u32), String> {
-        self.lock().try_chain_full(src, w, h, cfg)
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| "GPU mutex poisoned".to_string())?;
+        ctx.try_chain_full(src, w, h, cfg)
     }
 
     /// Stage-1 paper grain. Same knobs the CPU stage samples (sigma, speckle

@@ -160,7 +160,7 @@ pub fn try_run_pointwise(
     use wgpu::util::DeviceExt;
     let (elems, bytes) = GpuContext::checked_rgb_f32_bytes(w, h)?;
     let limits = device.limits();
-    let max_binding = limits.max_storage_buffer_binding_size as u64;
+    let max_binding = limits.max_storage_buffer_binding_size;
     let max_buf = limits.max_buffer_size;
     if bytes > max_binding || bytes > max_buf {
         return Err(format!(
@@ -978,7 +978,7 @@ impl GpuContext {
 
     /// Maximum storage buffer binding size reported by the active device.
     pub fn max_storage_buffer_binding_size(&self) -> u64 {
-        self.device.limits().max_storage_buffer_binding_size as u64
+        self.device.limits().max_storage_buffer_binding_size
     }
 
     /// Resident single-submit run of any subset of the dense pipeline stages
@@ -1033,7 +1033,7 @@ impl GpuContext {
         let (_final_n, final_bytes) = Self::checked_rgb_f32_bytes(out_w, out_h)?;
         let bytes = src_bytes.max(bytes2).max(final_bytes);
         let limits = self.device.limits();
-        let max_binding = limits.max_storage_buffer_binding_size as u64;
+        let max_binding = limits.max_storage_buffer_binding_size;
         let max_buf = limits.max_buffer_size;
         if bytes > max_binding || bytes > max_buf {
             return Err(format!(
@@ -1041,7 +1041,10 @@ impl GpuContext {
             ));
         }
 
-        let mut pool = self.pool.lock().expect("GPU buffer pool mutex poisoned");
+        let mut pool = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU buffer pool mutex poisoned".to_string())?;
         let storage_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
@@ -1518,11 +1521,19 @@ impl GpuContext {
         enc.copy_buffer_to_buffer(done, 0, staging, 0, final_bytes);
         self.queue.submit(Some(enc.finish()));
         let slice = staging.slice(0..final_bytes);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll failed");
-        let view = slice.get_mapped_range().expect("map failed");
+            .map_err(|e| format!("GPU device poll failed: {e:?}"))?;
+        rx.recv()
+            .map_err(|_| "GPU map_async callback dropped".to_string())?
+            .map_err(|e| format!("GPU buffer map_async failed: {e:?}"))?;
+        let view = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU get_mapped_range failed: {e:?}"))?;
         let out: &[f32] = bytemuck::cast_slice(&view);
         let result = out.to_vec();
         drop(view);
@@ -3087,15 +3098,20 @@ mod tests {
         };
         assert!(ctx.max_storage_buffer_binding_size() >= 128 * 1024 * 1024);
         let src = vec![0.0f32; 4 * 4 * 3];
-        let mut cfg = ChainConfig::default();
-        cfg.run_affine = true;
-        // Pick an output size whose f32 RGB buffer exceeds any storage buffer limit.
-        cfg.affine_nw = 65_536;
-        cfg.affine_nh = 65_536;
+        let cfg = ChainConfig {
+            run_affine: true,
+            // Pick an output size whose f32 RGB buffer exceeds any storage buffer limit.
+            affine_nw: 65_536,
+            affine_nh: 65_536,
+            ..ChainConfig::default()
+        };
         let err = ctx
             .try_chain_full(&src, 4, 4, &cfg)
             .expect_err("oversized GPU buffer must return Err");
-        assert!(err.contains("exceeds device limit"), "unexpected err: {err}");
+        assert!(
+            err.contains("exceeds device limit"),
+            "unexpected err: {err}"
+        );
 
         let prm = [0.0f32; 16];
         let pw_ovf = try_run_pointwise(

@@ -224,25 +224,7 @@ fn decode_input_image_uncached(path: &Path) -> Result<RgbImage, String> {
     let raw = std::fs::read(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let what = path.display().to_string();
     if raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        let mut dec =
-            zune_png::PngDecoder::new(zune_png::zune_core::bytestream::ZCursor::new(&raw));
-        let pixels = dec
-            .decode()
-            .map_err(|e| format!("cannot decode {what}: {e:?}"))?;
-        let (w, h) = dec
-            .dimensions()
-            .ok_or_else(|| format!("bad PNG dims: {what}"))?;
-        check_input_dims(w, h, &what)?;
-        match pixels {
-            zune_png::zune_core::result::DecodingResult::U8(buf) => {
-                rgb8_from_components(&buf, w, h, &what)
-            }
-            zune_png::zune_core::result::DecodingResult::U16(buf) => {
-                let hi: Vec<u8> = buf.iter().map(|v| (v >> 8) as u8).collect();
-                rgb8_from_components(&hi, w, h, &what)
-            }
-            _ => Err(format!("unsupported PNG depth: {what}")),
-        }
+        decode_png_bytes(&raw, &what)
     } else if raw.starts_with(&[0xFF, 0xD8]) {
         decode_jpeg_bytes(&raw, &what)
     } else {
@@ -250,24 +232,77 @@ fn decode_input_image_uncached(path: &Path) -> Result<RgbImage, String> {
     }
 }
 
+pub(crate) fn decode_png_bytes(raw: &[u8], what: &str) -> Result<RgbImage, String> {
+    let opts = zune_png::zune_core::options::DecoderOptions::default()
+        .set_max_width(MAX_INPUT_DIM)
+        .set_max_height(MAX_INPUT_DIM);
+    let mut dec = zune_png::PngDecoder::new_with_options(
+        zune_png::zune_core::bytestream::ZCursor::new(raw),
+        opts,
+    );
+    dec.decode_headers()
+        .map_err(|e| format!("cannot decode {what}: {e:?}"))?;
+    let (w, h) = dec
+        .dimensions()
+        .ok_or_else(|| format!("bad PNG dims: {what}"))?;
+    check_input_dims(w, h, what)?;
+    let pixels = dec
+        .decode()
+        .map_err(|e| format!("cannot decode {what}: {e:?}"))?;
+    match pixels {
+        zune_png::zune_core::result::DecodingResult::U8(buf) => {
+            rgb8_from_components(&buf, w, h, what)
+        }
+        zune_png::zune_core::result::DecodingResult::U16(buf) => {
+            let hi: Vec<u8> = buf.iter().map(|v| (v >> 8) as u8).collect();
+            rgb8_from_components(&hi, w, h, what)
+        }
+        _ => Err(format!("unsupported PNG depth: {what}")),
+    }
+}
+
+#[inline]
+fn composite_over_white(c: u8, a: u8) -> u8 {
+    let c16 = c as u16;
+    let a16 = a as u16;
+    ((c16 * a16 + 255u16 * (255u16 - a16) + 127u16) / 255u16) as u8
+}
+
 fn rgb8_from_components(buf: &[u8], w: usize, h: usize, what: &str) -> Result<RgbImage, String> {
     let n = (w as u64)
         .checked_mul(h as u64)
         .ok_or_else(|| format!("input too large: {what}"))?;
-    let rgb: Vec<u8> = match (buf.len() as u64).checked_div(n.max(1)) {
-        Some(3) => buf.to_vec(),
-        Some(4) => buf
+    if n == 0 {
+        return Err(format!("bad dims: {what}"));
+    }
+    let bpp = (buf.len() as u64) / n;
+    if n.checked_mul(bpp) != Some(buf.len() as u64) {
+        return Err(format!("bad pixel layout: {what}"));
+    }
+    let rgb: Vec<u8> = match bpp {
+        3 => buf.to_vec(),
+        4 => buf
             .as_chunks::<4>()
             .0
             .iter()
-            .flat_map(|p| [p[0], p[1], p[2]])
+            .flat_map(|p| {
+                let a = p[3];
+                [
+                    composite_over_white(p[0], a),
+                    composite_over_white(p[1], a),
+                    composite_over_white(p[2], a),
+                ]
+            })
             .collect(),
-        Some(1) => buf.iter().flat_map(|v| [*v, *v, *v]).collect(),
-        Some(2) => buf
+        1 => buf.iter().flat_map(|v| [*v, *v, *v]).collect(),
+        2 => buf
             .as_chunks::<2>()
             .0
             .iter()
-            .flat_map(|p| [p[0], p[0], p[0]])
+            .flat_map(|p| {
+                let g = composite_over_white(p[0], p[1]);
+                [g, g, g]
+            })
             .collect(),
         _ => return Err(format!("bad pixel layout: {what}")),
     };
@@ -465,5 +500,82 @@ mod tests {
             i += 2 + len;
         }
         assert!(found_sof0, "SOF0 marker not found in JPEG stream");
+    }
+
+    #[test]
+    fn png_oversized_header_rejected_before_decode() {
+        let make_ihdr_only_png = |w: u32, h: u32| {
+            let mut png = Vec::new();
+            png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(b"IHDR");
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.push(8); // bit depth
+            ihdr.push(2); // color type: truecolor RGB
+            ihdr.push(0); // compression
+            ihdr.push(0); // filter
+            ihdr.push(0); // interlace
+            let crc = crc32_ieee(&ihdr);
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(&ihdr);
+            png.extend_from_slice(&crc.to_be_bytes());
+            // Empty IDAT + IEND so decode_headers() finishes cleanly without pixel data.
+            let idat_crc = crc32_ieee(b"IDAT");
+            png.extend_from_slice(&0u32.to_be_bytes());
+            png.extend_from_slice(b"IDAT");
+            png.extend_from_slice(&idat_crc.to_be_bytes());
+            let iend_crc = crc32_ieee(b"IEND");
+            png.extend_from_slice(&0u32.to_be_bytes());
+            png.extend_from_slice(b"IEND");
+            png.extend_from_slice(&iend_crc.to_be_bytes());
+            png
+        };
+
+        // 35_000 x 35_000 passes zune-png's per-dim 40k cap, then check_input_dims
+        // rejects 4.9 GB > MAX_INPUT_ALLOC BEFORE decode() is ever called.
+        let png_alloc = make_ihdr_only_png(35_000, 35_000);
+        let err =
+            decode_png_bytes(&png_alloc, "huge.png").expect_err("oversized PNG must be rejected");
+        assert!(
+            err.contains("input too large"),
+            "expected 'input too large' before decode, got: {err}"
+        );
+
+        // 45_000 x 10 is also rejected at header decode before any pixel allocation.
+        let png_dim = make_ihdr_only_png(45_000, 10);
+        assert!(decode_png_bytes(&png_dim, "wide.png").is_err());
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn rgba_and_lumaa_composite_over_white_and_reject_bad_len() {
+        // 3x1 RGBA: opaque black, fully transparent black, half-alpha black.
+        let rgba = [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 128];
+        let img = rgb8_from_components(&rgba, 3, 1, "rgba").unwrap();
+        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0]);
+        assert_eq!(img.get_pixel(1, 0).0, [255, 255, 255]);
+        assert_eq!(img.get_pixel(2, 0).0, [127, 127, 127]);
+
+        // 2x1 LumaA: fully transparent dark, opaque dark.
+        let la = [10, 0, 40, 255];
+        let img_la = rgb8_from_components(&la, 2, 1, "la").unwrap();
+        assert_eq!(img_la.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(img_la.get_pixel(1, 0).0, [40, 40, 40]);
+
+        // Exact length check: 3*n + 1 must fail instead of silently truncating.
+        let bad = [255u8; 7];
+        assert!(rgb8_from_components(&bad, 2, 1, "bad").is_err());
     }
 }

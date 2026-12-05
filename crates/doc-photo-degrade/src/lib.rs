@@ -59,7 +59,9 @@ pub mod wear;
 pub use banks::{PaperWeaveProfile, WeaveStock};
 pub use capture::{CaptureParams, SpiralBindingParams};
 pub use codecs::{collect_inputs, decode_image, encode_jpeg, write_artifact};
-pub use degrader::{DegradeError, Degrader, DegraderBuilder, DocumentProfile, ProfileMix};
+pub use degrader::{
+    ConfigOverrides, DegradeError, Degrader, DegraderBuilder, DocumentProfile, ProfileMix,
+};
 pub use geometry::{
     content_bbox, content_bbox_thresh, margin_safe_crop, quiet_margins, CornerDetachConfig,
 };
@@ -273,10 +275,27 @@ impl DegradeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !(0.0..=1.0).contains(&self.scale_min) || self.scale_min <= 0.0 {
+        if !self.strength.is_finite() || !(0.0..=1.0).contains(&self.strength) {
+            return Err(format!(
+                "strength must be finite and in [0.0, 1.0], got {}",
+                self.strength
+            ));
+        }
+        if !self.scale_min.is_finite()
+            || !(0.0..=1.0).contains(&self.scale_min)
+            || self.scale_min <= 0.0
+        {
             return Err(format!(
                 "scale_min must be in (0, 1], got {}",
                 self.scale_min
+            ));
+        }
+        if !self.corner_detach.inset_prob.is_finite()
+            || !(0.0..=1.0).contains(&self.corner_detach.inset_prob)
+        {
+            return Err(format!(
+                "corner_detach.inset_prob must be finite and in [0.0, 1.0], got {}",
+                self.corner_detach.inset_prob
             ));
         }
         if let Some(q) = self.jpeg_quality {
@@ -285,14 +304,26 @@ impl DegradeConfig {
             }
         }
         for (name, p) in [
-            ("oblique_keystone_moire_prob", self.realism.oblique_keystone_moire_prob),
+            (
+                "oblique_keystone_moire_prob",
+                self.realism.oblique_keystone_moire_prob,
+            ),
             ("mobile_scanner_prob", self.realism.mobile_scanner_prob),
-            ("archival_pdf_jbig2_prob", self.realism.archival_pdf_jbig2_prob),
+            (
+                "archival_pdf_jbig2_prob",
+                self.realism.archival_pdf_jbig2_prob,
+            ),
             ("pwm_banding_prob", self.realism.pwm_banding_prob),
             ("low_page_fill_prob", self.realism.low_page_fill_prob),
             ("viewer_ui_chrome_prob", self.realism.viewer_ui_chrome_prob),
-            ("binding_sliver_stamp_prob", self.realism.binding_sliver_stamp_prob),
-            ("whatsapp_jpeg_tail_prob", self.realism.whatsapp_jpeg_tail_prob),
+            (
+                "binding_sliver_stamp_prob",
+                self.realism.binding_sliver_stamp_prob,
+            ),
+            (
+                "whatsapp_jpeg_tail_prob",
+                self.realism.whatsapp_jpeg_tail_prob,
+            ),
             ("sticky_prob", self.realism.sticky_prob),
             ("spiral_prob", self.realism.spiral_prob),
         ] {
@@ -329,10 +360,17 @@ pub struct DegradeResult {
     pub masks: Option<DegradeMasks>,
 }
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 /// Every sampled degradation parameter, written alongside degraded images as a
 /// JSON sidecar.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct DegradeParams {
+    /// JSON sidecar schema version (default `1`).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub input: String,
     pub output: String,
     pub file_seed: u64,
@@ -1004,7 +1042,9 @@ fn degrade_image_inner(
 
     // --- 2. page bend: edge curl (any side), book spine, or ripple + 3D bend normals ---
     let bend_roll: f32 = rng.gen();
-    let bend_mode: &str = if bend_roll < 0.45 {
+    let bend_mode: &str = if cfg.realism.force_edge_gutter_spine {
+        "spine"
+    } else if bend_roll < 0.45 {
         "edge"
     } else if bend_roll < 0.70 {
         "spine"
@@ -1021,6 +1061,26 @@ fn degrade_image_inner(
     if toggles.skip_bend {
         curl_px = 0.0;
         curl_shade = 0.0;
+    } else if pre_bend_bbox.is_some() {
+        // Clamp Stage-2 curl_px to pre-bend quiet_margins so outer content is never clipped off-canvas.
+        let pre_quiet = quiet_margins(w, h, pre_bend_bbox);
+        let bend_safe_px = ((0.002 * w.min(h) as f32).round() as u32).max(3);
+        let max_curl = match curl_side.as_str() {
+            "left" => pre_quiet[0].saturating_sub(bend_safe_px) as f32,
+            "right" => pre_quiet[2].saturating_sub(bend_safe_px) as f32,
+            "top" => pre_quiet[1].saturating_sub(bend_safe_px) as f32,
+            "bottom" => pre_quiet[3].saturating_sub(bend_safe_px) as f32,
+            "ripple" => {
+                let mx = (pre_quiet[0].min(pre_quiet[2]).saturating_sub(bend_safe_px) as f32) / 0.5;
+                let my = (pre_quiet[1].min(pre_quiet[3]).saturating_sub(bend_safe_px) as f32) / 0.3;
+                mx.min(my)
+            }
+            _ => {
+                // "spine": max outward shift is <= 0.10 * curl_px
+                (pre_quiet[0].min(pre_quiet[2]).saturating_sub(bend_safe_px) as f32) / 0.10
+            }
+        };
+        curl_px = curl_px.min(max_curl);
     }
     let (mut bend_spine_cx, mut bend_spine_w) = (0.0f32, 0.0f32);
     let (mut bend_ripple_fx, mut bend_ripple_fy, mut bend_ripple_ph) = (0.0f32, 0.0f32, 0.0f32);
@@ -1060,7 +1120,15 @@ fn degrade_image_inner(
         bend_ripple_fx = rng.gen_range(1.0..2.5);
         bend_ripple_fy = rng.gen_range(1.0..2.0);
         bend_ripple_ph = rng.gen_range(0.0..std::f32::consts::TAU);
-        bend_spine_cx = wf * rng.gen_range(0.35..0.65);
+        bend_spine_cx = if cfg.realism.force_edge_gutter_spine {
+            if rng.gen::<bool>() {
+                wf * rng.gen_range(0.0..0.14)
+            } else {
+                wf * rng.gen_range(0.86..1.0)
+            }
+        } else {
+            wf * rng.gen_range(0.35..0.65)
+        };
         bend_spine_w = wf * rng.gen_range(0.03..0.08);
         let ripple_fx = bend_ripple_fx;
         let ripple_fy = bend_ripple_fy;
@@ -1157,7 +1225,7 @@ fn degrade_image_inner(
     tick!("bend");
 
     // --- 3. perspective warp (+ independent per-corner detachment when enabled) ---
-    let perspective_max_frac = s * 0.07;
+    let mut perspective_max_frac = s * 0.07;
     let wf = w as f32;
     let hf = h as f32;
     let corners = [(0.0, 0.0), (wf, 0.0), (wf, hf), (0.0, hf)];
@@ -1165,6 +1233,10 @@ fn degrade_image_inner(
     for slot in &mut persp_raw {
         slot[0] = rng.gen_range(-1.0..1.0) * perspective_max_frac as f64 * wf as f64;
         slot[1] = rng.gen_range(-1.0..1.0) * perspective_max_frac as f64 * hf as f64;
+    }
+    if cfg.realism.flat_geometry {
+        perspective_max_frac = 0.0;
+        persp_raw = [[0.0; 2]; 4];
     }
 
     let frame_min_dim = w.min(h) as f32;
@@ -1278,8 +1350,7 @@ fn degrade_image_inner(
             );
         }
     }
-    let geo_v3 =
-        variance_v3::apply_stage3_geometry_v3(&mut dst, w, h, file_seed, s, &cfg.realism);
+    let geo_v3 = variance_v3::apply_stage3_geometry_v3(&mut dst, w, h, file_seed, s, &cfg.realism);
     if geo_v3.modified_dst {
         warp_out_px = 0.0;
         corner_detach_px = [[0.0; 2]; 4];
@@ -1508,8 +1579,12 @@ fn degrade_image_inner(
 
     tick!("framing");
 
-    // --- 3a. page rotation: up to +/-10 deg, canvas expands to fit ---
-    let rotation_deg = rng.gen_range(-10.0..10.0) * s;
+    // --- 3a. page rotation: up to +/-10 deg (or +/-1.5 deg in flat_geometry), canvas expands to fit ---
+    let rotation_deg = if cfg.realism.flat_geometry {
+        rng.gen_range(-1.5..1.5) * s
+    } else {
+        rng.gen_range(-10.0..10.0) * s
+    };
     let rot_active = rotation_deg.abs() > 0.05 && w > 4 && h > 4;
     #[cfg(feature = "gpu")]
     let mut rot_stash: Option<f32> = None;
@@ -2222,10 +2297,14 @@ fn degrade_image_inner(
     let gx = rng.gen_range(0.0..wf);
     let gy = rng.gen_range(0.0..hf);
     let glare_radius = wf.min(hf) * rng.gen_range(0.2..0.6);
-    let glare_alpha = s * rng.gen_range(0.08..0.26);
+    let mut glare_alpha = s * rng.gen_range(0.08..0.26);
     let shadow_angle_deg: f32 = rng.gen_range(0.0..360.0);
     let shadow_strength = s * rng.gen_range(0.08..0.28);
-    let vignette_strength = s * rng.gen_range(0.03..0.15);
+    let mut vignette_strength = s * rng.gen_range(0.03..0.15);
+    if cfg.realism.flat_geometry {
+        glare_alpha = 0.0;
+        vignette_strength = 0.0;
+    }
     let awb_angle_deg: f32 = rng.gen_range(0.0..360.0);
     let awb_warm_cool_strength = if cfg.realism.enable_awb && s > 0.05 {
         s * rng.gen_range(0.10..0.30)
@@ -2343,11 +2422,76 @@ fn degrade_image_inner(
         }
     }
 
+    // GPU path (optics chain): execute blur -> lighting -> CA BEFORE CPU Stage 5c
+    // (`capture`) and 5d (`apply_usm_hdr`) so GPU matches CPU physical stage order.
+    #[cfg(feature = "gpu")]
+    if let Some(g) = gpu {
+        use doc_photo_degrade_gpu::chain::ChainConfig;
+        use doc_photo_degrade_gpu::gpu::LightingKnobs;
+        let theta = shadow_angle_deg.to_radians();
+        let tilt_branch = focus_mode == "tilt" && tilt_sigma > 0.05;
+        let optics_cfg = ChainConfig {
+            blur_sigma: if tilt_branch { tilt_sigma } else { blur_sigma },
+            field_curvature,
+            light: LightingKnobs {
+                gx,
+                gy,
+                glare_radius,
+                glare_alpha,
+                sh_dx: theta.cos(),
+                sh_dy: theta.sin(),
+                shadow_strength,
+                vignette_strength,
+                awb_dx,
+                awb_dy,
+                awb_strength: awb_warm_cool_strength,
+                phone_cx: phone_sh.cx,
+                phone_cy: phone_sh.cy,
+                phone_hw: phone_sh.hw,
+                phone_hh: phone_sh.hh,
+                phone_cos_a: phone_sh.cos_a,
+                phone_sin_a: phone_sh.sin_a,
+                phone_penumbra: phone_sh.penumbra,
+                phone_strength_signed: phone_sh.strength * phone_sh.hand_side,
+                spec_sx: spec_bloom.sx,
+                spec_sy: spec_bloom.sy,
+                spec_inv_radius: spec_bloom.inv_radius,
+                spec_strength: spec_bloom.strength,
+                spec_cos_a: spec_bloom.cos_a,
+                spec_sin_a: spec_bloom.sin_a,
+                spec_aspect: spec_bloom.aspect,
+                spec_rolloff: if use_rolloff { 1.0 } else { 0.0 },
+            },
+            ca_px,
+            ca_optical_center,
+            ca_cubic_weight,
+            run_blur: tilt_branch || blur_sigma > 0.05,
+            run_light: true,
+            run_ca: ca_px > 0.05,
+            tilt_active: tilt_branch,
+            focus_y,
+            focus_h,
+            ..ChainConfig::default()
+        };
+        let (chained, nw, nh) = g.try_chain(&buf, w, h, &optics_cfg)?;
+        buf = chained;
+        w = nw;
+        h = nh;
+        clamp_buf(&mut buf);
+    }
+
     tick!("chromatic");
 
     // --- 5c. capture optics & handling ---
-    let mut capture_p =
-        capture::apply_with_sticky_prob(&mut buf, w, h, &mut rng, s, rescale_k, cfg.realism.sticky_prob);
+    let mut capture_p = capture::apply_with_sticky_prob(
+        &mut buf,
+        w,
+        h,
+        &mut rng,
+        s,
+        rescale_k,
+        cfg.realism.sticky_prob,
+    );
     if let Some(ref mut am) = art_mask {
         masks::stamp_capture_artifacts(am, art_w, art_h, &capture_p);
     }
@@ -2384,7 +2528,6 @@ fn degrade_image_inner(
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu {
             use doc_photo_degrade_gpu::chain::ChainConfig;
-            use doc_photo_degrade_gpu::gpu::LightingKnobs;
             let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
             let sx =
                 (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
@@ -2399,69 +2542,30 @@ fn degrade_image_inner(
             } else {
                 ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.0; 4], w, h)
             };
-            let theta = shadow_angle_deg.to_radians();
-            let tilt_branch = focus_mode == "tilt" && tilt_sigma > 0.05;
-            let post_cfg = ChainConfig {
-                blur_sigma: if tilt_branch { tilt_sigma } else { blur_sigma },
-                field_curvature,
-                light: LightingKnobs {
-                    gx,
-                    gy,
-                    glare_radius,
-                    glare_alpha,
-                    sh_dx: theta.cos(),
-                    sh_dy: theta.sin(),
-                    shadow_strength,
-                    vignette_strength,
-                    awb_dx,
-                    awb_dy,
-                    awb_strength: awb_warm_cool_strength,
-                    phone_cx: phone_sh.cx,
-                    phone_cy: phone_sh.cy,
-                    phone_hw: phone_sh.hw,
-                    phone_hh: phone_sh.hh,
-                    phone_cos_a: phone_sh.cos_a,
-                    phone_sin_a: phone_sh.sin_a,
-                    phone_penumbra: phone_sh.penumbra,
-                    phone_strength_signed: phone_sh.strength * phone_sh.hand_side,
-                    spec_sx: spec_bloom.sx,
-                    spec_sy: spec_bloom.sy,
-                    spec_inv_radius: spec_bloom.inv_radius,
-                    spec_strength: spec_bloom.strength,
-                    spec_cos_a: spec_bloom.cos_a,
-                    spec_sin_a: spec_bloom.sin_a,
-                    spec_aspect: spec_bloom.aspect,
-                    spec_rolloff: if use_rolloff { 1.0 } else { 0.0 },
-                },
-                ca_px,
-                ca_optical_center,
-                ca_cubic_weight,
-                noise_sigma: noise_read_sigma,
-                noise_shot_sigma,
-                chroma_noise_sigma,
-                noise_seed: gpu_backend::noise_seed32(file_seed),
-                run_blur: tilt_branch || blur_sigma > 0.05,
-                run_light: true,
-                run_ca: ca_px > 0.05,
-                run_noise: noise_sigma > 0.05 || chroma_noise_sigma > 0.05,
-                tilt_active: tilt_branch,
-                focus_y,
-                focus_h,
-                run_affine,
-                affine_rows,
-                affine_meta,
-                affine_nw,
-                affine_nh,
-                ..ChainConfig::default()
-            };
-            let (chained, nw, nh) = g.try_chain(&buf, w, h, &post_cfg)?;
-            buf = chained;
-            w = nw;
-            h = nh;
-            if run_affine {
-                rot_scale_fused = true;
+            let run_noise = noise_sigma > 0.05 || chroma_noise_sigma > 0.05;
+            if run_noise || run_affine {
+                let post_cfg = ChainConfig {
+                    noise_sigma: noise_read_sigma,
+                    noise_shot_sigma,
+                    chroma_noise_sigma,
+                    noise_seed: gpu_backend::noise_seed32(file_seed),
+                    run_noise,
+                    run_affine,
+                    affine_rows,
+                    affine_meta,
+                    affine_nw,
+                    affine_nh,
+                    ..ChainConfig::default()
+                };
+                let (chained, nw, nh) = g.try_chain(&buf, w, h, &post_cfg)?;
+                buf = chained;
+                w = nw;
+                h = nh;
+                if run_affine {
+                    rot_scale_fused = true;
+                }
+                clamp_buf(&mut buf);
             }
-            clamp_buf(&mut buf);
             (sx, sy)
         } else {
             if chroma_noise_sigma > 0.05 {
@@ -2567,6 +2671,7 @@ fn degrade_image_inner(
         };
 
     let mut params = DegradeParams {
+        schema_version: 1,
         input: String::new(),
         output: String::new(),
         file_seed,
@@ -2755,7 +2860,7 @@ fn degrade_image_inner(
         &occluder,
         file_seed,
     );
-    if cfg.realism.spiral_prob > 0.0 && s > 0.05 {
+    let out_avail_margins = {
         let safe_x = ((frame_safe_px as f32) * scale_x).ceil().max(2.0) as u32;
         let safe_y = ((frame_safe_px as f32) * scale_y).ceil().max(2.0) as u32;
         let mut avail_left = ((frame_quiet_px[0]
@@ -2763,13 +2868,18 @@ fn degrade_image_inner(
             .saturating_sub(frame_safe_px)) as f32
             * scale_x)
             .floor() as u32;
+        let mut avail_top = ((frame_quiet_px[1]
+            .saturating_sub(frame_cut_px[1])
+            .saturating_sub(frame_safe_px)) as f32
+            * scale_y)
+            .floor() as u32;
         let mut avail_right = ((frame_quiet_px[2]
             .saturating_sub(frame_cut_px[2])
             .saturating_sub(frame_safe_px)) as f32
             * scale_x)
             .floor() as u32;
-        let mut avail_top = ((frame_quiet_px[1]
-            .saturating_sub(frame_cut_px[1])
+        let mut avail_bottom = ((frame_quiet_px[3]
+            .saturating_sub(frame_cut_px[3])
             .saturating_sub(frame_safe_px)) as f32
             * scale_y)
             .floor() as u32;
@@ -2798,11 +2908,22 @@ fn degrade_image_inner(
             let oy1 = (max_y.ceil().max(0.0) as u32).min(h.saturating_sub(1));
             if ox1 > ox0 && oy1 > oy0 {
                 avail_left = avail_left.min(ox0.saturating_sub(safe_x));
-                avail_right =
-                    avail_right.min(w.saturating_sub(1).saturating_sub(ox1).saturating_sub(safe_x));
                 avail_top = avail_top.min(oy0.saturating_sub(safe_y));
+                avail_right = avail_right.min(
+                    w.saturating_sub(1)
+                        .saturating_sub(ox1)
+                        .saturating_sub(safe_x),
+                );
+                avail_bottom = avail_bottom.min(
+                    h.saturating_sub(1)
+                        .saturating_sub(oy1)
+                        .saturating_sub(safe_y),
+                );
             }
         }
+        [avail_left, avail_top, avail_right, avail_bottom]
+    };
+    if cfg.realism.spiral_prob > 0.0 && s > 0.05 {
         let desk_rgb = match desk_surface.as_str() {
             "walnut" => [48.0f32, 34.0, 24.0],
             "oak" => [112.0, 84.0, 56.0],
@@ -2818,7 +2939,11 @@ fn degrade_image_inner(
             h,
             &mut spiral_rng,
             cfg.realism.spiral_prob,
-            [avail_left, avail_right, avail_top],
+            [
+                out_avail_margins[0],
+                out_avail_margins[2],
+                out_avail_margins[1],
+            ],
             desk_rgb,
         );
     }
@@ -2830,6 +2955,7 @@ fn degrade_image_inner(
         s,
         cfg.realism.enable_scanner_bar,
         cfg.realism.xerox_heavy,
+        out_avail_margins,
     );
     params.scanner_edge_mask = scan_art.edge_mask;
     params.scanner_edge_width_px = scan_art.edge_width_px;
@@ -2845,14 +2971,8 @@ fn degrade_image_inner(
         geo_v3.screen_moire_strength,
         geo_v3.screen_moire_freq,
     );
-    let (pwm_str, pwm_cyc) = variance_v3::apply_pwm_banding(
-        &mut buf,
-        w,
-        h,
-        file_seed,
-        s,
-        cfg.realism.pwm_banding_prob,
-    );
+    let (pwm_str, pwm_cyc) =
+        variance_v3::apply_pwm_banding(&mut buf, w, h, file_seed, s, cfg.realism.pwm_banding_prob);
     params.pwm_banding_strength = pwm_str;
     params.pwm_banding_cycles = pwm_cyc;
     let (ms_mode, ms_str) = variance_v3::apply_mobile_scanner_threshold(

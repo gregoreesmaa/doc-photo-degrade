@@ -522,9 +522,9 @@ pub(crate) fn apply_mobile_scanner_threshold(
     let radius = ((w.min(h) as f32 * 0.022).round() as usize).clamp(4, 24);
 
     let mut luma = vec![0.0f32; wu * hu];
-    for p in 0..(wu * hu) {
+    for (p, l) in luma.iter_mut().enumerate() {
         let i = p * 3;
-        luma[p] = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+        *l = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
     }
     let bg = box_blur_luma(&luma, wu, hu, radius);
 
@@ -554,8 +554,7 @@ pub(crate) fn apply_mobile_scanner_threshold(
             let i = p * 3;
             if adaptive_bw {
                 for c in 0..3 {
-                    buf[i + c] =
-                        (buf[i + c] * (1.0 - eff) + target_l * eff).clamp(0.0, 255.0);
+                    buf[i + c] = (buf[i + c] * (1.0 - eff) + target_l * eff).clamp(0.0, 255.0);
                 }
             } else {
                 // Magic Color: preserve muted chroma while blowing out paper and boosting ink contrast.
@@ -600,10 +599,10 @@ pub(crate) fn apply_archival_pdf_jbig2(
     let paper_lvl = rng.gen_range(236.0..252.0f32);
 
     let mut is_ink = vec![false; wu * hu];
-    for p in 0..(wu * hu) {
+    for (p, ink) in is_ink.iter_mut().enumerate() {
         let i = p * 3;
         let l = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
-        is_ink[p] = l < thresh;
+        *ink = l < thresh;
     }
 
     // 1-px dropout on thin horizontal/vertical strokes (e.g., 1-px staff lines in JBIG2 scans).
@@ -623,9 +622,9 @@ pub(crate) fn apply_archival_pdf_jbig2(
 
     // Optional sparse 1-px JBIG2 speck near ink edges.
     let speck_prob = 0.0010 * strength.clamp(0.4, 1.0);
-    for p in 0..(wu * hu) {
+    for (p, &ink) in is_ink.iter().enumerate() {
         let i = p * 3;
-        if is_ink[p] {
+        if ink {
             buf[i] = ink_lvl;
             buf[i + 1] = ink_lvl;
             buf[i + 2] = ink_lvl + 2.0;
@@ -698,11 +697,19 @@ pub(crate) fn apply_binding_sliver_and_stamp(
 
     let avail_left = cbox.map(|b| b[0].saturating_sub(safe)).unwrap_or(w / 10);
     let avail_right = cbox
-        .map(|b| w.saturating_sub(1).saturating_sub(b[2]).saturating_sub(safe))
+        .map(|b| {
+            w.saturating_sub(1)
+                .saturating_sub(b[2])
+                .saturating_sub(safe)
+        })
         .unwrap_or(w / 10);
     let avail_top = cbox.map(|b| b[1].saturating_sub(safe)).unwrap_or(h / 10);
     let avail_bot = cbox
-        .map(|b| h.saturating_sub(1).saturating_sub(b[3]).saturating_sub(safe))
+        .map(|b| {
+            h.saturating_sub(1)
+                .saturating_sub(b[3])
+                .saturating_sub(safe)
+        })
         .unwrap_or(h / 10);
 
     // Choose binding edge preferring whichever side has enough quiet margin.
@@ -726,8 +733,8 @@ pub(crate) fn apply_binding_sliver_and_stamp(
         let seam_w = (sliver_px as f32 * 0.28).clamp(2.0, 10.0);
         let staff_step = (h as f32 * 0.013).max(4.0);
         for y in 0..h {
-            let in_staff = ((y as f32) % staff_step) < 1.0
-                && ((y as f32 / (staff_step * 9.0)).fract() < 0.45);
+            let in_staff =
+                ((y as f32) % staff_step) < 1.0 && ((y as f32 / (staff_step * 9.0)).fract() < 0.45);
             for dx in 0..sliver_px {
                 let x = if bind_left { dx } else { w - 1 - dx };
                 let dist_seam = (sliver_px - 1 - dx) as f32;
@@ -839,9 +846,9 @@ pub(crate) fn apply_binding_sliver_and_stamp(
         let mut rx = (ry * rng.gen_range(1.25..1.75)).min(w as f32 * 0.14);
         let is_oval = rng.gen_bool(0.55);
         let palette = [
-            [64.0f32, 54.0, 136.0],  // archival violet-blue
-            [148.0f32, 46.0, 50.0],  // faded crimson
-            [42.0f32, 102.0, 96.0],  // library teal
+            [64.0f32, 54.0, 136.0], // archival violet-blue
+            [148.0f32, 46.0, 50.0], // faded crimson
+            [42.0f32, 102.0, 96.0], // library teal
         ];
         let ink_col = palette[rng.gen_range(0..3)];
         let alpha_base = rng.gen_range(0.32..0.52f32);
@@ -865,7 +872,8 @@ pub(crate) fn apply_binding_sliver_and_stamp(
             (h as f32 - 1.0 - eff_half_v - 2.0).max(h as f32 - avail_bot as f32 + eff_half_v)
         };
         let cx = rng.gen_range(
-            (eff_half_h + 8.0).min(w as f32 * 0.45)..(w as f32 - eff_half_h - 8.0).max(w as f32 * 0.55),
+            (eff_half_h + 8.0).min(w as f32 * 0.45)
+                ..(w as f32 - eff_half_h - 8.0).max(w as f32 * 0.55),
         );
 
         let x0 = (cx - eff_half_h - 4.0).max(0.0) as u32;
@@ -966,10 +974,18 @@ pub(crate) fn apply_viewer_ui_chrome(
 
     let avail_top = cbox.map(|b| b[1].saturating_sub(safe)).unwrap_or(h / 12);
     let avail_bot = cbox
-        .map(|b| h.saturating_sub(1).saturating_sub(b[3]).saturating_sub(safe))
+        .map(|b| {
+            h.saturating_sub(1)
+                .saturating_sub(b[3])
+                .saturating_sub(safe)
+        })
         .unwrap_or(h / 14);
     let avail_right = cbox
-        .map(|b| w.saturating_sub(1).saturating_sub(b[2]).saturating_sub(safe))
+        .map(|b| {
+            w.saturating_sub(1)
+                .saturating_sub(b[2])
+                .saturating_sub(safe)
+        })
         .unwrap_or(w / 24);
 
     let styles = ["dark_pdf", "light_viewer", "forscore"];
@@ -1210,7 +1226,10 @@ mod tests {
         );
         assert_ne!(r1.params.oblique_keystone_axis, "none");
         assert!(r1.params.screen_moire_strength > 0.0);
-        assert_eq!(r1.params.warp_out_px, 0.0, "keystone must stay content-safe inside canvas");
+        assert_eq!(
+            r1.params.warp_out_px, 0.0,
+            "keystone must stay content-safe inside canvas"
+        );
     }
 
     #[test]
@@ -1268,7 +1287,10 @@ mod tests {
             );
             seen_bgs.insert(res.params.low_page_fill_bg);
         }
-        assert!(seen_bgs.len() >= 2, "expected multiple background scenes, got {seen_bgs:?}");
+        assert!(
+            seen_bgs.len() >= 2,
+            "expected multiple background scenes, got {seen_bgs:?}"
+        );
 
         // Viewer UI chrome (content-safe outside notation)
         let mut cfg_ui = DegradeConfig::default().with_seed(7).with_strength(0.3);
