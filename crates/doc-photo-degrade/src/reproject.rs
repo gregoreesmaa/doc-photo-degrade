@@ -64,7 +64,15 @@ pub fn bend_backward(xb: f64, yb: f64, w0: u32, h0: u32, params: &DegradeParams)
             let t = (xb - spine_cx) / spine_w;
             let g = (-t * t).exp();
             let xs = spine_cx + (xb - spine_cx) * (1.0 - depth * g);
-            (xs, yb)
+            let arc = params.bend_spine_arc_px as f64;
+            let ys = if arc.abs() > 1e-6 {
+                let cy = 0.5 * hf;
+                let v_pinch = (arc.abs() / hf.max(1.0) * 1.6).min(0.08);
+                cy + (yb - cy) * (1.0 + v_pinch * g) + arc * g
+            } else {
+                yb
+            };
+            (xs, ys)
         }
         "ripple" => {
             let fx = params.bend_ripple_fx as f64;
@@ -126,6 +134,7 @@ pub(crate) fn bend_forward_exact_raw(
     curl_px_f32: f32,
     bend_spine_cx: f32,
     bend_spine_w: f32,
+    bend_spine_arc_px: f32,
     bend_ripple_fx: f32,
     bend_ripple_fy: f32,
     bend_ripple_ph: f32,
@@ -153,7 +162,17 @@ pub(crate) fn bend_forward_exact_raw(
                 let df = 1.0 - depth * e * (1.0 - 2.0 * u * u);
                 u -= f / df;
             }
-            (spine_cx + u * spine_w, ys)
+            let xb = spine_cx + u * spine_w;
+            let arc = bend_spine_arc_px as f64;
+            let yb = if arc.abs() > 1e-6 {
+                let g = (-u * u).exp();
+                let cy = 0.5 * hf;
+                let v_pinch = (arc.abs() / hf.max(1.0) * 1.6).min(0.08);
+                cy + (ys - cy - arc * g) / (1.0 + v_pinch * g)
+            } else {
+                ys
+            };
+            (xb, yb)
         }
         "ripple" => {
             let fx = bend_ripple_fx as f64;
@@ -236,6 +255,7 @@ pub fn bend_forward_exact(
         params.curl_px,
         params.bend_spine_cx,
         params.bend_spine_w,
+        params.bend_spine_arc_px,
         params.bend_ripple_fx,
         params.bend_ripple_fy,
         params.bend_ripple_ph,
@@ -966,6 +986,7 @@ mod tests {
             p.curl_shade = 0.35;
             p.bend_spine_cx = w0 as f32 * 0.48;
             p.bend_spine_w = w0 as f32 * 0.05;
+            p.bend_spine_arc_px = 6.5;
             p.bend_ripple_fx = 2.2;
             p.bend_ripple_fy = 1.8;
             p.bend_ripple_ph = 1.1;

@@ -157,11 +157,11 @@ pub fn apply_spiral_binding(
     }
 
     const MIN_MARGIN_PX: u32 = 6;
-    // Prefer left/right (42.5% each) and top (15%), falling back to any edge with enough quiet margin.
+    // Bias left margin (65%), right margin (22%), top margin (13%), falling back to any edge with enough quiet margin.
     let roll: f32 = rng.gen();
-    let order: [u8; 3] = if roll < 0.425 {
+    let order: [u8; 3] = if roll < 0.65 {
         [SPIRAL_EDGE_LEFT, SPIRAL_EDGE_RIGHT, SPIRAL_EDGE_TOP]
-    } else if roll < 0.85 {
+    } else if roll < 0.87 {
         [SPIRAL_EDGE_RIGHT, SPIRAL_EDGE_LEFT, SPIRAL_EDGE_TOP]
     } else {
         [SPIRAL_EDGE_TOP, SPIRAL_EDGE_LEFT, SPIRAL_EDGE_RIGHT]
@@ -1329,5 +1329,34 @@ mod tests {
                 "edge={edge}: twin_loop_wire_o vs plastic_comb must differ"
             );
         }
+    }
+
+    #[test]
+    fn spiral_binding_biases_left_margin_around_65_pct() {
+        let (w, h) = (160u32, 220u32);
+        let base = vec![246.0f32; (w * h * 3) as usize];
+        let desk = [40.0, 32.0, 24.0];
+        let mut left = 0usize;
+        let mut right = 0usize;
+        let mut top = 0usize;
+        const N: usize = 300;
+        for seed in 0..N as u64 {
+            let mut buf = base.clone();
+            let mut rng = ChaCha8Rng::seed_from_u64(seed + 50_000);
+            let p = apply_spiral_binding(&mut buf, w, h, &mut rng, 1.0, [24, 24, 24], desk);
+            assert!(p.enabled);
+            match p.edge {
+                SPIRAL_EDGE_LEFT => left += 1,
+                SPIRAL_EDGE_RIGHT => right += 1,
+                SPIRAL_EDGE_TOP => top += 1,
+                other => panic!("unexpected spiral edge {other}"),
+            }
+        }
+        let left_frac = left as f64 / N as f64;
+        assert!(
+            (0.55..=0.75).contains(&left_frac),
+            "expected ~65% left-margin spiral bias, got {left}/{N} ({left_frac:.3}; right={right}, top={top})"
+        );
+        assert!(right > 0 && top > 0, "expected right ({right}) and top ({top}) edges present");
     }
 }

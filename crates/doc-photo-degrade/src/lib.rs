@@ -86,7 +86,7 @@ use codecs::{
 use geometry::{
     apply_framing_eager, apply_h, blend_px, compute_detached_corners, framed_dims, ink_grid,
     invert_3x3, pick_quiet_cell, sample_bilinear_fill, sample_remapped, solve_homography,
-    spine_map, stroke, BBoxAcc, DESK_BG, PAPER_BG,
+    spine_map_2d, stroke, BBoxAcc, DESK_BG, PAPER_BG,
 };
 use image::RgbImage;
 use rand::{Rng, SeedableRng};
@@ -308,6 +308,8 @@ impl DegradeConfig {
                 "oblique_keystone_moire_prob",
                 self.realism.oblique_keystone_moire_prob,
             ),
+            ("oblique_keystone_prob", self.realism.oblique_keystone_prob),
+            ("screen_moire_prob", self.realism.screen_moire_prob),
             ("mobile_scanner_prob", self.realism.mobile_scanner_prob),
             (
                 "archival_pdf_jbig2_prob",
@@ -345,6 +347,14 @@ impl DegradeConfig {
             if !(1..=95).contains(&q) {
                 return Err(format!("min_base_jpeg_quality must be 1..=95, got {q}"));
             }
+        }
+        if !self.realism.max_rotation_deg.is_finite()
+            || !(0.0..=45.0).contains(&self.realism.max_rotation_deg)
+        {
+            return Err(format!(
+                "max_rotation_deg must be finite and in [0.0, 45.0], got {}",
+                self.realism.max_rotation_deg
+            ));
         }
         Ok(())
     }
@@ -403,6 +413,9 @@ pub struct DegradeParams {
     pub curl_shade: f32,
     pub bend_spine_cx: f32,
     pub bend_spine_w: f32,
+    /// 2D vertical parabolic staff arc amplitude in working-image px for `"spine"` bend (`0.0` = legacy 1D).
+    #[serde(default)]
+    pub bend_spine_arc_px: f32,
     pub bend_ripple_fx: f32,
     pub bend_ripple_fy: f32,
     pub bend_ripple_ph: f32,
@@ -1082,7 +1095,7 @@ fn degrade_image_inner(
         };
         curl_px = curl_px.min(max_curl);
     }
-    let (mut bend_spine_cx, mut bend_spine_w) = (0.0f32, 0.0f32);
+    let (mut bend_spine_cx, mut bend_spine_w, mut bend_spine_arc_px) = (0.0f32, 0.0f32, 0.0f32);
     let (mut bend_ripple_fx, mut bend_ripple_fy, mut bend_ripple_ph) = (0.0f32, 0.0f32, 0.0f32);
     let bend_active = !toggles.skip_bend && curl_px > 0.25;
     let (bend_lx, bend_ly, bend_lz, bend_normal_strength) =
@@ -1130,11 +1143,28 @@ fn degrade_image_inner(
             wf * rng.gen_range(0.35..0.65)
         };
         bend_spine_w = wf * rng.gen_range(0.03..0.08);
+        if bend_mode == "spine" {
+            // Isolated deterministic sub-RNG for 2D vertical parabolic staff arc toward gutter,
+            // clamped strictly to top/bottom quiet margins so notation never leaves the frame.
+            let mut arc_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x5350_494E_4541_5243);
+            let raw_arc = s * hf * arc_rng.gen_range(0.008..0.026);
+            let max_arc_y = if pre_bend_bbox.is_some() {
+                let pre_quiet = quiet_margins(w, h, pre_bend_bbox);
+                let bend_safe_px = ((0.002 * w.min(h) as f32).round() as u32).max(3);
+                pre_quiet[1].min(pre_quiet[3]).saturating_sub(bend_safe_px) as f32
+            } else {
+                hf * 0.026
+            };
+            let mag = raw_arc.min(max_arc_y);
+            let sign = if arc_rng.gen_bool(0.5) { 1.0f32 } else { -1.0f32 };
+            bend_spine_arc_px = if mag > 0.25 { sign * mag } else { 0.0 };
+        }
         let ripple_fx = bend_ripple_fx;
         let ripple_fy = bend_ripple_fy;
         let ripple_ph = bend_ripple_ph;
         let spine_cx = bend_spine_cx;
         let spine_w = bend_spine_w;
+        let spine_arc_px = bend_spine_arc_px;
         if !use_gpu {
             let src = buf.clone();
             let min_d = wf.min(hf).max(1.0);
@@ -1145,14 +1175,28 @@ fn degrade_image_inner(
                         let depth = ((curl_px / wf) * 2.0).min(0.15);
                         let t = (x as f32 - spine_cx) / spine_w.max(1.0);
                         let g = (-t * t).exp();
-                        let (sx, sh) = spine_map(x as f32, spine_cx, spine_w, depth, curl_shade);
+                        let (sx, sy, sh) = spine_map_2d(
+                            x as f32,
+                            y as f32,
+                            hf,
+                            spine_cx,
+                            spine_w,
+                            depth,
+                            spine_arc_px,
+                            curl_shade,
+                        );
                         let slope_k = (depth / 0.10).clamp(0.2, 1.8) * 1.15;
+                        let dzy_s = if spine_arc_px.abs() > 1e-6 {
+                            (spine_arc_px / hf.max(1.0) * 12.0).clamp(-0.6, 0.6) * (-2.0 * t * g)
+                        } else {
+                            0.0
+                        };
                         (
                             sx,
-                            y as f32,
+                            sy,
                             sh,
                             2.0 * slope_k * t * g,
-                            0.0,
+                            dzy_s,
                             1.0 - curl_shade * 0.65 * g,
                         )
                     } else if bend_mode == "ripple" {
@@ -1270,6 +1314,7 @@ fn degrade_image_inner(
                     curl_px,
                     bend_spine_cx,
                     bend_spine_w,
+                    bend_spine_arc_px,
                     bend_ripple_fx,
                     bend_ripple_fy,
                     bend_ripple_ph,
@@ -1426,6 +1471,7 @@ fn degrade_image_inner(
                 spine_cx: bend_spine_cx,
                 spine_w: bend_spine_w,
                 depth,
+                spine_arc_px: bend_spine_arc_px,
                 rip_fx: bend_ripple_fx,
                 rip_fy: bend_ripple_fy,
                 rip_ph: bend_ripple_ph,
@@ -1524,6 +1570,7 @@ fn degrade_image_inner(
                                 curl_px,
                                 bend_spine_cx,
                                 bend_spine_w,
+                                bend_spine_arc_px,
                                 bend_ripple_fx,
                                 bend_ripple_fy,
                                 bend_ripple_ph,
@@ -1579,11 +1626,16 @@ fn degrade_image_inner(
 
     tick!("framing");
 
-    // --- 3a. page rotation: up to +/-10 deg (or +/-1.5 deg in flat_geometry), canvas expands to fit ---
+    // --- 3a. page rotation: up to +/-max_rotation_deg (default +/-10 deg, +/-15 deg in VarianceV4, +/-1.5 deg in flat_geometry), canvas expands to fit ---
     let rotation_deg = if cfg.realism.flat_geometry {
         rng.gen_range(-1.5..1.5) * s
     } else {
-        rng.gen_range(-10.0..10.0) * s
+        let max_rot = cfg.realism.max_rotation_deg.clamp(0.0, 45.0);
+        if max_rot > 0.0 {
+            rng.gen_range(-max_rot..max_rot) * s
+        } else {
+            0.0
+        }
     };
     let rot_active = rotation_deg.abs() > 0.05 && w > 4 && h > 4;
     #[cfg(feature = "gpu")]
@@ -2694,6 +2746,7 @@ fn degrade_image_inner(
         curl_shade,
         bend_spine_cx,
         bend_spine_w,
+        bend_spine_arc_px,
         bend_ripple_fx,
         bend_ripple_fy,
         bend_ripple_ph,

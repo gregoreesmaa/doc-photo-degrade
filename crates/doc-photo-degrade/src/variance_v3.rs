@@ -21,6 +21,8 @@ const TAG_MOBILE_SCANNER: u64 = 0x5633_5343_414E_4E05;
 const TAG_ARCHIVAL_PDF: u64 = 0x5633_4A42_4947_3206;
 const TAG_VIEWER_UI: u64 = 0x5633_5549_4348_5207;
 const TAG_WHATSAPP_JPEG: u64 = 0x5633_5741_4A50_4708;
+const TAG_OBLIQUE_KEYSTONE_ONLY: u64 = 0x5633_4B45_594F_4E09;
+const TAG_SCREEN_MOIRE_ONLY: u64 = 0x5633_4D4F_4952_450A;
 
 /// `VARIANCE.md` v3 §4.3 hard upper-bound probability caps.
 pub const CAP_OBLIQUE_KEYSTONE_MOIRE: f32 = 0.05;
@@ -101,10 +103,9 @@ pub(crate) fn apply_stage3_geometry_v3(
     let wf = w as f64;
     let hf = h as f64;
 
-    // 1. Oblique stand keystone (>12°) + screen moiré roll.
-    if realism.oblique_keystone_moire_prob > 0.0 {
-        let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_OBLIQUE_KEYSTONE);
-        if rng.gen::<f32>() < realism.oblique_keystone_moire_prob {
+    // Helper to synthesize a content-safe 12.5–26.0 deg oblique stand keystone quad.
+    let sample_oblique_quad =
+        |rng: &mut ChaCha8Rng| -> Option<([(f64, f64); 4], f32, &'static str)> {
             let axes = ["top", "bottom", "left", "right"];
             let axis = axes[rng.gen_range(0..4)];
             let tilt_deg = rng.gen_range(12.5..26.0f32);
@@ -149,7 +150,14 @@ pub(crate) fn apply_stage3_geometry_v3(
                     (pad_x, hf - pad_y),
                 ],
             };
-            if is_strictly_convex_cw(cand, 1.0) {
+            is_strictly_convex_cw(cand, 1.0).then_some((cand, tilt_deg, axis))
+        };
+
+    // 1a. Legacy coupled oblique stand keystone (>12°) + screen moiré roll.
+    if !realism.flat_geometry && realism.oblique_keystone_moire_prob > 0.0 {
+        let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_OBLIQUE_KEYSTONE);
+        if rng.gen::<f32>() < realism.oblique_keystone_moire_prob {
+            if let Some((cand, tilt_deg, axis)) = sample_oblique_quad(&mut rng) {
                 *dst = cand;
                 out.oblique_keystone_deg = tilt_deg;
                 out.oblique_keystone_axis = axis.to_string();
@@ -157,6 +165,28 @@ pub(crate) fn apply_stage3_geometry_v3(
                 out.screen_moire_freq = rng.gen_range(0.18..0.48);
                 out.modified_dst = true;
             }
+        }
+    }
+
+    // 1b. Decoupled oblique stand keystone (12.5°–26.0°, no screen moiré).
+    if !out.modified_dst && !realism.flat_geometry && realism.oblique_keystone_prob > 0.0 {
+        let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_OBLIQUE_KEYSTONE_ONLY);
+        if rng.gen::<f32>() < realism.oblique_keystone_prob {
+            if let Some((cand, tilt_deg, axis)) = sample_oblique_quad(&mut rng) {
+                *dst = cand;
+                out.oblique_keystone_deg = tilt_deg;
+                out.oblique_keystone_axis = axis.to_string();
+                out.modified_dst = true;
+            }
+        }
+    }
+
+    // 1c. Decoupled screen moiré interference (independent of oblique keystone).
+    if out.screen_moire_strength == 0.0 && realism.screen_moire_prob > 0.0 {
+        let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_SCREEN_MOIRE_ONLY);
+        if rng.gen::<f32>() < realism.screen_moire_prob {
+            out.screen_moire_strength = rng.gen_range(0.04..0.13) * strength.clamp(0.35, 1.0);
+            out.screen_moire_freq = rng.gen_range(0.18..0.48);
         }
     }
 
@@ -1230,6 +1260,48 @@ mod tests {
             r1.params.warp_out_px, 0.0,
             "keystone must stay content-safe inside canvas"
         );
+    }
+
+    #[test]
+    fn decoupled_oblique_keystone_and_screen_moire_fire_independently() {
+        let img = synthetic_score(160, 160);
+
+        // 1. Standalone oblique_keystone_prob = 1.0 fires 12.5-26 deg keystone WITHOUT screen moiré.
+        let mut cfg_k = DegradeConfig::default().with_seed(42).with_strength(0.6);
+        cfg_k.scale_min = 1.0;
+        cfg_k.realism.oblique_keystone_prob = 1.0;
+        let rk = degrade_image(img.clone(), &cfg_k).unwrap();
+        assert!(
+            (12.5..=26.0).contains(&rk.params.oblique_keystone_deg),
+            "expected 12.5..=26.0 deg keystone, got {}",
+            rk.params.oblique_keystone_deg
+        );
+        assert_ne!(rk.params.oblique_keystone_axis, "none");
+        assert_eq!(
+            rk.params.screen_moire_strength, 0.0,
+            "decoupled oblique keystone must not trigger screen moiré"
+        );
+        assert_eq!(rk.params.warp_out_px, 0.0);
+
+        // 2. Standalone screen_moire_prob = 1.0 fires screen moiré WITHOUT oblique keystone.
+        let mut cfg_m = DegradeConfig::default().with_seed(42).with_strength(0.6);
+        cfg_m.scale_min = 1.0;
+        cfg_m.realism.screen_moire_prob = 1.0;
+        let rm = degrade_image(img.clone(), &cfg_m).unwrap();
+        assert_eq!(
+            rm.params.oblique_keystone_deg, 0.0,
+            "decoupled screen moiré must not trigger oblique keystone"
+        );
+        assert!(rm.params.screen_moire_strength > 0.0);
+        assert!(rm.params.screen_moire_freq > 0.0);
+
+        // 3. flat_geometry suppresses oblique keystone even if oblique_keystone_prob = 1.0.
+        let mut cfg_flat = DegradeConfig::default().with_seed(42).with_strength(0.6);
+        cfg_flat.scale_min = 1.0;
+        cfg_flat.realism.flat_geometry = true;
+        cfg_flat.realism.oblique_keystone_prob = 1.0;
+        let rf = degrade_image(img, &cfg_flat).unwrap();
+        assert_eq!(rf.params.oblique_keystone_deg, 0.0);
     }
 
     #[test]

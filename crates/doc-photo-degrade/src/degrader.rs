@@ -403,13 +403,27 @@ impl ProfileMix {
             cfg.realism.highlighter_prob_cap = Some(0.10);
             cfg.realism.min_base_jpeg_quality = Some(75);
             cfg.realism.whatsapp_jpeg_tail_prob = 0.04;
-            // ~12% overall spiral binding rate (0% on BookGutterBend so open-book gutter
-            // never collides with spiral coils; 13.5% on the other 90% => ~12.15% overall).
+            // Activate VARIANCE.md v3 §4.3 real-world capture artifact defaults.
+            cfg.realism.binding_sliver_stamp_prob =
+                crate::variance_v3::TARGET_BINDING_SLIVER_STAMP;
+            cfg.realism.mobile_scanner_prob = crate::variance_v3::TARGET_MOBILE_SCANNER;
+            cfg.realism.archival_pdf_jbig2_prob = crate::variance_v3::TARGET_ARCHIVAL_PDF_JBIG2;
+            cfg.realism.pwm_banding_prob = crate::variance_v3::TARGET_PWM_BANDING;
+            // Raise spiral binding to 22% on non-BookGutterBend profiles (0% on BookGutterBend
+            // so open-book gutter never collides with spiral coils; 65% left bias in capture.rs
+            // + 10% binding_sliver_stamp hits spiral_left >= 15%).
             cfg.realism.spiral_prob = if matches!(profile, DocumentProfile::BookGutterBend) {
                 0.0
             } else {
-                0.135
+                0.22
             };
+            // Decouple 12.5–26 deg oblique stand keystone (12%) from screen moiré (3%) and
+            // widen max page rotation to +/-15 deg on non-flat phone/stand-photo profiles.
+            if !cfg.realism.flat_geometry {
+                cfg.realism.oblique_keystone_prob = 0.12;
+                cfg.realism.screen_moire_prob = 0.03;
+                cfg.realism.max_rotation_deg = 15.0;
+            }
         }
         Some(profile)
     }
@@ -1198,6 +1212,12 @@ mod tests {
         let mut highlight_hits = 0usize;
         let mut q_lt70_hits = 0usize;
         let mut spiral_hits = 0usize;
+        let mut spiral_left_hits = 0usize;
+        let mut oblique_no_moire_hits = 0usize;
+        let mut binding_sliver_hits = 0usize;
+        let mut mobile_scanner_hits = 0usize;
+        let mut archival_pdf_hits = 0usize;
+        let mut pwm_banding_hits = 0usize;
 
         for i in 0..N {
             let seed = 10_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
@@ -1227,6 +1247,26 @@ mod tests {
                     "unexpected binding_mode {} when spiral_binding.enabled=true",
                     p.binding_mode
                 );
+            }
+            if (p.spiral_binding.enabled && p.spiral_binding.edge == crate::capture::SPIRAL_EDGE_LEFT)
+                || p.spiral_binding_edge == "left"
+            {
+                spiral_left_hits += 1;
+            }
+            if p.oblique_keystone_deg > 12.0 && p.screen_moire_strength == 0.0 {
+                oblique_no_moire_hits += 1;
+            }
+            if p.opposite_sliver_frac > 0.0 || p.library_stamp_present {
+                binding_sliver_hits += 1;
+            }
+            if p.mobile_scanner_mode != "none" {
+                mobile_scanner_hits += 1;
+            }
+            if p.archival_pdf_mode != "none" {
+                archival_pdf_hits += 1;
+            }
+            if p.pwm_banding_strength > 0.0 {
+                pwm_banding_hits += 1;
             }
 
             // 3. JSON serialization round-trip of capture_profile & binding_mode.
@@ -1270,6 +1310,8 @@ mod tests {
         let highlight_pct = highlight_hits as f64 / N as f64;
         let q_lt70_pct = q_lt70_hits as f64 / N as f64;
         let spiral_pct = spiral_hits as f64 / N as f64;
+        let spiral_left_pct = spiral_left_hits as f64 / N as f64;
+        let oblique_no_moire_pct = oblique_no_moire_hits as f64 / N as f64;
 
         assert!(
             pencil_pct <= 0.15,
@@ -1284,9 +1326,97 @@ mod tests {
             "q<70 rate {q_lt70_pct:.3} exceeded 10% ({q_lt70_hits}/{N})"
         );
         assert!(
-            spiral_pct >= 0.05,
-            "spiral_binding rate {spiral_pct:.3} below 5% ({spiral_hits}/{N})"
+            spiral_pct >= 0.12,
+            "spiral_binding rate {spiral_pct:.3} below 12% ({spiral_hits}/{N})"
         );
+        assert!(
+            spiral_left_pct >= 0.10,
+            "left-margin spiral rate {spiral_left_pct:.3} below 10% ({spiral_left_hits}/{N})"
+        );
+        assert!(
+            oblique_no_moire_pct >= 0.05,
+            "decoupled oblique keystone rate {oblique_no_moire_pct:.3} below 5% ({oblique_no_moire_hits}/{N})"
+        );
+        assert!(
+            binding_sliver_hits > 0 && mobile_scanner_hits > 0 && archival_pdf_hits > 0 && pwm_banding_hits > 0,
+            "expected all VarianceV4 v3 defaults to fire: sliver={binding_sliver_hits}, mobile={mobile_scanner_hits}, pdf={archival_pdf_hits}, pwm={pwm_banding_hits}"
+        );
+    }
+
+    #[test]
+    fn variance_v4_widens_rotation_to_15_deg_and_spine_2d_arc_is_margin_safe() {
+        // 1. Widened +/-15 deg rotation in VarianceV4 at strength=1.0 (while flat_geometry stays <= 1.5 deg).
+        let img = sample_doc(128, 160);
+        let v4 = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV4)
+            .strength(1.0)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        let mut saw_gt10_rot = false;
+        for seed in 0..48u64 {
+            let res = v4.degrade_image(&img, seed + 500).unwrap();
+            let p = &res.params;
+            if p.capture_profile == "photocopy-xerox" {
+                assert!(
+                    p.rotation_deg.abs() <= 1.501,
+                    "seed {seed}: xerox rotation {} exceeded 1.5 deg",
+                    p.rotation_deg
+                );
+            } else {
+                assert!(
+                    p.rotation_deg.abs() <= 15.001,
+                    "seed {seed}: VarianceV4 rotation {} exceeded 15 deg",
+                    p.rotation_deg
+                );
+                if p.rotation_deg.abs() > 10.0 {
+                    saw_gt10_rot = true;
+                }
+            }
+        }
+        assert!(
+            saw_gt10_rot,
+            "expected VarianceV4 at strength=1.0 to sample |rotation_deg| > 10.0"
+        );
+
+        // 2. BookGutterBend produces non-zero 2D vertical spine arc, and tight-margin clamping prevents clipping.
+        let book = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile(DocumentProfile::BookGutterBend)
+            .strength(0.8)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        let mut saw_arc = false;
+        for seed in 0..12u64 {
+            let res = book.degrade_image(&img, seed + 100).unwrap();
+            assert_eq!(res.params.curl_side, "spine");
+            if res.params.bend_spine_arc_px.abs() > 0.25 {
+                saw_arc = true;
+            }
+        }
+        assert!(
+            saw_arc,
+            "expected BookGutterBend to produce non-zero bend_spine_arc_px"
+        );
+
+        // Tight-margin page (5 px quiet margin, safe_px = 3 => max_arc_y = 2.0 px).
+        let mut tight = RgbImage::from_pixel(128, 128, Rgb([255, 255, 255]));
+        for x in 5..123 {
+            tight.put_pixel(x, 5, Rgb([10, 10, 10]));
+            tight.put_pixel(x, 122, Rgb([10, 10, 10]));
+        }
+        for seed in 0..12u64 {
+            let res = book.degrade_image(&tight, seed + 200).unwrap();
+            assert!(
+                res.params.bend_spine_arc_px.abs() <= 2.01,
+                "seed {seed}: bend_spine_arc_px {} exceeded quiet margin clamp (2.0)",
+                res.params.bend_spine_arc_px
+            );
+        }
     }
 
     #[test]

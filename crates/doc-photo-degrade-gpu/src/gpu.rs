@@ -421,6 +421,8 @@ pub struct BendKnobs {
     pub spine_cx: f32,
     pub spine_w: f32,
     pub depth: f32,
+    /// 2D vertical parabolic staff arc amplitude in working-image px for `"spine"` mode (`0.0` = 1D legacy).
+    pub spine_arc_px: f32,
     pub rip_fx: f32,
     pub rip_fy: f32,
     pub rip_ph: f32,
@@ -441,6 +443,7 @@ impl Default for BendKnobs {
             spine_cx: 0.0,
             spine_w: 1.0,
             depth: 0.0,
+            spine_arc_px: 0.0,
             rip_fx: 0.0,
             rip_fy: 0.0,
             rip_ph: 0.0,
@@ -923,7 +926,7 @@ impl GpuContext {
             k.spine_w,
             k.depth,
             k.light_lx,
-            k.rip_fx,
+            if k.mode == 0 { k.spine_arc_px } else { k.rip_fx },
             k.rip_fy,
             k.rip_ph,
             k.light_ly,
@@ -1205,7 +1208,7 @@ impl GpuContext {
                     b.spine_w,
                     b.depth,
                     b.light_lx,
-                    b.rip_fx,
+                    if b.mode == 0 { b.spine_arc_px } else { b.rip_fx },
                     b.rip_fy,
                     b.rip_ph,
                     b.light_ly,
@@ -1772,10 +1775,17 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let min_d = max(min(wf, hf), 1.0);
     let mode = u32(prm.a.x);
     if (mode == 0u) {
-        // Book-spine gutter: smooth squeeze + shade, continuous across fold.
+        // Book-spine gutter: smooth horizontal squeeze + 2D vertical parabolic staff arc + shade.
         let t = (fx - prm.b.x) / max(prm.b.y, 1.0);
         let g = exp(-t * t);
         sx = prm.b.x + (fx - prm.b.x) * (1.0 - prm.b.z * g);
+        let arc_px = prm.c.x;
+        if (abs(arc_px) > 1e-6) {
+            let cy = 0.5 * hf;
+            let v_pinch = min(abs(arc_px) / max(hf, 1.0) * 1.6, 0.08);
+            sy = cy + (fy - cy) * (1.0 + v_pinch * g) + arc_px * g;
+            dzy = clamp(arc_px / max(hf, 1.0) * 12.0, -0.6, 0.6) * (-2.0 * t * g);
+        }
         shade = 1.0 - curl_shade * g;
         let slope_k = clamp(prm.b.z / 0.10, 0.2, 1.8) * 1.15;
         dzx = 2.0 * slope_k * t * g;
@@ -2197,9 +2207,16 @@ mod tests {
                     0 => {
                         let t = (fx - k.spine_cx) / k.spine_w.max(1.0);
                         let g = (-t * t).exp();
+                        let sy = if k.spine_arc_px.abs() > 1e-6 {
+                            let cy = 0.5 * hf;
+                            let v_pinch = (k.spine_arc_px.abs() / hf.max(1.0) * 1.6).min(0.08);
+                            cy + (fy - cy) * (1.0 + v_pinch * g) + k.spine_arc_px * g
+                        } else {
+                            fy
+                        };
                         (
                             k.spine_cx + (fx - k.spine_cx) * (1.0 - k.depth * g),
-                            fy,
+                            sy,
                             1.0 - k.curl_shade * g,
                         )
                     }
@@ -2248,6 +2265,7 @@ mod tests {
             spine_cx: 30.0,
             spine_w: 5.0,
             depth: 0.12,
+            spine_arc_px: 1.8,
             rip_fx: 1.5,
             rip_fy: 1.2,
             rip_ph: 0.7,

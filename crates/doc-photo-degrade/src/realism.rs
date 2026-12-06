@@ -103,8 +103,14 @@ pub struct RealismConfig {
     pub enable_stand_ledge: bool,
 
     // --- Wave 4: VARIANCE.md v3 §4.1 & §4.3 Real-World Capture Artifacts (default off) ---
-    /// Oblique stand keystone (`>12°`, content-safe fitted) + screen moiré interference probability (`<= 0.05` cap).
+    /// Legacy coupled oblique stand keystone (`>12°`, content-safe fitted) + screen moiré interference probability (`<= 0.05` cap).
     pub oblique_keystone_moire_prob: f32,
+    /// Standalone oblique stand keystone (`12.5°–26°`, content-safe fitted) probability, decoupled from screen moiré (`0.0` default; `0.12` on phone-photo profiles in `VarianceV4`).
+    pub oblique_keystone_prob: f32,
+    /// Standalone screen moiré RGB beat interference probability, decoupled from oblique keystone (`0.0` default).
+    pub screen_moire_prob: f32,
+    /// Maximum page rotation magnitude in degrees when `!flat_geometry` (default `10.0`; widened to `15.0` in `VarianceV4`).
+    pub max_rotation_deg: f32,
     /// Mobile scanner-app adaptive thresholding (CamScanner/Adobe Scan halo + thin-line erosion) probability (`<= 0.08` cap).
     pub mobile_scanner_prob: f32,
     /// Archival PDF-scan JBIG2/DjVu/MRC 1-bit quantization & 1-px dropout probability (`<= 0.08` cap).
@@ -179,6 +185,9 @@ impl RealismConfig {
             enable_edge_occluder: true,
             enable_stand_ledge: false,
             oblique_keystone_moire_prob: 0.0,
+            oblique_keystone_prob: 0.0,
+            screen_moire_prob: 0.0,
+            max_rotation_deg: 10.0,
             mobile_scanner_prob: 0.0,
             archival_pdf_jbig2_prob: 0.0,
             pwm_banding_prob: 0.0,
@@ -231,6 +240,9 @@ impl RealismConfig {
             enable_edge_occluder: false,
             enable_stand_ledge: false,
             oblique_keystone_moire_prob: 0.0,
+            oblique_keystone_prob: 0.0,
+            screen_moire_prob: 0.0,
+            max_rotation_deg: 10.0,
             mobile_scanner_prob: 0.0,
             archival_pdf_jbig2_prob: 0.0,
             pwm_banding_prob: 0.0,
@@ -285,6 +297,9 @@ impl RealismConfig {
             enable_edge_occluder: false,
             enable_stand_ledge: false,
             oblique_keystone_moire_prob: 0.0,
+            oblique_keystone_prob: 0.0,
+            screen_moire_prob: 0.0,
+            max_rotation_deg: 10.0,
             mobile_scanner_prob: 0.0,
             archival_pdf_jbig2_prob: 0.0,
             pwm_banding_prob: 0.0,

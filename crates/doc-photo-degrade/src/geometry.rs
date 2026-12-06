@@ -363,6 +363,7 @@ pub(crate) fn radial_factor(r2: f32, k1: f32, k2: f32) -> f32 {
 /// Book-spine gutter: smooth horizontal squeeze toward `spine_cx` plus
 /// darkening. Continuous and strictly monotonic in `x` — horizontal lines
 /// compress but never tear, and no content is swallowed at the gutter.
+#[allow(dead_code)]
 pub(crate) fn spine_map(
     x: f32,
     spine_cx: f32,
@@ -374,6 +375,38 @@ pub(crate) fn spine_map(
     let g = (-t * t).exp();
     let sx = spine_cx + (x - spine_cx) * (1.0 - depth * g);
     (sx, 1.0 - shade_amt * g)
+}
+
+/// Book-spine gutter (2D): smooth horizontal squeeze toward `spine_cx` plus
+/// a realistic 2D vertical parabolic staff arc `sy(x, y)` toward the gutter
+/// and darkening.
+///
+/// Continuous and strictly monotonic in both `x` and `y` (`dsy/dy >= 1.0`
+/// everywhere) so horizontal staff lines curve smoothly into the gutter
+/// without tearing or clipping content. Reduces identically to [`spine_map`]
+/// when `arc_px == 0.0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spine_map_2d(
+    x: f32,
+    y: f32,
+    hf: f32,
+    spine_cx: f32,
+    spine_w: f32,
+    depth: f32,
+    arc_px: f32,
+    shade_amt: f32,
+) -> (f32, f32, f32) {
+    let t = (x - spine_cx) / spine_w.max(1.0);
+    let g = (-t * t).exp();
+    let sx = spine_cx + (x - spine_cx) * (1.0 - depth * g);
+    let sy = if arc_px.abs() > 1e-6 {
+        let cy = 0.5 * hf;
+        let v_pinch = (arc_px.abs() / hf.max(1.0) * 1.6).min(0.08);
+        cy + (y - cy) * (1.0 + v_pinch * g) + arc_px * g
+    } else {
+        y
+    };
+    (sx, sy, 1.0 - shade_amt * g)
 }
 
 /// Running dark-pixel bounding box accumulator: the perspective/bend warp loops
@@ -827,6 +860,61 @@ mod tests {
             }
             assert!((0.0..=1.0).contains(&shade), "shade out of range at x={x}");
             prev = Some(sx);
+        }
+    }
+
+    #[test]
+    fn spine_map_2d_is_monotonic_reduces_to_1d_and_arcs_vertically() {
+        let hf = 1000.0f32;
+        let cx = 500.0f32;
+        let sw = 60.0f32;
+        let depth = 0.14f32;
+        let shade_amt = 0.30f32;
+
+        // 1. arc_px == 0.0 reduces identically to 1D spine_map.
+        for x in (0..1000).step_by(25) {
+            for y in (0..1000).step_by(50) {
+                let (sx1, sh1) = spine_map(x as f32, cx, sw, depth, shade_amt);
+                let (sx2, sy2, sh2) = spine_map_2d(x as f32, y as f32, hf, cx, sw, depth, 0.0, shade_amt);
+                assert_eq!(sx1, sx2);
+                assert_eq!(sy2, y as f32);
+                assert_eq!(sh1, sh2);
+            }
+        }
+
+        // 2. Non-zero arc_px is strictly monotonic in both x and y, peaks at the gutter,
+        //    and varies with y (2D perspective pinch + vertical parabolic sag).
+        for &arc in &[18.0f32, -18.0f32] {
+            for x in [100.0f32, 460.0, 500.0, 540.0, 900.0] {
+                let mut prev_y: Option<f32> = None;
+                for y in 0..1000 {
+                    let (_, sy, _) = spine_map_2d(x, y as f32, hf, cx, sw, depth, arc, shade_amt);
+                    if let Some(py) = prev_y {
+                        assert!(sy >= py + 1.0 - 1e-5, "non-monotonic sy at x={x}, y={y}");
+                    }
+                    prev_y = Some(sy);
+                }
+            }
+            // Gutter center (x = cx) has strictly larger vertical deflection than far edge (x = 50).
+            let (_, sy_gutter_mid, _) = spine_map_2d(cx, 500.0, hf, cx, sw, depth, arc, shade_amt);
+            let (_, sy_far_mid, _) = spine_map_2d(50.0, 500.0, hf, cx, sw, depth, arc, shade_amt);
+            assert!(
+                (sy_gutter_mid - 500.0).abs() > 15.0,
+                "expected clear vertical arc at gutter center, got {}",
+                sy_gutter_mid - 500.0
+            );
+            assert!(
+                (sy_far_mid - 500.0).abs() < 1e-3,
+                "far from gutter should have negligible vertical deflection, got {}",
+                sy_far_mid - 500.0
+            );
+            // 2D dependence on y: top and bottom deflections differ due to vertical perspective pinch.
+            let (_, sy_top, _) = spine_map_2d(cx, 100.0, hf, cx, sw, depth, arc, shade_amt);
+            let (_, sy_bot, _) = spine_map_2d(cx, 900.0, hf, cx, sw, depth, arc, shade_amt);
+            assert!(
+                ((sy_top - 100.0) - (sy_bot - 900.0)).abs() > 5.0,
+                "expected 2D vertical perspective pinch between top and bottom staves"
+            );
         }
     }
 
