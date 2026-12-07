@@ -634,40 +634,69 @@ pub(crate) fn apply_archival_pdf_jbig2(
         *l = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
     }
 
-    // Estimate paper background luma via 75th percentile (subsampled for speed) so faint
-    // fine-nib / pencil ink is never obliterated by a hardcoded global threshold.
-    let stride = ((wu * hu) / 4096).max(1);
-    let mut sample_luma: Vec<f32> = luma.iter().step_by(stride).copied().collect();
-    sample_luma.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let bg_p75 = sample_luma[(sample_luma.len() * 3 / 4).min(sample_luma.len().saturating_sub(1))];
+    // Estimate paper background luma & ink-survival strictly inside the central page interior
+    // [15%..85%] x [15%..85%] (ignoring dark desk borders around rotated pages!) so faint
+    // fine-nib / pencil ink is never masked by black desk pixels and bleached to white.
+    let x0 = (wu * 15) / 100;
+    let x1 = ((wu * 85) / 100).max(x0 + 1);
+    let y0 = (hu * 15) / 100;
+    let y1 = ((hu * 85) / 100).max(y0 + 1);
+    let mut interior_luma: Vec<f32> = Vec::with_capacity(4096);
+    let y_step = ((y1 - y0) / 64).max(1);
+    let x_step = ((x1 - x0) / 64).max(1);
+    for y in (y0..y1).step_by(y_step) {
+        for x in (x0..x1).step_by(x_step) {
+            let l = luma[y * wu + x];
+            if l > 35.0 {
+                interior_luma.push(l);
+            }
+        }
+    }
+    if interior_luma.is_empty() {
+        interior_luma.push(230.0);
+    }
+    interior_luma.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let bg_p75 = interior_luma[(interior_luma.len() * 3 / 4).min(interior_luma.len() - 1)];
     let ink_ref_thresh = (bg_p75 - 12.0).clamp(40.0, 244.0);
-    let pre_ink_count = luma.iter().filter(|&&l| l < ink_ref_thresh).count();
 
-    let mut eff_thresh = thresh;
-    let mut is_ink = vec![false; wu * hu];
-    let mut post_ink_count = 0usize;
-    for (p, (&l, ink)) in luma.iter().zip(is_ink.iter_mut()).enumerate() {
-        let _ = p;
-        let hit = l < eff_thresh;
-        *ink = hit;
-        if hit {
-            post_ink_count += 1;
+    let count_interior_ink = |mask: &[bool]| -> usize {
+        let mut c = 0usize;
+        for y in y0..y1 {
+            let row = y * wu;
+            for x in x0..x1 {
+                if mask[row + x] {
+                    c += 1;
+                }
+            }
+        }
+        c
+    };
+    let mut pre_ink_count = 0usize;
+    for y in y0..y1 {
+        let row = y * wu;
+        for x in x0..x1 {
+            let l = luma[row + x];
+            if l > 35.0 && l < ink_ref_thresh {
+                pre_ink_count += 1;
+            }
         }
     }
 
-    // Ink-preservation guard: if hardcoded threshold drops >60% of foreground ink pixels,
+    let mut eff_thresh = thresh;
+    let mut is_ink = vec![false; wu * hu];
+    for (&l, ink) in luma.iter().zip(is_ink.iter_mut()) {
+        *ink = l < eff_thresh;
+    }
+    let post_ink_count = count_interior_ink(&is_ink);
+
+    // Ink-preservation guard: if hardcoded threshold drops >60% of interior foreground ink,
     // raise threshold adaptively toward ink_ref_thresh; if still <40% survival, skip JBIG2.
     if pre_ink_count > 0 && (post_ink_count as f32) < 0.40 * (pre_ink_count as f32) {
         eff_thresh = eff_thresh.max(ink_ref_thresh);
-        post_ink_count = 0;
         for (&l, ink) in luma.iter().zip(is_ink.iter_mut()) {
-            let hit = l < eff_thresh;
-            *ink = hit;
-            if hit {
-                post_ink_count += 1;
-            }
+            *ink = l < eff_thresh;
         }
-        if (post_ink_count as f32) < 0.40 * (pre_ink_count as f32) {
+        if (count_interior_ink(&is_ink) as f32) < 0.40 * (pre_ink_count as f32) {
             return ("none".to_string(), 0.0);
         }
     }
@@ -687,12 +716,9 @@ pub(crate) fn apply_archival_pdf_jbig2(
         }
     }
 
-    // Post-dropout survival check: never allow thin-stroke dropout to wipe >60% of original ink.
-    if pre_ink_count > 0 {
-        let surviving = is_ink.iter().filter(|&&b| b).count();
-        if (surviving as f32) < 0.40 * (pre_ink_count as f32) {
-            return ("none".to_string(), 0.0);
-        }
+    // Post-dropout survival check: never allow thin-stroke dropout to wipe >60% of interior ink.
+    if pre_ink_count > 0 && (count_interior_ink(&is_ink) as f32) < 0.40 * (pre_ink_count as f32) {
+        return ("none".to_string(), 0.0);
     }
 
     // Optional sparse 1-px JBIG2 speck near ink edges.
