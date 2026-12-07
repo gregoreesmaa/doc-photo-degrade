@@ -628,11 +628,48 @@ pub(crate) fn apply_archival_pdf_jbig2(
     let ink_lvl = rng.gen_range(12.0..34.0f32);
     let paper_lvl = rng.gen_range(236.0..252.0f32);
 
-    let mut is_ink = vec![false; wu * hu];
-    for (p, ink) in is_ink.iter_mut().enumerate() {
+    let mut luma = vec![0.0f32; wu * hu];
+    for (p, l) in luma.iter_mut().enumerate() {
         let i = p * 3;
-        let l = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
-        *ink = l < thresh;
+        *l = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+    }
+
+    // Estimate paper background luma via 75th percentile (subsampled for speed) so faint
+    // fine-nib / pencil ink is never obliterated by a hardcoded global threshold.
+    let stride = ((wu * hu) / 4096).max(1);
+    let mut sample_luma: Vec<f32> = luma.iter().step_by(stride).copied().collect();
+    sample_luma.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let bg_p75 = sample_luma[(sample_luma.len() * 3 / 4).min(sample_luma.len().saturating_sub(1))];
+    let ink_ref_thresh = (bg_p75 - 12.0).clamp(40.0, 244.0);
+    let pre_ink_count = luma.iter().filter(|&&l| l < ink_ref_thresh).count();
+
+    let mut eff_thresh = thresh;
+    let mut is_ink = vec![false; wu * hu];
+    let mut post_ink_count = 0usize;
+    for (p, (&l, ink)) in luma.iter().zip(is_ink.iter_mut()).enumerate() {
+        let _ = p;
+        let hit = l < eff_thresh;
+        *ink = hit;
+        if hit {
+            post_ink_count += 1;
+        }
+    }
+
+    // Ink-preservation guard: if hardcoded threshold drops >60% of foreground ink pixels,
+    // raise threshold adaptively toward ink_ref_thresh; if still <40% survival, skip JBIG2.
+    if pre_ink_count > 0 && (post_ink_count as f32) < 0.40 * (pre_ink_count as f32) {
+        eff_thresh = eff_thresh.max(ink_ref_thresh);
+        post_ink_count = 0;
+        for (&l, ink) in luma.iter().zip(is_ink.iter_mut()) {
+            let hit = l < eff_thresh;
+            *ink = hit;
+            if hit {
+                post_ink_count += 1;
+            }
+        }
+        if (post_ink_count as f32) < 0.40 * (pre_ink_count as f32) {
+            return ("none".to_string(), 0.0);
+        }
     }
 
     // 1-px dropout on thin horizontal/vertical strokes (e.g., 1-px staff lines in JBIG2 scans).
@@ -647,6 +684,14 @@ pub(crate) fn apply_archival_pdf_jbig2(
             if (thin_h || thin_v) && rng.gen::<f32>() < dropout_rate {
                 is_ink[p] = false;
             }
+        }
+    }
+
+    // Post-dropout survival check: never allow thin-stroke dropout to wipe >60% of original ink.
+    if pre_ink_count > 0 {
+        let surviving = is_ink.iter().filter(|&&b| b).count();
+        if (surviving as f32) < 0.40 * (pre_ink_count as f32) {
+            return ("none".to_string(), 0.0);
         }
     }
 
@@ -1339,6 +1384,37 @@ mod tests {
         assert_eq!(w1.image.as_raw(), w2.image.as_raw());
         assert!(w1.params.pwm_banding_strength > 0.0);
         assert!(w1.params.pwm_banding_cycles >= 2.5);
+    }
+
+    #[test]
+    fn jbig2_1bit_preserves_faint_fine_nib_ink_without_whiteout() {
+        // Reproduce sim50_16: faint fine-nib ink (luma ~195) on aged paper (luma ~232)
+        // where a hardcoded 138..182 threshold previously wiped out 100% of ink to white.
+        let w = 64u32;
+        let h = 64u32;
+        let mut buf = vec![232.0f32; (w * h * 3) as usize];
+        let mut pre_ink = 0usize;
+        for y in (10..54).step_by(6) {
+            for x in 8..56 {
+                let p = (y * w + x) as usize;
+                buf[p * 3] = 195.0;
+                buf[p * 3 + 1] = 192.0;
+                buf[p * 3 + 2] = 188.0;
+                pre_ink += 1;
+            }
+        }
+        let (mode, _drop) = apply_archival_pdf_jbig2(&mut buf, w, h, 42, 1.0, 1.0);
+        let mut surviving = 0usize;
+        for p in 0..(w * h) as usize {
+            let l = 0.299 * buf[p * 3] + 0.587 * buf[p * 3 + 1] + 0.114 * buf[p * 3 + 2];
+            if l < 210.0 {
+                surviving += 1;
+            }
+        }
+        assert!(
+            surviving as f32 >= 0.40 * pre_ink as f32,
+            "jbig2_1bit ({mode}) wiped faint ink: surviving={surviving} < 40% of pre_ink={pre_ink}"
+        );
     }
 
     #[test]
