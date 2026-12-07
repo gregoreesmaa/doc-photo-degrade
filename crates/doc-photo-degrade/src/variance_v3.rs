@@ -623,7 +623,7 @@ pub(crate) fn apply_archival_pdf_jbig2(
     let hu = h as usize;
     let mrc_mode = rng.gen_bool(0.5);
     let mode = if mrc_mode { "mrc" } else { "jbig2_1bit" };
-    let thresh = rng.gen_range(138.0..182.0f32);
+    let delta = rng.gen_range(16.0..28.0f32);
     let dropout_rate = rng.gen_range(0.06..0.17f32) * strength.clamp(0.4, 1.0);
     let ink_lvl = rng.gen_range(12.0..34.0f32);
     let paper_lvl = rng.gen_range(236.0..252.0f32);
@@ -634,30 +634,46 @@ pub(crate) fn apply_archival_pdf_jbig2(
         *l = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
     }
 
-    // Estimate paper background luma & ink-survival strictly inside the central page interior
-    // [15%..85%] x [15%..85%] (ignoring dark desk borders around rotated pages!) so faint
-    // fine-nib / pencil ink is never masked by black desk pixels and bleached to white.
+    // 2D integral image (f64 prefix sum) for O(W*H) local-mean adaptive binarization.
+    // Replaces global thresholding so vignette, left shadow, or paper stains never turn
+    // shaded paper into solid #000000 black clouds obliterating staves.
+    let stride = wu + 1;
+    let mut integ = vec![0.0f64; stride * (hu + 1)];
+    for y in 0..hu {
+        let row_src = y * wu;
+        let row_cur = (y + 1) * stride;
+        let row_prev = y * stride;
+        let mut row_sum = 0.0f64;
+        for x in 0..wu {
+            row_sum += luma[row_src + x] as f64;
+            integ[row_cur + x + 1] = integ[row_prev + x + 1] + row_sum;
+        }
+    }
+
+    let r = (wu.min(hu) / 28).clamp(16, 48);
+    let mut local_mean = vec![0.0f32; wu * hu];
+    for y in 0..hu {
+        let by0 = y.saturating_sub(r);
+        let by1 = (y + r + 1).min(hu);
+        let r0 = by0 * stride;
+        let r1 = by1 * stride;
+        let row_dst = y * wu;
+        for x in 0..wu {
+            let bx0 = x.saturating_sub(r);
+            let bx1 = (x + r + 1).min(wu);
+            let area = ((bx1 - bx0) * (by1 - by0)) as f64;
+            let sum = integ[r1 + bx1] - integ[r0 + bx1] - integ[r1 + bx0] + integ[r0 + bx0];
+            local_mean[row_dst + x] = (sum / area) as f32;
+        }
+    }
+
+    // Measure ink survival & black-flood strictly inside the central page interior
+    // [15%..85%] x [15%..85%] (ignoring dark desk borders around rotated pages).
     let x0 = (wu * 15) / 100;
     let x1 = ((wu * 85) / 100).max(x0 + 1);
     let y0 = (hu * 15) / 100;
     let y1 = ((hu * 85) / 100).max(y0 + 1);
-    let mut interior_luma: Vec<f32> = Vec::with_capacity(4096);
-    let y_step = ((y1 - y0) / 64).max(1);
-    let x_step = ((x1 - x0) / 64).max(1);
-    for y in (y0..y1).step_by(y_step) {
-        for x in (x0..x1).step_by(x_step) {
-            let l = luma[y * wu + x];
-            if l > 35.0 {
-                interior_luma.push(l);
-            }
-        }
-    }
-    if interior_luma.is_empty() {
-        interior_luma.push(230.0);
-    }
-    interior_luma.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let bg_p75 = interior_luma[(interior_luma.len() * 3 / 4).min(interior_luma.len() - 1)];
-    let ink_ref_thresh = (bg_p75 - 12.0).clamp(40.0, 244.0);
+    let interior_area = ((x1 - x0) * (y1 - y0)).max(1);
 
     let count_interior_ink = |mask: &[bool]| -> usize {
         let mut c = 0usize;
@@ -671,34 +687,40 @@ pub(crate) fn apply_archival_pdf_jbig2(
         }
         c
     };
+
     let mut pre_ink_count = 0usize;
     for y in y0..y1 {
         let row = y * wu;
         for x in x0..x1 {
-            let l = luma[row + x];
-            if l > 35.0 && l < ink_ref_thresh {
+            let p = row + x;
+            if luma[p] < local_mean[p] - 10.0 {
                 pre_ink_count += 1;
             }
         }
     }
 
-    let mut eff_thresh = thresh;
     let mut is_ink = vec![false; wu * hu];
-    for (&l, ink) in luma.iter().zip(is_ink.iter_mut()) {
-        *ink = l < eff_thresh;
+    for p in 0..(wu * hu) {
+        is_ink[p] = luma[p] < local_mean[p] - delta;
     }
-    let post_ink_count = count_interior_ink(&is_ink);
+    let mut post_ink_count = count_interior_ink(&is_ink);
 
-    // Ink-preservation guard: if hardcoded threshold drops >60% of interior foreground ink,
-    // raise threshold adaptively toward ink_ref_thresh; if still <40% survival, skip JBIG2.
+    // Ink-preservation guard: if sampled delta drops >60% of interior foreground ink,
+    // adaptively lower delta toward 10.0; if still <40% survival, skip JBIG2.
     if pre_ink_count > 0 && (post_ink_count as f32) < 0.40 * (pre_ink_count as f32) {
-        eff_thresh = eff_thresh.max(ink_ref_thresh);
-        for (&l, ink) in luma.iter().zip(is_ink.iter_mut()) {
-            *ink = l < eff_thresh;
+        let low_delta = delta.min(10.0);
+        for p in 0..(wu * hu) {
+            is_ink[p] = luma[p] < local_mean[p] - low_delta;
         }
-        if (count_interior_ink(&is_ink) as f32) < 0.40 * (pre_ink_count as f32) {
+        post_ink_count = count_interior_ink(&is_ink);
+        if (post_ink_count as f32) < 0.40 * (pre_ink_count as f32) {
             return ("none".to_string(), 0.0);
         }
+    }
+
+    // Black-flood safety guard: sheet music interior ink fraction cannot exceed 35%.
+    if (post_ink_count as f32) / (interior_area as f32) > 0.35 {
+        return ("none".to_string(), 0.0);
     }
 
     // 1-px dropout on thin horizontal/vertical strokes (e.g., 1-px staff lines in JBIG2 scans).
@@ -1441,6 +1463,82 @@ mod tests {
             surviving as f32 >= 0.40 * pre_ink as f32,
             "jbig2_1bit ({mode}) wiped faint ink: surviving={surviving} < 40% of pre_ink={pre_ink}"
         );
+    }
+
+    #[test]
+    fn jbig2_1bit_vignette_gradient_no_black_wall_flood() {
+        // Reproduce sim50_24 / sim50_16: strong left-to-right vignette/shadow gradient
+        // (paper luma 120..240) with dark ink strokes. Global thresholding previously
+        // turned the shaded left half into a solid #000000 black wall obliterating staves.
+        let w = 160u32;
+        let h = 160u32;
+        let mut buf = vec![0.0f32; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let t = x as f32 / (w - 1) as f32;
+                let bg = 120.0 + 120.0 * t; // 120..240 strong shadow gradient
+                let p = (y * w + x) as usize;
+                buf[p * 3] = bg;
+                buf[p * 3 + 1] = bg;
+                buf[p * 3 + 2] = bg;
+            }
+        }
+        // Draw dark staff-like horizontal strokes across the full width (including dark side)
+        let mut pre_ink = 0usize;
+        let x0 = (w as usize * 15) / 100;
+        let x1 = (w as usize * 85) / 100;
+        let y0 = (h as usize * 15) / 100;
+        let y1 = (h as usize * 85) / 100;
+        let mut stroke_mask = vec![false; (w * h) as usize];
+        for y in (28..132).step_by(12) {
+            for dy in 0..2u32 {
+                let yy = y + dy;
+                for x in 12..(w - 12) {
+                    let p = (yy * w + x) as usize;
+                    buf[p * 3] = 28.0;
+                    buf[p * 3 + 1] = 26.0;
+                    buf[p * 3 + 2] = 24.0;
+                    stroke_mask[p] = true;
+                    if (x as usize) >= x0 && (x as usize) < x1 && (yy as usize) >= y0 && (yy as usize) < y1 {
+                        pre_ink += 1;
+                    }
+                }
+            }
+        }
+
+        let mut tested_active = 0usize;
+        for seed in 0..8u64 {
+            let mut work = buf.clone();
+            let (mode, _drop) = apply_archival_pdf_jbig2(&mut work, w, h, seed, 1.0, 1.0);
+            if mode != "none" {
+                tested_active += 1;
+            }
+            let mut surviving = 0usize;
+            let mut interior_dark = 0usize;
+            let interior_area = (x1 - x0) * (y1 - y0);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = y * w as usize + x;
+                    let l = 0.299 * work[p * 3] + 0.587 * work[p * 3 + 1] + 0.114 * work[p * 3 + 2];
+                    if l < 80.0 {
+                        interior_dark += 1;
+                        if stroke_mask[p] {
+                            surviving += 1;
+                        }
+                    }
+                }
+            }
+            let interior_ink_frac = interior_dark as f32 / interior_area as f32;
+            assert!(
+                surviving as f32 >= 0.40 * pre_ink as f32,
+                "seed {seed} ({mode}): surviving={surviving} < 40% of pre_ink={pre_ink}"
+            );
+            assert!(
+                interior_ink_frac < 0.25,
+                "seed {seed} ({mode}): black-wall flood! interior_ink_frac={interior_ink_frac:.3} >= 0.25"
+            );
+        }
+        assert!(tested_active > 0, "expected JBIG2/MRC to run actively on vignette gradient");
     }
 
     #[test]
