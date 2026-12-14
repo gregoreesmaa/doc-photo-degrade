@@ -206,13 +206,46 @@ pub(crate) fn compute_detached_corners(
     let mut detach = [[0.0f64; 2]; 4];
     let mut is_offset = [false; 4];
 
+    // Occasional (~22%) asymmetric tight-edge framing: hug 1–2 edges close to the
+    // quiet margin (still strictly >= safe_px from content) while leaving opposite
+    // edges inset/wider, breaking symmetric desk-border uniformity.
+    let asym_tight = s > 0.1 && rng.gen::<f32>() < 0.22;
+    let asym_edge_mask: u8 = if asym_tight {
+        let primary = 1u8 << rng.gen_range(0..4);
+        if rng.gen::<f32>() < 0.45 {
+            // Add an adjacent edge (never opposite) so the other side stays wide.
+            let adj = 1u8 << ((primary.trailing_zeros() + if rng.gen_bool(0.5) { 1 } else { 3 }) % 4);
+            primary | adj
+        } else {
+            primary
+        }
+    } else {
+        0
+    };
+
     for i in 0..4 {
         let (sx, sy) = OUT_SIGN[i];
         let (qx_i, qy_i) = QUIET_IDX[i];
-        let max_ox = (quiet[qx_i].saturating_sub(safe_px) as f64).min(out_hi);
-        let max_oy = (quiet[qy_i].saturating_sub(safe_px) as f64).min(out_hi);
+        let tight_x = (asym_edge_mask & (1u8 << qx_i)) != 0;
+        let tight_y = (asym_edge_mask & (1u8 << qy_i)) != 0;
+        let max_ox_budget = quiet[qx_i].saturating_sub(safe_px) as f64;
+        let max_oy_budget = quiet[qy_i].saturating_sub(safe_px) as f64;
+        let max_ox = if tight_x {
+            max_ox_budget
+        } else {
+            max_ox_budget.min(out_hi)
+        };
+        let max_oy = if tight_y {
+            max_oy_budget
+        } else {
+            max_oy_budget.min(out_hi)
+        };
 
-        let want_inset = rng.gen::<f32>() < cfg.inset_prob || (max_ox < 1.0 && max_oy < 1.0);
+        let want_inset = if tight_x || tight_y {
+            max_ox < 1.0 && max_oy < 1.0
+        } else {
+            rng.gen::<f32>() < cfg.inset_prob || (max_ox < 1.0 && max_oy < 1.0)
+        };
         if want_inset {
             modes[i] = "inset".to_string();
             base_persp[i][0] = if persp_raw[i][0] * sx > 0.0 {
@@ -253,12 +286,16 @@ pub(crate) fn compute_detached_corners(
             } else {
                 persp_raw[i][1].clamp(-max_oy, max_oy)
             };
-            let ox = if max_ox > out_lo {
+            let ox = if tight_x && max_ox > 1.0 {
+                max_ox * rng.gen_range(0.72..=0.96)
+            } else if max_ox > out_lo {
                 rng.gen_range(out_lo..=max_ox)
             } else {
                 max_ox
             };
-            let oy = if max_oy > out_lo {
+            let oy = if tight_y && max_oy > 1.0 {
+                max_oy * rng.gen_range(0.72..=0.96)
+            } else if max_oy > out_lo {
                 rng.gen_range(out_lo..=max_oy)
             } else {
                 max_oy
@@ -524,18 +561,22 @@ pub(crate) fn apply_frame_cut(buf: &[f32], w: u32, h: u32, cut: [u32; 4]) -> (Ve
     (out, nw, nh)
 }
 
-/// Pad `pad = [left, top, right, bottom]` px of dark desk around the page
-/// (inset variant). The page lands intact at `(pad_left, pad_top)`; the
-/// surround uses the same desk tone as the rotation stage.
-pub(crate) fn apply_frame_pad(buf: &[f32], w: u32, h: u32, pad: [u32; 4]) -> (Vec<f32>, u32, u32) {
-    const DESK: [f32; 3] = [25.0, 25.0, 30.0];
+/// Pad `pad = [left, top, right, bottom]` px of `bg` around the page
+/// (inset variant). The page lands intact at `(pad_left, pad_top)`.
+pub(crate) fn apply_frame_pad_with_bg(
+    buf: &[f32],
+    w: u32,
+    h: u32,
+    pad: [u32; 4],
+    bg: [f32; 3],
+) -> (Vec<f32>, u32, u32) {
     let nw = w.saturating_add(pad[0].saturating_add(pad[2])).max(1);
     let nh = h.saturating_add(pad[1].saturating_add(pad[3])).max(1);
     let mut out = vec![0.0f32; (nw * nh * 3) as usize];
     for i in 0..(nw * nh) as usize {
-        out[i * 3] = DESK[0];
-        out[i * 3 + 1] = DESK[1];
-        out[i * 3 + 2] = DESK[2];
+        out[i * 3] = bg[0];
+        out[i * 3 + 1] = bg[1];
+        out[i * 3 + 2] = bg[2];
     }
     let cw = w.min(nw.saturating_sub(pad[0]));
     let ch = h.min(nh.saturating_sub(pad[1]));
@@ -547,6 +588,14 @@ pub(crate) fn apply_frame_pad(buf: &[f32], w: u32, h: u32, pad: [u32; 4]) -> (Ve
         }
     }
     (out, nw, nh)
+}
+
+/// Pad `pad = [left, top, right, bottom]` px of dark desk around the page
+/// (inset variant). The page lands intact at `(pad_left, pad_top)`; the
+/// surround uses the default `DESK_BG` tone.
+#[allow(dead_code)]
+pub(crate) fn apply_frame_pad(buf: &[f32], w: u32, h: u32, pad: [u32; 4]) -> (Vec<f32>, u32, u32) {
+    apply_frame_pad_with_bg(buf, w, h, pad, DESK_BG)
 }
 
 /// Framed dims without materializing: tight crops, inset pads — the same
@@ -568,20 +617,19 @@ pub(crate) fn framed_dims(w: u32, h: u32, mode: &str, pad: [u32; 4], cut: [u32; 
     }
 }
 
-/// Materialize pending framing (crop XOR pad). Used on the GPU path (stages
-/// 3b-6 run framed while rotation is deferred to 6b) and whenever the rotation
-/// gate is off.
-pub(crate) fn apply_framing_eager(
+/// Materialize pending framing (crop XOR pad) with an explicit desk fill RGB.
+pub(crate) fn apply_framing_eager_with_bg(
     buf: &mut Vec<f32>,
     w: &mut u32,
     h: &mut u32,
     mode: &str,
     pad: [u32; 4],
     cut: [u32; 4],
+    bg: [f32; 3],
 ) {
     if mode == "inset" {
         if pad.iter().sum::<u32>() > 0 {
-            let (fb, fw, fh) = apply_frame_pad(buf, *w, *h, pad);
+            let (fb, fw, fh) = apply_frame_pad_with_bg(buf, *w, *h, pad, bg);
             *buf = fb;
             *w = fw;
             *h = fh;
@@ -592,6 +640,21 @@ pub(crate) fn apply_framing_eager(
         *w = fw;
         *h = fh;
     }
+}
+
+/// Materialize pending framing (crop XOR pad). Used on the GPU path (stages
+/// 3b-6 run framed while rotation is deferred to 6b) and whenever the rotation
+/// gate is off.
+#[allow(dead_code)]
+pub(crate) fn apply_framing_eager(
+    buf: &mut Vec<f32>,
+    w: &mut u32,
+    h: &mut u32,
+    mode: &str,
+    pad: [u32; 4],
+    cut: [u32; 4],
+) {
+    apply_framing_eager_with_bg(buf, w, h, mode, pad, cut, DESK_BG);
 }
 
 pub(crate) fn set_px(buf: &mut [f32], w: u32, h: u32, x: i64, y: i64, c: [f32; 3]) {

@@ -566,14 +566,21 @@ impl ToneCurveParams {
         if !enabled || s <= 0.05 {
             return Self::default();
         }
-        let wb_temp = s * rng.gen_range(-0.015..0.045);
+        // Realistic phone-camera white-balance temperature (cool daylight to warm indoor)
+        // plus mild green/magenta tint (LED/fluorescent cast).
+        let wb_temp = s * rng.gen_range(-0.075..0.095);
+        let wb_tint = s * rng.gen_range(-0.030..0.030);
         Self {
             enabled: true,
-            black_lift: s * rng.gen_range(4.0..12.0),
-            white_ceil: 255.0 - s * rng.gen_range(2.0..8.0),
-            contrast: s * rng.gen_range(0.04..0.14),
-            gamma_ev: s * rng.gen_range(-0.08..0.08),
-            wb_shift: [1.0 + wb_temp, 1.0, 1.0 - wb_temp],
+            black_lift: s * rng.gen_range(2.0..14.0),
+            white_ceil: 255.0 - s * rng.gen_range(1.0..10.0),
+            contrast: s * rng.gen_range(0.14..0.52),
+            gamma_ev: s * rng.gen_range(-0.32..0.28),
+            wb_shift: [
+                (1.0 + wb_temp + 0.35 * wb_tint).clamp(0.85, 1.15),
+                (1.0 - 0.50 * wb_tint).clamp(0.92, 1.08),
+                (1.0 - wb_temp + 0.35 * wb_tint).clamp(0.85, 1.15),
+            ],
         }
     }
 
@@ -586,13 +593,68 @@ impl ToneCurveParams {
             for (i, slot) in chan_lut.iter_mut().enumerate() {
                 let x = ((i as f32 / 255.0) * wb).clamp(0.0, 1.0);
                 let ae = x.powf(gamma);
+                // Non-linear filmic S-curve (toe compression + highlight shoulder)
                 let s_curve =
-                    (ae - self.contrast * ae * (1.0 - ae) * (1.0 - 2.0 * ae)).clamp(0.0, 1.0);
+                    (ae + self.contrast * ae * (1.0 - ae) * (2.0 * ae - 1.0)).clamp(0.0, 1.0);
                 let y = self.black_lift + s_curve * span;
                 *slot = y.round().clamp(0.0, 255.0) as u8;
             }
         }
         lut
+    }
+}
+
+// ===========================================================================
+// Uneven 2D Ambient Shadow / Highlight Variation (Non-Uniform Room Lighting)
+// ===========================================================================
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AmbientIllumParams {
+    pub strength: f32,
+    pub hi_cx: f32,
+    pub hi_cy: f32,
+    pub hi_inv_r2: f32,
+    pub hi_gain: f32,
+    pub lo_cx: f32,
+    pub lo_cy: f32,
+    pub lo_inv_r2: f32,
+    pub lo_drop: f32,
+}
+
+impl AmbientIllumParams {
+    pub(crate) fn sample(rng: &mut ChaCha8Rng, s: f32, enabled: bool) -> Self {
+        if !enabled || s <= 0.05 {
+            return Self::default();
+        }
+        let strength = s * rng.gen_range(0.08..0.24);
+        let hi_r = rng.gen_range(0.32..0.72f32);
+        let lo_r = rng.gen_range(0.28..0.68f32);
+        Self {
+            strength,
+            hi_cx: rng.gen_range(0.05..0.95),
+            hi_cy: rng.gen_range(0.05..0.95),
+            hi_inv_r2: 1.0 / (hi_r * hi_r),
+            hi_gain: strength * rng.gen_range(0.45..0.95),
+            lo_cx: rng.gen_range(0.05..0.95),
+            lo_cy: rng.gen_range(0.05..0.95),
+            lo_inv_r2: 1.0 / (lo_r * lo_r),
+            lo_drop: strength * rng.gen_range(0.55..1.10),
+        }
+    }
+
+    /// Evaluate smooth 2D uneven ambient illumination multiplier at normalized `(u, v) ∈ [0, 1]^2`.
+    #[inline]
+    pub(crate) fn eval(&self, u: f32, v: f32) -> f32 {
+        if self.strength <= 0.0 {
+            return 1.0;
+        }
+        let dhx = u - self.hi_cx;
+        let dhy = v - self.hi_cy;
+        let hi = self.hi_gain / (1.0 + (dhx * dhx + dhy * dhy) * self.hi_inv_r2);
+        let dlx = u - self.lo_cx;
+        let dly = v - self.lo_cy;
+        let lo = self.lo_drop / (1.0 + (dlx * dlx + dly * dly) * self.lo_inv_r2);
+        (1.0 + hi - lo).clamp(0.74, 1.18)
     }
 }
 
@@ -1210,6 +1272,44 @@ impl DeskLut {
     }
 }
 
+/// All supported procedural desk/background surfaces (dark, neutral, light/bright,
+/// metal music stands, woods, soft studio gradient, and fabric/carpet textures).
+pub const DESK_SURFACES: &[&str] = &[
+    "walnut",
+    "oak",
+    "granite_laminate",
+    "slate",
+    "cloth",
+    "white_table",
+    "off_white_linen",
+    "light_gray_stand",
+    "matte_black_stand",
+    "warm_wood",
+    "soft_gradient",
+    "carpet_fabric",
+];
+
+/// Representative base RGB tone for a procedural desk/background surface.
+/// Used for pre-blur out-of-bounds framing/rotation fill (preventing dark-halo
+/// shortcuts on light backgrounds) and spiral-binding through-hole fill.
+pub(crate) fn desk_base_rgb(surface: &str) -> [f32; 3] {
+    match surface {
+        "walnut" => [48.0, 34.0, 24.0],
+        "oak" => [112.0, 84.0, 56.0],
+        "granite_laminate" => [54.0, 56.0, 60.0],
+        "slate" => [40.0, 44.0, 50.0],
+        "cloth" => [54.0, 50.0, 46.0],
+        "white_table" => [238.0, 236.0, 232.0],
+        "off_white_linen" => [226.0, 221.0, 211.0],
+        "light_gray_stand" => [178.0, 181.0, 186.0],
+        "matte_black_stand" => [28.0, 29.0, 32.0],
+        "warm_wood" => [164.0, 120.0, 78.0],
+        "soft_gradient" => [156.0, 154.0, 150.0],
+        "carpet_fabric" => [110.0, 106.0, 102.0],
+        _ => crate::geometry::DESK_BG,
+    }
+}
+
 #[inline]
 pub(crate) fn desk_pixel_fast(
     lut: &DeskLut,
@@ -1220,7 +1320,7 @@ pub(crate) fn desk_pixel_fast(
     wa_sin: f32,
 ) -> [f32; 3] {
     match surface {
-        "walnut" | "oak" => {
+        "walnut" | "oak" | "warm_wood" => {
             let u = x * wa_cos + y * wa_sin;
             let v = -x * wa_sin + y * wa_cos;
             let warp =
@@ -1233,11 +1333,53 @@ pub(crate) fn desk_pixel_fast(
                 1.0
             };
             let t = (0.58 * rings + 0.42 * pores) * seam;
-            if surface == "oak" {
+            if surface == "warm_wood" {
+                [136.0 + t * 56.0, 96.0 + t * 44.0, 58.0 + t * 34.0]
+            } else if surface == "oak" {
                 [86.0 + t * 52.0, 64.0 + t * 40.0, 42.0 + t * 28.0]
             } else {
                 [30.0 + t * 34.0, 20.0 + t * 23.0, 14.0 + t * 15.0]
             }
+        }
+        "white_table" => {
+            let mottle = lut.sample(x * 0.006, y * 0.006);
+            let fine = lut.sample(x * 0.18, y * 0.18);
+            let t = 0.72 * mottle + 0.28 * fine;
+            [230.0 + t * 18.0, 228.0 + t * 18.0, 222.0 + t * 19.0]
+        }
+        "off_white_linen" => {
+            let weave = ((x * 1.15).sin() * (y * 1.15).sin()) * 0.5 + 0.5;
+            let macro_n = lut.sample(x * 0.015, y * 0.015);
+            let t = 0.35 * weave + 0.65 * macro_n;
+            [216.0 + t * 20.0, 210.0 + t * 20.0, 198.0 + t * 21.0]
+        }
+        "light_gray_stand" => {
+            let u = x * wa_cos + y * wa_sin;
+            let v = -x * wa_sin + y * wa_cos;
+            let brushed = lut.sample(u * 0.015, v * 0.42);
+            let macro_n = lut.sample(x * 0.008, y * 0.008);
+            let base = 164.0 + 18.0 * macro_n + 14.0 * brushed;
+            [base, base + 2.0, base + 5.0]
+        }
+        "matte_black_stand" => {
+            let stipple = lut.sample(x * 0.48, y * 0.48);
+            let macro_n = lut.sample(x * 0.012, y * 0.012);
+            let base = 20.0 + 10.0 * macro_n + 9.0 * stipple;
+            [base, base + 1.0, base + 3.0]
+        }
+        "soft_gradient" => {
+            let u = x * wa_cos + y * wa_sin;
+            let grad = (u * 0.0012).sin() * 0.5 + 0.5;
+            let fine = lut.sample(x * 0.02, y * 0.02);
+            let base = 120.0 + 72.0 * grad + 12.0 * fine;
+            [base + 2.0, base, base - 3.0]
+        }
+        "carpet_fabric" => {
+            let tuft = lut.sample(x * 0.32, y * 0.32);
+            let micro = lut.sample(x * 0.85, y * 0.85);
+            let macro_n = lut.sample(x * 0.018, y * 0.018);
+            let t = 0.40 * tuft + 0.30 * micro + 0.30 * macro_n;
+            [86.0 + t * 48.0, 82.0 + t * 46.0, 78.0 + t * 44.0]
         }
         "granite_laminate" => {
             let macro_n = lut.sample(x * 0.03, y * 0.03);
@@ -1993,8 +2135,7 @@ mod tests {
             assert!(res.params.usm_strength > 0.0);
             assert!(res.params.crumple_strength > 0.0);
             assert!(res.params.tone_contrast > 0.0);
-            assert!(["walnut", "oak", "granite_laminate", "slate", "cloth"]
-                .contains(&res.params.desk_surface.as_str()));
+            assert!(DESK_SURFACES.contains(&res.params.desk_surface.as_str()));
             surfaces.insert(res.params.desk_surface.clone());
             if res.params.phone_shadow_strength > 0.0 {
                 saw_phone_shadow = true;

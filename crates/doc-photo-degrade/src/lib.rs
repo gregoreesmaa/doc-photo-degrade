@@ -84,8 +84,8 @@ use codecs::{
     vec_to_image_with_lut,
 };
 use geometry::{
-    apply_framing_eager, apply_h, blend_px, compute_detached_corners, framed_dims, ink_grid,
-    invert_3x3, pick_quiet_cell, sample_bilinear_fill, sample_remapped, solve_homography,
+    apply_framing_eager_with_bg, apply_h, blend_px, compute_detached_corners, framed_dims,
+    ink_grid, invert_3x3, pick_quiet_cell, sample_bilinear_fill, sample_remapped, solve_homography,
     spine_map_2d, stroke, BBoxAcc, DESK_BG, PAPER_BG,
 };
 use image::RgbImage;
@@ -448,6 +448,18 @@ pub struct DegradeParams {
     pub focus_h: f32,
     pub tilt_sigma: f32,
     pub blur_sigma: f32,
+    /// Normalized x-center of oblique tilt-shift focus band (`0.5` default).
+    #[serde(default)]
+    pub focus_x: f32,
+    /// Oblique tilt-shift focus band angle in degrees `[0, 180)` (`0.0` = horizontal).
+    #[serde(default)]
+    pub focus_angle_deg: f32,
+    /// Subtle handheld directional micro-shake angle in degrees `[0, 180)`.
+    #[serde(default)]
+    pub micro_shake_angle_deg: f32,
+    /// Subtle handheld directional micro-shake 1D kernel half-length in pixels (`0.0` = off).
+    #[serde(default)]
+    pub micro_shake_len_px: f32,
     // Lighting
     pub glare_center: [f32; 2],
     pub glare_radius: f32,
@@ -607,6 +619,15 @@ pub struct DegradeParams {
     pub tone_white_ceil: f32,
     #[serde(default)]
     pub tone_contrast: f32,
+    /// Smartphone auto-exposure gamma EV shift (`0.0` = neutral).
+    #[serde(default)]
+    pub tone_gamma_ev: f32,
+    /// Mild white-balance temperature + tint RGB channel gains (`[1, 1, 1]` = neutral).
+    #[serde(default)]
+    pub tone_wb_shift: [f32; 3],
+    /// Uneven 2D ambient shadow/highlight variation strength (`0.0` = off).
+    #[serde(default)]
+    pub ambient_variation_strength: f32,
     #[serde(default)]
     pub chroma_noise_sigma: f32,
     #[serde(default)]
@@ -1412,8 +1433,22 @@ fn degrade_image_inner(
             );
         }
     }
-    let persp_fill = if use_detached || geo_v3.modified_dst {
+    // Sample deterministic desk/background surface early so pre-blur framing/rotation
+    // out-of-bounds fill matches light, neutral, and dark surfaces without dark-halo artifacts.
+    let desk_surface: String = if cfg.realism.enable_desk_surface && s > 0.05 {
+        let mut desk_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x4445_534B_5355_5246);
+        let idx = desk_rng.gen_range(0..realism::DESK_SURFACES.len());
+        realism::DESK_SURFACES[idx].to_string()
+    } else {
+        "none".to_string()
+    };
+    let desk_fill_rgb: [f32; 3] = if desk_surface != "none" {
+        realism::desk_base_rgb(&desk_surface)
+    } else {
         DESK_BG
+    };
+    let persp_fill = if use_detached || geo_v3.modified_dst {
+        desk_fill_rgb
     } else {
         PAPER_BG
     };
@@ -1616,8 +1651,27 @@ fn degrade_image_inner(
                 }
             } else {
                 let mut desired = [0u32; 4];
-                for d in desired.iter_mut() {
-                    *d = (rng.gen_range(0.004..0.028) * frame_min_dim).round() as u32;
+                if s > 0.1 && rng.gen::<f32>() < 0.25 {
+                    // Occasional asymmetric tight-edge framing: hug 1-2 edges closely
+                    // toward the quiet margin while leaving opposite edges relaxed.
+                    let e0 = rng.gen_range(0..4usize);
+                    let e1 = if rng.gen::<f32>() < 0.45 {
+                        Some((e0 + if rng.gen_bool(0.5) { 1 } else { 3 }) % 4)
+                    } else {
+                        None
+                    };
+                    for (idx, d) in desired.iter_mut().enumerate() {
+                        if idx == e0 || e1 == Some(idx) {
+                            let avail = fq[idx].saturating_sub(frame_safe_px) as f32;
+                            *d = (avail * rng.gen_range(0.72..0.95)).round() as u32;
+                        } else {
+                            *d = (rng.gen_range(0.0..0.008) * frame_min_dim).round() as u32;
+                        }
+                    }
+                } else {
+                    for d in desired.iter_mut() {
+                        *d = (rng.gen_range(0.004..0.028) * frame_min_dim).round() as u32;
+                    }
                 }
                 fc = margin_safe_crop(desired, fq, frame_safe_px);
             }
@@ -1646,13 +1700,14 @@ fn degrade_image_inner(
     let rot_scale_fused = false;
     if rot_active {
         if use_gpu {
-            apply_framing_eager(
+            apply_framing_eager_with_bg(
                 &mut buf,
                 &mut w,
                 &mut h,
                 frame_mode,
                 frame_pad_px,
                 frame_cut_px,
+                desk_fill_rgb,
             );
             #[cfg(feature = "gpu")]
             {
@@ -1666,7 +1721,7 @@ fn degrade_image_inner(
                 ((fw as f32) * cs + (fh as f32) * sn).ceil().max(1.0) as u32,
                 ((fw as f32) * sn + (fh as f32) * cs).ceil().max(1.0) as u32,
             );
-            const DESK: [f32; 3] = [25.0, 25.0, 30.0];
+            let desk_rgb = desk_fill_rgb;
             const PAPER_BG: [f32; 3] = [246.0, 243.0, 236.0];
             let src = std::mem::take(&mut buf);
             let (fwf, fhf) = (fw as f32, fh as f32);
@@ -1704,7 +1759,7 @@ fn degrade_image_inner(
                                         let jx = ix - pl;
                                         let jy = iy - pt;
                                         if jx < 0 || jy < 0 || jx >= w as i64 || jy >= h as i64 {
-                                            DESK
+                                            desk_rgb
                                         } else {
                                             let j = ((jy as u32 * w + jx as u32) * 3) as usize;
                                             [src[j], src[j + 1], src[j + 2]]
@@ -1713,7 +1768,7 @@ fn degrade_image_inner(
                                 })
                             }
                         } else {
-                            DESK
+                            desk_rgb
                         };
                         let i = ((y * w2 + x) * 3) as usize;
                         rot[i] = p[0];
@@ -1724,7 +1779,7 @@ fn degrade_image_inner(
             } else {
                 let (cl, ct) = (frame_cut_px[0] as i64, frame_cut_px[1] as i64);
                 let oob_rim = if frame_mode == "detached" {
-                    DESK
+                    desk_rgb
                 } else {
                     PAPER_BG
                 };
@@ -1761,7 +1816,7 @@ fn degrade_image_inner(
                                 })
                             }
                         } else {
-                            DESK
+                            desk_rgb
                         };
                         let i = ((y * w2 + x) * 3) as usize;
                         rot[i] = p[0];
@@ -1775,13 +1830,14 @@ fn degrade_image_inner(
             h = h2;
         }
     } else {
-        apply_framing_eager(
+        apply_framing_eager_with_bg(
             &mut buf,
             &mut w,
             &mut h,
             frame_mode,
             frame_pad_px,
             frame_cut_px,
+            desk_fill_rgb,
         );
     }
     let wf = w as f32;
@@ -2271,16 +2327,28 @@ fn degrade_image_inner(
 
     tick!("lens");
 
-    // --- 4. focus: uniform defocus or tilt-shift band + Petzval field curvature ---
+    // --- 4. focus: uniform defocus or oblique tilt-shift band + Petzval field curvature + handheld micro-shake ---
     let focus_mode: &str = if rng.gen::<f32>() < 0.5 {
         "uniform"
     } else {
         "tilt"
     };
     let focus_y = rng.gen_range(0.25..0.75);
+    let focus_x = rng.gen_range(0.25..0.75);
     let focus_h = rng.gen_range(0.10..0.35);
+    // Arbitrary oblique angle theta in [0, 180) deg (diagonal/angled depth-of-field band).
+    let focus_angle_deg: f32 = rng.gen_range(0.0..180.0);
     let tilt_sigma = s * rng.gen_range(0.55..1.75) * rescale_k;
     let blur_sigma = s * rng.gen_range(0.25..1.35) * rescale_k;
+    let (micro_shake_angle_deg, micro_shake_len_px) =
+        if !cfg.realism.flat_geometry && s > 0.15 && rng.gen::<f32>() < 0.30 {
+            (
+                rng.gen_range(0.0..180.0f32),
+                (s * rng.gen_range(0.7..2.2) * rescale_k).clamp(0.5, 3.5),
+            )
+        } else {
+            (0.0, 0.0)
+        };
     let (ca_optical_center, ca_cubic_weight, field_curvature) =
         if cfg.realism.enable_radial_optics && s > 0.05 {
             (
@@ -2305,40 +2373,103 @@ fn degrade_image_inner(
                 let max_r = (0.5 * wf.hypot(hf)).max(1.0);
                 let ocx = wf * ca_optical_center[0];
                 let ocy = hf * ca_optical_center[1];
+                let th_rad = focus_angle_deg.to_radians();
+                let (fnx, fny) = (-th_rad.sin(), th_rad.cos());
+                let inv_wf = 1.0 / wf.max(1.0);
+                let inv_hf = 1.0 / hf.max(1.0);
+                let step_x = fnx * inv_wf;
                 for y in 0..h {
-                    let mut m_row = if tilt_branch {
-                        let d = ((y as f32 / h.max(1) as f32) - focus_y).abs();
-                        let mt = ((d - focus_h) / 0.08).clamp(0.0, 1.0);
-                        mt * mt * (3.0 - 2.0 * mt)
-                    } else {
-                        0.45
-                    };
+                    let uy = (y as f32) * inv_hf - focus_y;
+                    let mut proj = -focus_x * fnx + uy * fny;
                     let rny = (y as f32 - ocy) / max_r;
+                    let row_off = (y as usize) * (w as usize);
                     for x in 0..w {
+                        let m_base = if tilt_branch {
+                            let mt = ((proj.abs() - focus_h) / 0.08).clamp(0.0, 1.0);
+                            mt * mt * (3.0 - 2.0 * mt)
+                        } else {
+                            0.45
+                        };
+                        proj += step_x;
                         let m = if field_curvature > 0.0 {
                             let rnx = (x as f32 - ocx) / max_r;
                             let t = (((rnx * rnx + rny * rny) - 0.20) / 0.80).clamp(0.0, 1.0);
                             let m_fc = field_curvature * t * t * (3.0 - 2.0 * t);
                             if tilt_branch {
-                                m_row.max(m_fc)
+                                m_base.max(m_fc)
                             } else {
                                 (0.45 + 0.55 * m_fc).clamp(0.0, 1.0)
                             }
                         } else {
-                            m_row
+                            m_base
                         };
-                        let i = ((y * w + x) * 3) as usize;
+                        let i = (row_off + x as usize) * 3;
                         for c in 0..3 {
                             buf[i + c] = buf[i + c] * (1.0 - m) + bb[i + c] * m;
                         }
                     }
-                    let _ = &mut m_row;
                 }
             } else {
                 buf = blurred
                     .pixels()
                     .flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
                     .collect();
+            }
+        }
+        // Occasional subtle handheld directional micro-shake (5-tap bilinear 1D motion kernel).
+        if micro_shake_len_px > 0.4 && w > 8 && h > 8 {
+            let rad = micro_shake_angle_deg.to_radians();
+            let (dx, dy) = (rad.cos() * micro_shake_len_px, rad.sin() * micro_shake_len_px);
+            const TAPS: [(f32, f32); 5] = [
+                (-1.0, 0.12),
+                (-0.5, 0.23),
+                (0.0, 0.30),
+                (0.5, 0.23),
+                (1.0, 0.12),
+            ];
+            let offsets: [(f32, f32, f32); 5] =
+                TAPS.map(|(t, wt)| (dx * t, dy * t, wt));
+            let src = buf.clone();
+            let (wf_max, hf_max) = ((w - 1) as f32, (h - 1) as f32);
+            let ws = w as usize;
+            for y in 0..h {
+                let yf = y as f32;
+                let row_off = (y as usize) * ws;
+                for x in 0..w {
+                    let xf = x as f32;
+                    let mut acc = [0.0f32; 3];
+                    for &(ox, oy, wt) in &offsets {
+                        let sx = (xf + ox).clamp(0.0, wf_max);
+                        let sy = (yf + oy).clamp(0.0, hf_max);
+                        let x0 = (sx as u32).min(w - 1);
+                        let y0 = (sy as u32).min(h - 1);
+                        let x1 = (x0 + 1).min(w - 1);
+                        let y1 = (y0 + 1).min(h - 1);
+                        let fx = sx - x0 as f32;
+                        let fy = sy - y0 as f32;
+                        let w00 = (1.0 - fx) * (1.0 - fy) * wt;
+                        let w10 = fx * (1.0 - fy) * wt;
+                        let w01 = (1.0 - fx) * fy * wt;
+                        let w11 = fx * fy * wt;
+                        let i00 = ((y0 as usize) * ws + x0 as usize) * 3;
+                        let i10 = ((y0 as usize) * ws + x1 as usize) * 3;
+                        let i01 = ((y1 as usize) * ws + x0 as usize) * 3;
+                        let i11 = ((y1 as usize) * ws + x1 as usize) * 3;
+                        acc[0] += src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11;
+                        acc[1] += src[i00 + 1] * w00
+                            + src[i10 + 1] * w10
+                            + src[i01 + 1] * w01
+                            + src[i11 + 1] * w11;
+                        acc[2] += src[i00 + 2] * w00
+                            + src[i10 + 2] * w10
+                            + src[i01 + 2] * w01
+                            + src[i11 + 2] * w11;
+                    }
+                    let dst_i = (row_off + x as usize) * 3;
+                    buf[dst_i] = acc[0].clamp(0.0, 255.0);
+                    buf[dst_i + 1] = acc[1].clamp(0.0, 255.0);
+                    buf[dst_i + 2] = acc[2].clamp(0.0, 255.0);
+                }
             }
         }
     }
@@ -2368,6 +2499,8 @@ fn degrade_image_inner(
         awb_angle_deg.to_radians().sin(),
     );
     let phone_sh = realism::PhoneShadowParams::sample(&mut rng, s, cfg.realism.enable_phone_shadow);
+    let ambient_illum =
+        realism::AmbientIllumParams::sample(&mut rng, s, !cfg.realism.flat_geometry);
     let spec_bloom = realism::SpecularBloomParams::sample(
         &mut rng,
         s,
@@ -2404,7 +2537,9 @@ fn degrade_image_inner(
                 let shadow = 1.0 - shadow_strength * t.clamp(0.0, 1.0);
                 let cd = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() / max_d;
                 let vig = 1.0 - vignette_strength * cd * cd;
-                let m = (shadow * vig).max(0.0);
+                let un = fx * inv_wf;
+                let amb = ambient_illum.eval(un, vn);
+                let m = (shadow * vig * amb).max(0.0);
                 let ag = realism::awb_channel_gains(
                     fx,
                     fy,
@@ -2415,7 +2550,7 @@ fn degrade_image_inner(
                     awb_dy,
                     awb_warm_cool_strength,
                 );
-                let ps = realism::phone_shadow_gains(&phone_sh, fx * inv_wf, vn);
+                let ps = realism::phone_shadow_gains(&phone_sh, un, vn);
                 let sp = realism::eval_specular_bloom(&spec_bloom, fx, fy);
                 let r = buf[i] * m * ag[0] * ps[0] + add + sp;
                 let gg = buf[i + 1] * m * ag[1] * ps[1] + add + sp * 0.98;
@@ -2657,11 +2792,6 @@ fn degrade_image_inner(
     tick!("noise+downscale");
 
     // --- 6c. procedural desk surface + contact shadow + holes + ledge + occluder + sheen ---
-    let desk_surface: String = if cfg.realism.enable_desk_surface && s > 0.05 {
-        ["walnut", "oak", "granite_laminate", "slate", "cloth"][rng.gen_range(0..5)].to_string()
-    } else {
-        "none".to_string()
-    };
     if desk_surface != "none" && capture_p.enabled && capture_p.hole_radius > 0 {
         capture_p.hole_desk_through = true;
     }
@@ -2770,6 +2900,10 @@ fn degrade_image_inner(
         focus_h,
         tilt_sigma,
         blur_sigma,
+        focus_x,
+        focus_angle_deg,
+        micro_shake_angle_deg,
+        micro_shake_len_px,
         glare_center: [gx, gy],
         glare_radius,
         glare_alpha,
@@ -2849,6 +2983,9 @@ fn degrade_image_inner(
         tone_black_lift: tone_curve.black_lift,
         tone_white_ceil: tone_curve.white_ceil,
         tone_contrast: tone_curve.contrast,
+        tone_gamma_ev: tone_curve.gamma_ev,
+        tone_wb_shift: tone_curve.wb_shift,
+        ambient_variation_strength: ambient_illum.strength,
         chroma_noise_sigma,
         hdr_shadow_boost,
         double_jpeg_q1,
@@ -2977,14 +3114,7 @@ fn degrade_image_inner(
         [avail_left, avail_top, avail_right, avail_bottom]
     };
     if cfg.realism.spiral_prob > 0.0 && s > 0.05 {
-        let desk_rgb = match desk_surface.as_str() {
-            "walnut" => [48.0f32, 34.0, 24.0],
-            "oak" => [112.0, 84.0, 56.0],
-            "granite_laminate" => [88.0, 90.0, 94.0],
-            "slate" => [44.0, 48.0, 54.0],
-            "cloth" => [58.0, 56.0, 52.0],
-            _ => DESK_BG,
-        };
+        let desk_rgb = realism::desk_base_rgb(&desk_surface);
         let mut spiral_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x5350_4952_414C_4249);
         params.spiral_binding = capture::apply_spiral_binding(
             &mut buf,
@@ -3771,5 +3901,105 @@ mod tests {
             seen_styles.iter().all(|&b| b),
             "expected all 3 styles (wire_spiral/twin_loop/plastic_comb) sampled, got {seen_styles:?}"
         );
+    }
+
+    #[test]
+    fn desk_surfaces_include_light_neutral_dark_and_asym_framing_is_safe() {
+        let mut page = RgbImage::from_pixel(160, 220, image::Rgb([250, 248, 242]));
+        for y in (32..188).step_by(8) {
+            for x in 28..132 {
+                page.put_pixel(x, y, image::Rgb([18, 18, 18]));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..48u64 {
+            let cfg = DegradeConfig::default()
+                .with_seed(seed)
+                .with_strength(0.75);
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            assert!(
+                realism::DESK_SURFACES.contains(&res.params.desk_surface.as_str()),
+                "unexpected desk surface: {}",
+                res.params.desk_surface
+            );
+            seen.insert(res.params.desk_surface.clone());
+            for i in 0..4 {
+                assert!(
+                    res.params.frame_cut_px[i] + res.params.frame_safe_px
+                        <= res.params.frame_quiet_px[i],
+                    "seed {seed} edge {i}: cut exceeded quiet margin"
+                );
+            }
+            if seed < 4 {
+                let res2 = degrade_image(page.clone(), &cfg).unwrap();
+                assert_eq!(res.image.as_raw(), res2.image.as_raw());
+            }
+        }
+        assert!(
+            seen.contains("white_table") || seen.contains("off_white_linen"),
+            "expected light tabletop surface in 48 seeds, got {seen:?}"
+        );
+        assert!(
+            seen.contains("light_gray_stand")
+                || seen.contains("soft_gradient")
+                || seen.contains("carpet_fabric"),
+            "expected neutral/stand/gradient surface in 48 seeds, got {seen:?}"
+        );
+        assert!(
+            seen.len() >= 8,
+            "expected high surface diversity (>=8 of 12), got {seen:?}"
+        );
+    }
+
+    #[test]
+    fn oblique_tilt_shift_micro_shake_tone_and_ambient_variation_work() {
+        let mut page = RgbImage::from_pixel(128, 160, image::Rgb([250, 248, 242]));
+        for y in (24..136).step_by(8) {
+            for x in 20..108 {
+                page.put_pixel(x, y, image::Rgb([22, 22, 22]));
+            }
+        }
+        let mut saw_oblique = false;
+        let mut saw_shake = false;
+        let mut saw_pos_gamma = false;
+        let mut saw_neg_gamma = false;
+        let mut saw_wb_tint = false;
+        let mut saw_ambient = false;
+        for seed in 0..32u64 {
+            let cfg = DegradeConfig::default()
+                .with_seed(seed)
+                .with_strength(0.75);
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            let p = &res.params;
+            assert!((0.0..180.0).contains(&p.focus_angle_deg));
+            if p.focus_mode == "tilt" && p.focus_angle_deg > 15.0 && p.focus_angle_deg < 165.0 {
+                saw_oblique = true;
+            }
+            if p.micro_shake_len_px > 0.4 {
+                saw_shake = true;
+                assert!((0.0..180.0).contains(&p.micro_shake_angle_deg));
+            }
+            if p.tone_gamma_ev > 0.02 {
+                saw_pos_gamma = true;
+            }
+            if p.tone_gamma_ev < -0.02 {
+                saw_neg_gamma = true;
+            }
+            if (p.tone_wb_shift[0] - p.tone_wb_shift[2]).abs() > 0.02 {
+                saw_wb_tint = true;
+            }
+            if p.ambient_variation_strength > 0.02 {
+                saw_ambient = true;
+            }
+            if seed < 3 {
+                let res2 = degrade_image(page.clone(), &cfg).unwrap();
+                assert_eq!(res.image.as_raw(), res2.image.as_raw());
+            }
+        }
+        assert!(saw_oblique, "expected oblique tilt-shift angle in 32 seeds");
+        assert!(saw_shake, "expected handheld directional micro-shake in 32 seeds");
+        assert!(saw_pos_gamma && saw_neg_gamma, "expected bidirectional gamma_ev variation");
+        assert!(saw_wb_tint, "expected white-balance temperature/tint shift");
+        assert!(saw_ambient, "expected uneven 2D ambient variation");
     }
 }
