@@ -119,6 +119,134 @@ pub(crate) fn apply_drum_ghost_pass(
     (period, alpha)
 }
 
+/// Apply a realistic, margin-safe triangular dog-ear corner fold flap:
+/// - Exposed missing-corner triangle (`lx + ly < leg`) reveals the desk/backing
+///   fill behind the folded corner, with a crisp paper-edge rim.
+/// - Folded-over triangular flap (`lx < leg && ly < leg && lx + ly >= leg`)
+///   renders the underside paper albedo with subtle directional curl shading and
+///   a crease highlight/valley along `lx + ly == leg`.
+/// - Diagonal cast shadow just outside the flap's free edges (`lx >= leg` or
+///   `ly >= leg` within `shadow_w`), softly decaying into the page.
+///
+/// `corner_name` is `"tl"`, `"tr"`, `"bl"`, or `"br"`. Caller must verify the
+/// corner region is quiet/margin-safe before invoking.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dog_ear_corner(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    corner_name: &str,
+    leg: u32,
+    desk_fill_rgb: [f32; 3],
+    art_mask: Option<&mut [u16]>,
+    fold_bit: u16,
+) {
+    if leg < 4 || w < 8 || h < 8 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return;
+    }
+    let leg = leg.min(w.saturating_sub(2)).min(h.saturating_sub(2));
+    let (mx, my) = match corner_name {
+        "tr" => (true, false),
+        "bl" => (false, true),
+        "br" => (true, true),
+        _ => (false, false),
+    };
+    let shadow_w = ((leg as f32 * 0.16).round() as u32).clamp(3, 22);
+    let span = (leg + shadow_w).min(w).min(h);
+    let x0 = if mx { w - span } else { 0 };
+    let y0 = if my { h - span } else { 0 };
+
+    // Estimate local underside paper albedo from the quiet corner before folding.
+    let mut sum_rgb = [0.0f32; 3];
+    let mut cnt = 0u32;
+    let sample_step = (leg / 8).max(1);
+    for dy in (0..leg).step_by(sample_step as usize) {
+        for dx in (0..leg).step_by(sample_step as usize) {
+            let px = if mx { w - 1 - dx } else { dx };
+            let py = if my { h - 1 - dy } else { dy };
+            let i = ((py as usize) * (w as usize) + (px as usize)) * 3;
+            let luma = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+            if luma > 160.0 {
+                sum_rgb[0] += buf[i];
+                sum_rgb[1] += buf[i + 1];
+                sum_rgb[2] += buf[i + 2];
+                cnt += 1;
+            }
+        }
+    }
+    let underside_base = if cnt > 0 {
+        let inv = 1.0 / cnt as f32;
+        [
+            (sum_rgb[0] * inv * 0.96).clamp(180.0, 250.0),
+            (sum_rgb[1] * inv * 0.95).clamp(175.0, 248.0),
+            (sum_rgb[2] * inv * 0.93).clamp(168.0, 242.0),
+        ]
+    } else {
+        [235.0, 231.0, 222.0]
+    };
+
+    let leg_f = leg as f32;
+    let penumbra = (shadow_w as f32 * 0.55).max(1.5);
+    let mut am_opt = art_mask;
+
+    for sy in 0..span {
+        for sx in 0..span {
+            let gx = x0 + sx;
+            let gy = y0 + sy;
+            // Local coordinates `(lx, ly)` measured inward from the folded corner.
+            let lx = if mx { (w - 1 - gx) as f32 } else { gx as f32 };
+            let ly = if my { (h - 1 - gy) as f32 } else { gy as f32 };
+            let pix = (gy as usize) * (w as usize) + (gx as usize);
+            let i = pix * 3;
+            let diag = lx + ly;
+
+            if diag < leg_f - 0.5 {
+                // Exposed desk/background behind the folded-back corner.
+                let edge_d = (leg_f - diag).max(0.0);
+                let rim = (-edge_d * edge_d * 0.35).exp();
+                for c in 0..3 {
+                    let bg = desk_fill_rgb[c] * (1.0 - 0.18 * rim);
+                    buf[i + c] = bg.clamp(0.0, 255.0);
+                }
+                if let Some(ref mut am) = am_opt {
+                    am[pix] |= fold_bit;
+                }
+            } else if lx < leg_f && ly < leg_f {
+                // Folded-over triangular flap: underside paper albedo + directional curl shading.
+                let from_crease = ((diag - leg_f) / leg_f).clamp(0.0, 1.0);
+                let lift_shade = 0.93 + 0.08 * (1.0 - from_crease) - 0.06 * from_crease * from_crease;
+                let crease_d = (diag - leg_f).abs();
+                let crease_hi = if crease_d < 2.2 {
+                    (1.0 - crease_d / 2.2) * 0.32
+                } else {
+                    0.0
+                };
+                for c in 0..3 {
+                    let base = underside_base[c] * lift_shade;
+                    buf[i + c] = (base * (1.0 - crease_hi) + 255.0 * crease_hi).clamp(0.0, 255.0);
+                }
+                if let Some(ref mut am) = am_opt {
+                    am[pix] |= fold_bit;
+                }
+            } else if diag >= leg_f {
+                // Diagonal cast shadow outside the flap's two free edges `(lx >= leg || ly >= leg)`.
+                let ox = (lx - leg_f).max(0.0);
+                let oy = (ly - leg_f).max(0.0);
+                let dist = (ox * ox + oy * oy).sqrt();
+                if dist < shadow_w as f32 {
+                    // Taper shadow near the crease endpoints where the flap touches the page.
+                    let along = ((diag - leg_f) / leg_f).clamp(0.0, 1.0);
+                    let falloff = (-(dist / penumbra).powi(2)).exp();
+                    let sh = 1.0 - 0.34 * along * falloff;
+                    for c in 0..3 {
+                        buf[i + c] = (buf[i + c] * sh).clamp(0.0, 255.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Misregistration echo with fully-paper 8x8 tiles skipped (Swap 2
 /// companion). A skipped tile provably has `g <= 0.05` at every pixel, so
 /// the legacy `if g > 0.05` write never fires there: bit-exact. No RNG.
@@ -773,5 +901,63 @@ mod tests {
         );
         assert!(!off.enabled);
         assert_eq!(untouched, orig);
+    }
+
+    #[test]
+    fn dog_ear_corner_flap_reveals_desk_renders_underside_and_casts_shadow() {
+        let (w, h) = (96u32, 96u32);
+        let desk = [40.0f32, 32.0, 26.0];
+        for corner in ["tl", "tr", "bl", "br"] {
+            let mut buf = vec![246.0f32; (w * h * 3) as usize];
+            let mut mask = vec![0u16; (w * h) as usize];
+            apply_dog_ear_corner(&mut buf, w, h, corner, 20, desk, Some(&mut mask), 1u16 << 3);
+
+            // Center of image must be completely untouched.
+            let center = (48 * w as usize + 48) * 3;
+            assert_eq!(&buf[center..center + 3], &[246.0, 246.0, 246.0]);
+
+            // Extreme corner pixel must reveal the desk/background fill.
+            let (cx, cy) = match corner {
+                "tr" => (w - 1, 0),
+                "bl" => (0, h - 1),
+                "br" => (w - 1, h - 1),
+                _ => (0, 0),
+            };
+            let ci = (cy as usize * w as usize + cx as usize) * 3;
+            assert!(
+                (buf[ci] - desk[0]).abs() < 8.0 && buf[ci] < 60.0,
+                "corner {corner}: expected exposed desk fill, got {:?}",
+                &buf[ci..ci + 3]
+            );
+
+            // Flap interior pixel (lx=14, ly=14, so lx+ly=28 >= 20) must be bright underside paper.
+            let (fx, fy) = match corner {
+                "tr" => (w - 1 - 14, 14),
+                "bl" => (14, h - 1 - 14),
+                "br" => (w - 1 - 14, h - 1 - 14),
+                _ => (14, 14),
+            };
+            let fi = (fy as usize * w as usize + fx as usize) * 3;
+            assert!(
+                buf[fi] > 180.0 && buf[fi] < 246.0,
+                "corner {corner}: expected underside paper albedo on flap, got {:?}",
+                &buf[fi..fi + 3]
+            );
+            assert_ne!(mask[fy as usize * w as usize + fx as usize], 0);
+
+            // Cast shadow pixel just outside flap (lx=21, ly=16) must be darkened relative to 246.
+            let (sx, sy) = match corner {
+                "tr" => (w - 1 - 21, 16),
+                "bl" => (21, h - 1 - 16),
+                "br" => (w - 1 - 21, h - 1 - 16),
+                _ => (21, 16),
+            };
+            let si = (sy as usize * w as usize + sx as usize) * 3;
+            assert!(
+                buf[si] < 244.0,
+                "corner {corner}: expected diagonal cast shadow outside flap, got {:?}",
+                &buf[si..si + 3]
+            );
+        }
     }
 }

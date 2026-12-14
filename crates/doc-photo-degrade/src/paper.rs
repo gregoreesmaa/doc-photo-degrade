@@ -514,39 +514,399 @@ pub fn apply_surface_brdf_base(
     }
 }
 
-/// Zero-centroid-shift, luma-gated capillary ink spread for porous newsprint / rag.
-/// Uses a 2-row L1 ring buffer and skips ~94% of pixels.
+/// Zero-centroid-shift, darkened-only anisotropic capillary ink spread for porous
+/// newsprint / rag paper. Uses a 3-row L1 ring buffer with a symmetric 5-tap
+/// horizontal kernel (`sigma_x ≈ 1.15`, wider along horizontal paper fibers) and
+/// a symmetric 3-tap vertical kernel (`sigma_y ≈ 0.65`, tighter across fibers):
+/// `dst -= cb * max(0, dst - blur)`.
+///
+/// Symmetry of both separable kernels guarantees exact zero centroid shift; the
+/// darkened-only update never lightens ink cores and leaves uniform paper untouched.
 pub fn apply_porous_ink_spread(buf: &mut [f32], w: u32, h: u32, spread: f32) {
-    if spread <= 0.01 || w < 3 || h < 3 {
+    let cb = spread.clamp(0.0, 1.0);
+    if cb <= 0.01 || w < 3 || h < 3 {
         return;
     }
-    let row_len = (w as usize) * 3;
-    let mut prev = buf[0..row_len].to_vec();
-    let mut curr = buf[0..row_len].to_vec();
-    for y in 1..(h - 1) as usize {
-        let base = y * row_len;
-        let next_base = (y + 1) * row_len;
-        std::mem::swap(&mut prev, &mut curr);
-        curr.copy_from_slice(&buf[base..base + row_len]);
-        for x in 1..(w - 1) as usize {
-            let o = x * 3;
-            let (r, g, b) = (curr[o], curr[o + 1], curr[o + 2]);
-            let min_n = (curr[o - 3] + curr[o - 2] + curr[o - 1])
-                .min(curr[o + 3] + curr[o + 4] + curr[o + 5])
-                .min(prev[o] + prev[o + 1] + prev[o + 2])
-                .min(buf[next_base + o] + buf[next_base + o + 1] + buf[next_base + o + 2]);
-            if min_n > 360.0 {
-                continue;
+    let wu = w as usize;
+    let hu = h as usize;
+    let row_len = wu * 3;
+    if buf.len() < hu * row_len {
+        return;
+    }
+
+    // Symmetric 5-tap horizontal kernel (sigma_x > sigma_y, sums to 1.0).
+    const KX: [f32; 5] = [0.10, 0.22, 0.36, 0.22, 0.10];
+    // Symmetric 3-tap vertical kernel (sums to 1.0).
+    const KY: [f32; 3] = [0.20, 0.60, 0.20];
+
+    let hblur_row = |src_row: &[f32], dst: &mut [f32]| {
+        for x in 0..wu {
+            let xm2 = x.saturating_sub(2) * 3;
+            let xm1 = x.saturating_sub(1) * 3;
+            let x0 = x * 3;
+            let xp1 = (x + 1).min(wu - 1) * 3;
+            let xp2 = (x + 2).min(wu - 1) * 3;
+            for c in 0..3 {
+                dst[x0 + c] = KX[0] * src_row[xm2 + c]
+                    + KX[1] * src_row[xm1 + c]
+                    + KX[2] * src_row[x0 + c]
+                    + KX[3] * src_row[xp1 + c]
+                    + KX[4] * src_row[xp2 + c];
             }
-            let avg_n_r = 0.25 * (curr[o - 3] + curr[o + 3] + prev[o] + buf[next_base + o]);
-            let avg_n_g = 0.25 * (curr[o - 2] + curr[o + 4] + prev[o + 1] + buf[next_base + o + 1]);
-            let avg_n_b = 0.25 * (curr[o - 1] + curr[o + 5] + prev[o + 2] + buf[next_base + o + 2]);
-            let w_blend = spread * ((360.0 - min_n) * (1.0 / 360.0));
-            buf[base + o] = r + (avg_n_r - r).min(0.0) * w_blend;
-            buf[base + o + 1] = g + (avg_n_g - g).min(0.0) * w_blend;
-            buf[base + o + 2] = b + (avg_n_b - b).min(0.0) * w_blend;
+        }
+    };
+
+    let mut h_prev = vec![0.0f32; row_len];
+    let mut h_curr = vec![0.0f32; row_len];
+    let mut h_next = vec![0.0f32; row_len];
+    hblur_row(&buf[0..row_len], &mut h_curr);
+    h_prev.copy_from_slice(&h_curr);
+
+    for y in 0..hu {
+        if y + 1 < hu {
+            let next_base = (y + 1) * row_len;
+            hblur_row(&buf[next_base..next_base + row_len], &mut h_next);
+        } else {
+            h_next.copy_from_slice(&h_curr);
+        }
+        let base = y * row_len;
+        let row = &mut buf[base..base + row_len];
+        for i in 0..row_len {
+            let blur = KY[0] * h_prev[i] + KY[1] * h_curr[i] + KY[2] * h_next[i];
+            let diff = row[i] - blur;
+            if diff > 0.0 {
+                row[i] = (row[i] - cb * diff).clamp(0.0, 255.0);
+            }
+        }
+        std::mem::swap(&mut h_prev, &mut h_curr);
+        std::mem::swap(&mut h_curr, &mut h_next);
+    }
+}
+
+// ===========================================================================
+// 20c-21c Pre-Printed Stationery Stock Overlays (Blended Under Foreground Ink)
+// ===========================================================================
+
+/// Domain-agnostic 20c-21c pre-printed stationery stocks, blended strictly
+/// under foreground ink via `paper_substrate_weight`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StationeryStock {
+    /// No pre-printed stationery overlay (default).
+    #[default]
+    None,
+    /// Canary-yellow legal pad with faint cyan horizontal rules and double red left margin.
+    YellowLegalPad,
+    /// 5mm cyan-gray engineering/graph paper grid with 5-cell major lines.
+    Graph5mm,
+    /// Pale mint-green engineering computation pad with forest-green 5-cell grid.
+    GreenPadGrid,
+    /// Neutral paper with faint horizontal neutral-gray ruled lines.
+    FaintGrayLined,
+    /// Mid-20c diazo / Ozalid blueprint paper with cool pale-blue wash.
+    OzalidBlue,
+}
+
+impl StationeryStock {
+    /// All active (non-`None`) stationery stocks.
+    pub const ACTIVE: &'static [StationeryStock] = &[
+        StationeryStock::YellowLegalPad,
+        StationeryStock::Graph5mm,
+        StationeryStock::GreenPadGrid,
+        StationeryStock::FaintGrayLined,
+        StationeryStock::OzalidBlue,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::YellowLegalPad => "yellow_legal_pad",
+            Self::Graph5mm => "graph_5mm",
+            Self::GreenPadGrid => "green_pad_grid",
+            Self::FaintGrayLined => "faint_gray_lined",
+            Self::OzalidBlue => "ozalid_blue",
         }
     }
+
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Some(Self::None),
+            "yellow_legal_pad" | "yellow-legal-pad" | "legal_pad" | "legal-pad" => {
+                Some(Self::YellowLegalPad)
+            }
+            "graph_5mm" | "graph-5mm" | "graph" => Some(Self::Graph5mm),
+            "green_pad_grid" | "green-pad-grid" | "green_pad" | "green-pad" => {
+                Some(Self::GreenPadGrid)
+            }
+            "faint_gray_lined" | "faint-gray-lined" | "lined" | "gray_lined" => {
+                Some(Self::FaintGrayLined)
+            }
+            "ozalid_blue" | "ozalid-blue" | "ozalid" | "diazo" => Some(Self::OzalidBlue),
+            _ => None,
+        }
+    }
+}
+
+/// Apply a domain-agnostic 20c-21c pre-printed stationery overlay blended
+/// strictly under foreground ink via `paper_substrate_weight` (dark ink pixels
+/// remain un-washed while paper pixels receive tint and ruling/grid lines).
+/// Returns the applied stock name (`"none"` if inactive).
+pub fn apply_stationery_overlay(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+    explicit_stock: StationeryStock,
+    prob: f32,
+    px: f32,
+) -> StationeryStock {
+    let s = strength.clamp(0.0, 1.0);
+    if w < 16 || h < 16 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return StationeryStock::None;
+    }
+    let stock = if explicit_stock != StationeryStock::None {
+        explicit_stock
+    } else if prob > 0.0 && s > 0.05 && rng.gen::<f32>() < prob {
+        StationeryStock::ACTIVE[rng.gen_range(0..StationeryStock::ACTIVE.len())]
+    } else {
+        return StationeryStock::None;
+    };
+
+    let eff = if explicit_stock != StationeryStock::None {
+        s.max(0.35)
+    } else {
+        s
+    };
+    let (wu, hu) = (w as usize, h as usize);
+    let (wf, hf) = (w as f32, h as f32);
+    let line_px = (1.05 * px).clamp(0.75, 2.2);
+
+    // Strictly under foreground ink: zero weight on dark ink (luma <= 75),
+    // ramps smoothly to 1.0 on paper (luma >= 185), modulated by paper_substrate_weight.
+    #[inline]
+    fn under_ink_weight(r: f32, g: f32, b: f32) -> f32 {
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        if luma <= 75.0 {
+            return 0.0;
+        }
+        let pw = paper_substrate_weight(r, g, b);
+        let gate = ((luma - 75.0) * (1.0 / 110.0)).clamp(0.0, 1.0);
+        pw * gate
+    }
+
+    match stock {
+        StationeryStock::None => return StationeryStock::None,
+        StationeryStock::YellowLegalPad => {
+            let tint_a = (0.58 + 0.22 * eff).clamp(0.0, 0.85);
+            let rule_a = (0.30 + 0.18 * eff).clamp(0.0, 0.55);
+            let margin_a = (0.36 + 0.20 * eff).clamp(0.0, 0.60);
+            let spacing = (34.0 * px).clamp(12.0, 56.0);
+            let header_y = hf * rng.gen_range(0.08..0.12);
+            let m1_x = wf * rng.gen_range(0.10..0.13);
+            let m2_x = m1_x + (4.5 * px).max(2.0);
+            const PAD_RGB: [f32; 3] = [250.0, 240.0, 176.0];
+            const RULE_RGB: [f32; 3] = [128.0, 176.0, 208.0];
+            const MARGIN_RGB: [f32; 3] = [214.0, 118.0, 128.0];
+
+            for y in 0..hu {
+                let yf = y as f32;
+                let rule_w = if yf >= header_y {
+                    let rem = (yf - header_y) % spacing;
+                    let d = rem.min(spacing - rem);
+                    (1.0 - d / line_px).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let row = &mut buf[y * wu * 3..(y + 1) * wu * 3];
+                for (x, p) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let w_sub = under_ink_weight(p[0], p[1], p[2]);
+                    if w_sub <= 1e-4 {
+                        continue;
+                    }
+                    let xf = x as f32;
+                    let a_t = tint_a * w_sub;
+                    p[0] = p[0] * (1.0 - a_t) + PAD_RGB[0] * a_t;
+                    p[1] = p[1] * (1.0 - a_t) + PAD_RGB[1] * a_t;
+                    p[2] = p[2] * (1.0 - a_t) + PAD_RGB[2] * a_t;
+                    if rule_w > 0.0 {
+                        let a_r = rule_a * rule_w * w_sub;
+                        for c in 0..3 {
+                            p[c] = p[c] * (1.0 - a_r) + RULE_RGB[c] * a_r;
+                        }
+                    }
+                    let dm = (xf - m1_x).abs().min((xf - m2_x).abs());
+                    if dm < line_px {
+                        let a_m = margin_a * (1.0 - dm / line_px) * w_sub;
+                        for c in 0..3 {
+                            p[c] = p[c] * (1.0 - a_m) + MARGIN_RGB[c] * a_m;
+                        }
+                    }
+                }
+            }
+        }
+        StationeryStock::Graph5mm => {
+            let minor_a = (0.24 + 0.16 * eff).clamp(0.0, 0.45);
+            let major_a = (0.38 + 0.20 * eff).clamp(0.0, 0.62);
+            let cell = (24.0 * px).clamp(8.0, 44.0);
+            let major = cell * 5.0;
+            let ox = rng.gen_range(0.0..cell);
+            let oy = rng.gen_range(0.0..cell);
+            const GRID_RGB: [f32; 3] = [146.0, 186.0, 206.0];
+
+            for y in 0..hu {
+                let yf = y as f32 + oy;
+                let ry = yf % cell;
+                let dy = ry.min(cell - ry);
+                let rmy = yf % major;
+                let dmy = rmy.min(major - rmy);
+                let wy = if dmy < line_px * 1.15 {
+                    major_a * (1.0 - dmy / (line_px * 1.15))
+                } else if dy < line_px {
+                    minor_a * (1.0 - dy / line_px)
+                } else {
+                    0.0
+                };
+                let row = &mut buf[y * wu * 3..(y + 1) * wu * 3];
+                for (x, p) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let xf = x as f32 + ox;
+                    let rx = xf % cell;
+                    let dx = rx.min(cell - rx);
+                    let rmx = xf % major;
+                    let dmx = rmx.min(major - rmx);
+                    let wx = if dmx < line_px * 1.15 {
+                        major_a * (1.0 - dmx / (line_px * 1.15))
+                    } else if dx < line_px {
+                        minor_a * (1.0 - dx / line_px)
+                    } else {
+                        0.0
+                    };
+                    let g_a = wx.max(wy);
+                    if g_a <= 1e-4 {
+                        continue;
+                    }
+                    let w_sub = under_ink_weight(p[0], p[1], p[2]);
+                    if w_sub <= 1e-4 {
+                        continue;
+                    }
+                    let a = g_a * w_sub;
+                    for c in 0..3 {
+                        p[c] = p[c] * (1.0 - a) + GRID_RGB[c] * a;
+                    }
+                }
+            }
+        }
+        StationeryStock::GreenPadGrid => {
+            let tint_a = (0.48 + 0.22 * eff).clamp(0.0, 0.75);
+            let minor_a = (0.20 + 0.14 * eff).clamp(0.0, 0.38);
+            let major_a = (0.34 + 0.18 * eff).clamp(0.0, 0.55);
+            let cell = (24.0 * px).clamp(8.0, 44.0);
+            let major = cell * 5.0;
+            let ox = rng.gen_range(0.0..cell);
+            let oy = rng.gen_range(0.0..cell);
+            const PAD_RGB: [f32; 3] = [224.0, 242.0, 222.0];
+            const GRID_RGB: [f32; 3] = [122.0, 174.0, 132.0];
+
+            for y in 0..hu {
+                let yf = y as f32 + oy;
+                let ry = yf % cell;
+                let dy = ry.min(cell - ry);
+                let rmy = yf % major;
+                let dmy = rmy.min(major - rmy);
+                let wy = if dmy < line_px * 1.15 {
+                    major_a * (1.0 - dmy / (line_px * 1.15))
+                } else if dy < line_px {
+                    minor_a * (1.0 - dy / line_px)
+                } else {
+                    0.0
+                };
+                let row = &mut buf[y * wu * 3..(y + 1) * wu * 3];
+                for (x, p) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let w_sub = under_ink_weight(p[0], p[1], p[2]);
+                    if w_sub <= 1e-4 {
+                        continue;
+                    }
+                    let a_t = tint_a * w_sub;
+                    p[0] = p[0] * (1.0 - a_t) + PAD_RGB[0] * a_t;
+                    p[1] = p[1] * (1.0 - a_t) + PAD_RGB[1] * a_t;
+                    p[2] = p[2] * (1.0 - a_t) + PAD_RGB[2] * a_t;
+                    let xf = x as f32 + ox;
+                    let rx = xf % cell;
+                    let dx = rx.min(cell - rx);
+                    let rmx = xf % major;
+                    let dmx = rmx.min(major - rmx);
+                    let wx = if dmx < line_px * 1.15 {
+                        major_a * (1.0 - dmx / (line_px * 1.15))
+                    } else if dx < line_px {
+                        minor_a * (1.0 - dx / line_px)
+                    } else {
+                        0.0
+                    };
+                    let g_a = wx.max(wy) * w_sub;
+                    if g_a > 1e-4 {
+                        for c in 0..3 {
+                            p[c] = p[c] * (1.0 - g_a) + GRID_RGB[c] * g_a;
+                        }
+                    }
+                }
+            }
+        }
+        StationeryStock::FaintGrayLined => {
+            let rule_a = (0.22 + 0.16 * eff).clamp(0.0, 0.42);
+            let spacing = (34.0 * px).clamp(12.0, 56.0);
+            let oy = rng.gen_range(0.0..spacing);
+            const RULE_RGB: [f32; 3] = [172.0, 175.0, 180.0];
+
+            for y in 0..hu {
+                let yf = y as f32 + oy;
+                let rem = yf % spacing;
+                let d = rem.min(spacing - rem);
+                if d >= line_px {
+                    continue;
+                }
+                let rw = rule_a * (1.0 - d / line_px);
+                let row = &mut buf[y * wu * 3..(y + 1) * wu * 3];
+                for p in row.as_chunks_mut::<3>().0.iter_mut() {
+                    let w_sub = under_ink_weight(p[0], p[1], p[2]);
+                    if w_sub <= 1e-4 {
+                        continue;
+                    }
+                    let a = rw * w_sub;
+                    for c in 0..3 {
+                        p[c] = p[c] * (1.0 - a) + RULE_RGB[c] * a;
+                    }
+                }
+            }
+        }
+        StationeryStock::OzalidBlue => {
+            let tint_a = (0.52 + 0.26 * eff).clamp(0.0, 0.82);
+            let ph1 = rng.gen_range(0.0..std::f32::consts::TAU);
+            let ph2 = rng.gen_range(0.0..std::f32::consts::TAU);
+            const OZALID_RGB: [f32; 3] = [214.0, 228.0, 248.0];
+            let inv_w = 1.0 / wf.max(1.0);
+            let inv_h = 1.0 / hf.max(1.0);
+
+            for y in 0..hu {
+                let fy = y as f32 * inv_h;
+                let wy = (fy * 9.42 + ph1).sin();
+                let row = &mut buf[y * wu * 3..(y + 1) * wu * 3];
+                for (x, p) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let w_sub = under_ink_weight(p[0], p[1], p[2]);
+                    if w_sub <= 1e-4 {
+                        continue;
+                    }
+                    let fx = x as f32 * inv_w;
+                    let wash = 0.88 + 0.12 * (fx * 6.28 + ph2).cos() * wy;
+                    let a = (tint_a * wash * w_sub).clamp(0.0, 0.88);
+                    p[0] = p[0] * (1.0 - a) + OZALID_RGB[0] * a;
+                    p[1] = p[1] * (1.0 - a) + OZALID_RGB[1] * a;
+                    p[2] = p[2] * (1.0 - a) + OZALID_RGB[2] * a;
+                }
+            }
+        }
+    }
+
+    stock
 }
 
 // ===========================================================================
@@ -1537,5 +1897,106 @@ mod tests {
         let mut flat = synthetic(w, h);
         let p0 = apply(&mut flat, w, h, &mut ChaCha8Rng::seed_from_u64(7), 0.0);
         assert!(!p0.enabled && flat == before);
+    }
+
+    #[test]
+    fn anisotropic_capillary_ink_spread_zero_centroid_shift_and_horizontal_bias() {
+        let (w, h) = (31u32, 31u32);
+        let (cx, cy) = (15usize, 15usize);
+        let mut buf = vec![245.0f32; (w * h * 3) as usize];
+        // Symmetric 3x3 dark ink dot at center (15, 15).
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let i = (((cy as i32 + dy) as usize) * (w as usize) + ((cx as i32 + dx) as usize))
+                    * 3;
+                buf[i] = 20.0;
+                buf[i + 1] = 20.0;
+                buf[i + 2] = 20.0;
+            }
+        }
+        let orig = buf.clone();
+        apply_porous_ink_spread(&mut buf, w, h, 0.65);
+
+        // Strictly darkened-only (never lightens ink core or paper).
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert!(*a <= *b + 1e-5, "capillary spread lightened pixel: {a} > {b}");
+        }
+        // Zero centroid shift of darkness (245 - r).
+        let (mut sum_w, mut sum_x, mut sum_y) = (0.0f64, 0.0f64, 0.0f64);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let dark = (245.0 - buf[(y * w as usize + x) * 3]).max(0.0) as f64;
+                sum_w += dark;
+                sum_x += dark * x as f64;
+                sum_y += dark * y as f64;
+            }
+        }
+        assert!((sum_x / sum_w - cx as f64).abs() < 1e-4, "horizontal centroid shifted");
+        assert!((sum_y / sum_w - cy as f64).abs() < 1e-4, "vertical centroid shifted");
+
+        // Horizontal wick at (cx + 2, cy) must darken more than vertical wick at (cx, cy + 2).
+        let h_rim = 245.0 - buf[(cy * w as usize + (cx + 2)) * 3];
+        let v_rim = 245.0 - buf[((cy + 2) * w as usize + cx) * 3];
+        assert!(
+            h_rim > v_rim + 1.0,
+            "expected anisotropic horizontal wick > vertical wick, got h_rim={h_rim}, v_rim={v_rim}"
+        );
+    }
+
+    #[test]
+    fn stationery_overlays_all_five_stocks_preserve_dark_ink_and_are_deterministic() {
+        let (w, h) = (96u32, 96u32);
+        let mut base = vec![248.0f32; (w * h * 3) as usize];
+        // Stamp dark foreground ink bar in the middle.
+        for y in 40..48usize {
+            for x in 20..76usize {
+                let i = (y * w as usize + x) * 3;
+                base[i] = 18.0;
+                base[i + 1] = 18.0;
+                base[i + 2] = 18.0;
+            }
+        }
+
+        for &stock in StationeryStock::ACTIVE {
+            let mut a = base.clone();
+            let mut b = base.clone();
+            let sa = apply_stationery_overlay(
+                &mut a,
+                w,
+                h,
+                &mut ChaCha8Rng::seed_from_u64(123),
+                0.7,
+                stock,
+                0.0,
+                1.0,
+            );
+            let sb = apply_stationery_overlay(
+                &mut b,
+                w,
+                h,
+                &mut ChaCha8Rng::seed_from_u64(123),
+                0.7,
+                stock,
+                0.0,
+                1.0,
+            );
+            assert_eq!(sa, stock);
+            assert_eq!(sb, stock);
+            assert_eq!(a, b, "stationery {stock:?} must be deterministic");
+            assert_ne!(a, base, "stationery {stock:?} must visibly modify paper");
+            assert!(a.iter().all(|v| (0.0..=255.0).contains(v)));
+
+            // Dark foreground ink pixels must be 100% preserved (strictly under ink).
+            for y in 40..48usize {
+                for x in 20..76usize {
+                    let i = (y * w as usize + x) * 3;
+                    assert_eq!(
+                        &a[i..i + 3],
+                        &[18.0, 18.0, 18.0],
+                        "stationery {stock:?} altered foreground ink at ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 }

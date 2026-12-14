@@ -24,7 +24,8 @@ struct Args {
 
     /// Domain document profile: `phone-photo`, `archival-manuscript`,
     /// `thermal-receipt`, `office-scan`, `photocopy-xerox`, `book-gutter-bend`,
-    /// or `sheet-music`. Explicit CLI flags override profile defaults.
+    /// `sheet-music`, `archival-flatbed-scan`, `library-overhead`, or
+    /// `camera-only` (alias `real-scan-phone-photo`). Explicit CLI flags override profile defaults.
     #[arg(long)]
     profile: Option<String>,
 

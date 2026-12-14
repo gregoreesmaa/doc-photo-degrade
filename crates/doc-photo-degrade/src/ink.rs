@@ -47,30 +47,47 @@ impl InkParams {
     }
 }
 
-/// Separable box blur of the vertically-flipped snapshot: `out[y*w+x]` is
-/// the mean of `snap` over the `(2r+1)^2` box centered at `(x, h-1-y)`,
-/// with out-of-range taps clamped to the edge (exactly the set the old
-/// per-pixel gather visited). Horizontal running-sum pass into a row
-/// buffer, then a vertical running-sum pass: O(w*h) streaming work,
-/// radius-independent. Only fp summation order differs from the direct
-/// gather (a few ulps). No RNG.
-fn box_blur_flipped(snap: &[f32], w: usize, h: usize, r: i32) -> Vec<f32> {
+/// Separable box blur of a transformed snapshot (`mirror_x = true` performs a
+/// physical horizontal mirror `w - 1 - x` matching the verso side of a turned
+/// sheet with an optional vertical registration phase shift `dy_shift`;
+/// `mirror_x = false` performs the legacy vertical flip `h - 1 - y`).
+/// O(w*h) streaming work, radius-independent. No RNG.
+pub(crate) fn box_blur_verso(
+    snap: &[f32],
+    w: usize,
+    h: usize,
+    r: i32,
+    mirror_x: bool,
+    dy_shift: i32,
+) -> Vec<f32> {
     if w == 0 || h == 0 || snap.len() < w * h {
         return Vec::new();
     }
     let n = (2 * r + 1) as f32;
-    // Horizontal pass over flipped rows (frow[y][x] = snap[h-1-y][x]).
+    let wm1 = w as i32 - 1;
+    let hm1 = h as i32 - 1;
+    // Horizontal pass over transformed rows.
     let mut tmp = vec![0.0f32; w * h];
     for y in 0..h {
-        let base = (h - 1 - y) * w;
+        let src_y = if mirror_x {
+            (y as i32 + dy_shift).clamp(0, hm1) as usize
+        } else {
+            h - 1 - y
+        };
+        let base = src_y * w;
+        let sample_x = |ix: i32| -> f32 {
+            let cx = ix.clamp(0, wm1) as usize;
+            let sx = if mirror_x { w - 1 - cx } else { cx };
+            snap[base + sx]
+        };
         let mut acc = 0.0f32;
         for ox in -r..=r {
-            acc += snap[base + ox.clamp(0, w as i32 - 1) as usize];
+            acc += sample_x(ox);
         }
         for x in 0..w {
             tmp[y * w + x] = acc / n;
-            let drop = snap[base + (x as i32 - r).clamp(0, w as i32 - 1) as usize];
-            let add = snap[base + (x as i32 + r + 1).clamp(0, w as i32 - 1) as usize];
+            let drop = sample_x(x as i32 - r);
+            let add = sample_x(x as i32 + r + 1);
             acc = acc - drop + add;
         }
     }
@@ -79,21 +96,27 @@ fn box_blur_flipped(snap: &[f32], w: usize, h: usize, r: i32) -> Vec<f32> {
     let mut out = vec![0.0f32; w * h];
     let mut acc = vec![0.0f32; w];
     for oy in -r..=r {
-        let src_row = &tmp[oy.clamp(0, h as i32 - 1) as usize * w..][..w];
+        let src_row = &tmp[oy.clamp(0, hm1) as usize * w..][..w];
         for (a, &v) in acc.iter_mut().zip(src_row) {
             *a += v;
         }
     }
     for y in 0..h {
         let out_row = &mut out[y * w..(y + 1) * w];
-        let drop_row = &tmp[(y as i32 - r).clamp(0, h as i32 - 1) as usize * w..][..w];
-        let add_row = &tmp[(y as i32 + r + 1).clamp(0, h as i32 - 1) as usize * w..][..w];
+        let drop_row = &tmp[(y as i32 - r).clamp(0, hm1) as usize * w..][..w];
+        let add_row = &tmp[(y as i32 + r + 1).clamp(0, hm1) as usize * w..][..w];
         for x in 0..w {
             out_row[x] = acc[x] / n;
             acc[x] = acc[x] - drop_row[x] + add_row[x];
         }
     }
     out
+}
+
+/// Separable box blur of the vertically-flipped snapshot (legacy wrapper).
+#[allow(dead_code)]
+fn box_blur_flipped(snap: &[f32], w: usize, h: usize, r: i32) -> Vec<f32> {
+    box_blur_verso(snap, w, h, r, false, 0)
 }
 
 /// Full-strength entry point (kept for the unit tests + API stability).
@@ -195,11 +218,13 @@ pub fn apply_with(
             *c = (tau * toner_fy * (y as f32 / hf) + 0.7 * toner_phase).cos();
         }
     }
-    // Ghost box-blur field: separable sliding-window moving average over the
-    // vertically-flipped snapshot, O(1) per pixel instead of O((2gr+1)^2).
-    // Row scratch only, no RNG draws consumed.
+    // Verso bleed-through box-blur field: physical horizontal mirror (`w - 1 - x`,
+    // matching the back side of a turned sheet) + small deterministic vertical
+    // registration phase shift derived from `toner_phase` (no extra RNG draws,
+    // preserving the stream for coarse vs full parity).
+    let verso_dy_shift = (((toner_phase / tau) - 0.5) * 16.0 * px).round() as i32;
     let ghost_blur: Vec<f32> = if !coarse {
-        box_blur_flipped(&snap, wsz, hsz, gr)
+        box_blur_verso(&snap, wsz, hsz, gr, true, verso_dy_shift)
     } else {
         Vec::new()
     };
@@ -235,15 +260,15 @@ pub fn apply_with(
                 px[1] = (px[1] + 6.0 * age).clamp(0.0, 255.0);
                 px[2] = (px[2] - 18.0 * age).clamp(0.0, 255.0);
             }
-            // Bleed-through: low-alpha vertically-flipped blurred ghost,
-            // visible mainly on paper areas. The blur is the separable
-            // sliding-window field above (same box mean, same clamped edges).
+            // Verso bleed-through: horizontally-mirrored blurred ghost with
+            // warm-sepia Beer-Lambert absorption tint (`I_out = I_in * exp(-tau * k_rgb)`),
+            // visible mainly on paper areas.
             let g = ((PAPER_LUM - ghost_blur[i]) / PAPER_LUM).clamp(0.0, 1.0);
-            let gd = ghost_alpha * 140.0 * g * (1.0 - d);
-            if gd > 0.01 {
-                for ch in px.iter_mut() {
-                    *ch = (*ch - gd).clamp(0.0, 255.0);
-                }
+            let tau_bleed = ghost_alpha * 1.35 * g * (1.0 - d);
+            if tau_bleed > 1e-4 {
+                px[0] = (px[0] * (-tau_bleed * 0.78).exp()).clamp(0.0, 255.0);
+                px[1] = (px[1] * (-tau_bleed * 1.00).exp()).clamp(0.0, 255.0);
+                px[2] = (px[2] * (-tau_bleed * 1.32).exp()).clamp(0.0, 255.0);
             }
         }
     } // --coarse: skip fade/toner/brown/ghost field
@@ -403,6 +428,160 @@ pub(crate) fn apply_thermal_physics(
         }
     }
     (thermal_fade, thermal_tone.to_string(), thermal_scratches)
+}
+
+/// Luma-gated (`luma < 0.42`) warm-rust iron-gall oxidation halos and sparse
+/// acidic micro-pinholes near dense dark ink, for archival profiles.
+/// Returns `(iron_gall_strength, pinhole_count)`.
+pub fn apply_iron_gall_corrosion(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+    prob: f32,
+    px: f32,
+) -> (f32, u32) {
+    let s = strength.clamp(0.0, 1.0);
+    let p = prob.clamp(0.0, 1.0);
+    let (wsz, hsz) = (w as usize, h as usize);
+    if p <= 0.0 || s <= 0.05 || wsz < 8 || hsz < 8 || buf.len() < wsz * hsz * 3 {
+        return (0.0, 0);
+    }
+    if rng.gen::<f32>() >= p {
+        return (0.0, 0);
+    }
+    let corr_strength = s * rng.gen_range(0.30..0.75);
+    let n = wsz * hsz;
+
+    // Luma-gated ink density mask (`luma01 < 0.42`).
+    let mut ink_mask = vec![0.0f32; n];
+    let mut any_dark = false;
+    for (dst, px_rgb) in ink_mask.iter_mut().zip(buf.as_chunks::<3>().0) {
+        let luma01 = (0.299 * px_rgb[0] + 0.587 * px_rgb[1] + 0.114 * px_rgb[2]) * (1.0 / 255.0);
+        if luma01 < 0.42 {
+            *dst = ((0.42 - luma01) * (1.0 / 0.42)).clamp(0.0, 1.0);
+            any_dark = true;
+        }
+    }
+    if !any_dark {
+        return (corr_strength, 0);
+    }
+
+    // Separable box blur of `ink_mask` to form the warm-rust oxidation halo field.
+    let rad = (2.5 * px).round().clamp(1.0, 4.0) as i32;
+    let k_n = (2 * rad + 1) as f32;
+    let wm1 = wsz as i32 - 1;
+    let hm1 = hsz as i32 - 1;
+    let mut tmp = vec![0.0f32; n];
+    for y in 0..hsz {
+        let base = y * wsz;
+        let mut acc = 0.0f32;
+        for ox in -rad..=rad {
+            acc += ink_mask[base + ox.clamp(0, wm1) as usize];
+        }
+        for x in 0..wsz {
+            tmp[base + x] = acc / k_n;
+            let drop = ink_mask[base + (x as i32 - rad).clamp(0, wm1) as usize];
+            let add = ink_mask[base + (x as i32 + rad + 1).clamp(0, wm1) as usize];
+            acc = acc - drop + add;
+        }
+    }
+    let mut halo = vec![0.0f32; n];
+    let mut col_acc = vec![0.0f32; wsz];
+    for oy in -rad..=rad {
+        let src_row = &tmp[oy.clamp(0, hm1) as usize * wsz..][..wsz];
+        for (a, &v) in col_acc.iter_mut().zip(src_row) {
+            *a += v;
+        }
+    }
+    for y in 0..hsz {
+        let out_row = &mut halo[y * wsz..(y + 1) * wsz];
+        let drop_row = &tmp[(y as i32 - rad).clamp(0, hm1) as usize * wsz..][..wsz];
+        let add_row = &tmp[(y as i32 + rad + 1).clamp(0, hm1) as usize * wsz..][..wsz];
+        for x in 0..wsz {
+            out_row[x] = col_acc[x] / k_n;
+            col_acc[x] = col_acc[x] - drop_row[x] + add_row[x];
+        }
+    }
+
+    // Apply warm-rust oxidation halo around dark ink + subtle sepia drift on dense ink.
+    for (i, pix) in buf.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let h_val = halo[i];
+        if h_val <= 0.04 {
+            continue;
+        }
+        let im = ink_mask[i];
+        let rim = (h_val * (1.0 - 0.65 * im)).clamp(0.0, 1.0);
+        let a = (rim * corr_strength * 1.15).clamp(0.0, 0.65);
+        if a > 1e-4 {
+            // Warm-rust ferric-oxide absorption (stronger green/blue absorption than red).
+            pix[0] = (pix[0] * (1.0 - 0.14 * a)).clamp(0.0, 255.0);
+            pix[1] = (pix[1] * (1.0 - 0.34 * a)).clamp(0.0, 255.0);
+            pix[2] = (pix[2] * (1.0 - 0.52 * a)).clamp(0.0, 255.0);
+        }
+        if im > 0.25 {
+            let core_a = (im * corr_strength * 0.45).clamp(0.0, 0.50);
+            pix[0] = (pix[0] + 22.0 * core_a).clamp(0.0, 255.0);
+            pix[1] = (pix[1] + 6.0 * core_a).clamp(0.0, 255.0);
+            pix[2] = (pix[2] - 10.0 * core_a).clamp(0.0, 255.0);
+        }
+    }
+
+    // Sparse acidic micro-pinholes near dense dark ink pools.
+    let area = n as f32;
+    let n_probes = (area * 0.0005 * corr_strength).clamp(16.0, 480.0) as u32;
+    let max_pinholes = (area * 0.00008 * corr_strength).clamp(2.0, 48.0) as u32;
+    let mut pinholes = 0u32;
+    for _ in 0..n_probes {
+        if pinholes >= max_pinholes {
+            break;
+        }
+        let cx = rng.gen_range(1..wsz.saturating_sub(1).max(2));
+        let cy = rng.gen_range(1..hsz.saturating_sub(1).max(2));
+        let idx = cy * wsz + cx;
+        if ink_mask[idx] < 0.45 || halo[idx] < 0.30 {
+            continue;
+        }
+        let r_hole = (rng.gen_range(0.7..1.55) * px).clamp(0.65, 2.6);
+        let r_rim = r_hole + (1.0 * px).clamp(0.8, 1.8);
+        let ri = r_rim.ceil() as i32;
+        let bright_hole = rng.gen_bool(0.65);
+        let hole_rgb: [f32; 3] = if bright_hole {
+            [228.0, 218.0, 198.0]
+        } else {
+            [42.0, 30.0, 20.0]
+        };
+        const RUST_RIM: [f32; 3] = [132.0, 74.0, 36.0];
+        for oy in -ri..=ri {
+            let yy = cy as i32 + oy;
+            if yy < 0 || yy >= hsz as i32 {
+                continue;
+            }
+            for ox in -ri..=ri {
+                let xx = cx as i32 + ox;
+                if xx < 0 || xx >= wsz as i32 {
+                    continue;
+                }
+                let d = ((ox * ox + oy * oy) as f32).sqrt();
+                let j = (yy as usize * wsz + xx as usize) * 3;
+                if d <= r_hole {
+                    let a = (1.0 - (d / r_hole.max(0.5)) * 0.25).clamp(0.6, 0.95);
+                    for c in 0..3 {
+                        buf[j + c] = (buf[j + c] * (1.0 - a) + hole_rgb[c] * a).clamp(0.0, 255.0);
+                    }
+                } else if d <= r_rim {
+                    let a = ((r_rim - d) / (r_rim - r_hole).max(0.25) * 0.55).clamp(0.0, 0.65);
+                    for c in 0..3 {
+                        buf[j + c] = (buf[j + c] * (1.0 - a) + RUST_RIM[c] * a).clamp(0.0, 255.0);
+                    }
+                }
+            }
+        }
+        pinholes += 1;
+    }
+
+    (corr_strength, pinholes)
 }
 
 /// Fast ink-only micro-feathering & halftone/toner grain (strictly dark ink
@@ -600,5 +779,137 @@ mod tests {
         let off = apply(&mut untouched, w, h, &mut ChaCha8Rng::seed_from_u64(1), 0.0);
         assert!(!off.enabled);
         assert_eq!(untouched, orig);
+    }
+
+    #[test]
+    fn verso_horizontal_mirror_shift_and_beer_lambert_tint() {
+        let (w, h) = (64usize, 48usize);
+        let mut buf = vec![244.0f32; w * h * 3];
+        // Dark block strictly on the left side x in [6..18], y in [16..32].
+        for y in 16..32 {
+            for x in 6..18 {
+                let j = (y * w + x) * 3;
+                buf[j] = 15.0;
+                buf[j + 1] = 15.0;
+                buf[j + 2] = 15.0;
+            }
+        }
+        // Direct check of horizontal mirror + vertical shift in `box_blur_verso`.
+        let snap: Vec<f32> = buf
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2])
+            .collect();
+        let verso = box_blur_verso(&snap, w, h, 1, true, 3);
+        // Original dark block at x=12, y=24 mirrors to x=w-1-12=51, shifted by dy=3 -> y=21.
+        assert!(
+            verso[21 * w + 51] < 50.0,
+            "horizontally-mirrored verso dark block missing at (51, 21): {}",
+            verso[21 * w + 51]
+        );
+        // Far-left unmirrored mirror-opposite should stay bright.
+        assert!(verso[4 * w + 51] > 235.0);
+
+        // Full ink::apply_with produces warm-sepia Beer-Lambert absorption on the mirrored right side
+        // (blue channel absorbed more than red channel: R > B on the verso ghost).
+        let mut out = buf.clone();
+        let _p = apply_with(&mut out, w as u32, h as u32, &mut ChaCha8Rng::seed_from_u64(19), 0.9, false, 1.0);
+        let mut found_warm_verso = false;
+        for y in 12..36 {
+            for x in 46..58 {
+                let j = (y * w + x) * 3;
+                if out[j + 2] < 238.0 && out[j] > out[j + 2] + 1.0 {
+                    found_warm_verso = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            found_warm_verso,
+            "expected warm-sepia Beer-Lambert verso bleed-through on horizontally mirrored right half"
+        );
+    }
+
+    #[test]
+    fn iron_gall_corrosion_luma_gated_and_deterministic() {
+        let (w, h) = (64u32, 64u32);
+        let mut base = vec![242.0f32; (w * h * 3) as usize];
+        // Dense dark ink block (luma < 0.42) in center.
+        for y in 24..40usize {
+            for x in 24..40usize {
+                let j = (y * w as usize + x) * 3;
+                base[j] = 16.0;
+                base[j + 1] = 14.0;
+                base[j + 2] = 12.0;
+            }
+        }
+
+        // prob = 0.0 is a complete no-op.
+        let mut no_op = base.clone();
+        let (s0, p0) = apply_iron_gall_corrosion(
+            &mut no_op,
+            w,
+            h,
+            &mut ChaCha8Rng::seed_from_u64(7),
+            0.8,
+            0.0,
+            1.0,
+        );
+        assert_eq!(s0, 0.0);
+        assert_eq!(p0, 0);
+        assert_eq!(no_op, base);
+
+        // prob = 1.0 applies deterministic warm-rust halo around dark ink.
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let (sa, pa) = apply_iron_gall_corrosion(
+            &mut a,
+            w,
+            h,
+            &mut ChaCha8Rng::seed_from_u64(77),
+            0.85,
+            1.0,
+            1.0,
+        );
+        let (sb, pb) = apply_iron_gall_corrosion(
+            &mut b,
+            w,
+            h,
+            &mut ChaCha8Rng::seed_from_u64(77),
+            0.85,
+            1.0,
+            1.0,
+        );
+        assert_eq!(a, b);
+        assert_eq!(sa, sb);
+        assert_eq!(pa, pb);
+        assert!(sa > 0.2);
+
+        // Rim pixel just outside dark block (x=23, y=32) must show warm-rust shift (R > B).
+        let rim = (32 * w as usize + 23) * 3;
+        assert!(
+            a[rim] > a[rim + 2] + 3.0,
+            "expected warm-rust halo at rim, got {:?}",
+            &a[rim..rim + 3]
+        );
+        // Far-away paper corner (2, 2) must be untouched.
+        let far = (2 * w as usize + 2) * 3;
+        assert_eq!(&a[far..far + 3], &[242.0, 242.0, 242.0]);
+
+        // Light-gray-only image (luma > 0.42) must not trigger any corrosion halo or pinholes.
+        let mut light = vec![160.0f32; (w * h * 3) as usize];
+        let light_orig = light.clone();
+        let (_sl, pl) = apply_iron_gall_corrosion(
+            &mut light,
+            w,
+            h,
+            &mut ChaCha8Rng::seed_from_u64(77),
+            0.85,
+            1.0,
+            1.0,
+        );
+        assert_eq!(pl, 0);
+        assert_eq!(light, light_orig);
     }
 }

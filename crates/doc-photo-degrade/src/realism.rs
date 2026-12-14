@@ -20,11 +20,54 @@
 use crate::banks::{PaperWeaveProfile, TAG_CHROMA};
 use crate::geometry::QuadSdf2D;
 use crate::masks::artifact_bits;
-use crate::paper::{PaperStock, PulpInclusionConfig};
+use crate::paper::{PaperStock, PulpInclusionConfig, StationeryStock};
 use crate::reproject::ReprojectContext;
 use crate::DegradeParams;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+
+/// Optical / sensor Modulation Transfer Function (MTF) profile distinguishing
+/// smartphone cameras from flatbed archival scanners and library overhead cradles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScannerMtfProfile {
+    /// Default handheld smartphone optics (uniform or oblique tilt-shift blur + optional micro-shake).
+    #[default]
+    PhoneOptics,
+    /// Archival flatbed scanner optics: sharp uniform Gaussian PSF (`0.22..0.36`),
+    /// subtle CCD edge-acutance USM (`0.14..0.22`, zero HDR shadow boost),
+    /// subtle horizontal CCD scanline/laid-wire tooth, zero tilt-shift / micro-shake.
+    FlatbedArchivalSharp,
+    /// Library overhead book-cradle scanner: mild uniform PSF (`0.42..0.64`),
+    /// zero tilt-shift / handheld micro-shake, mild overhead lighting.
+    LibraryOverhead,
+    /// Soft smartphone optics (mildly wider PSF, handheld camera).
+    PhoneSoft,
+}
+
+impl ScannerMtfProfile {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::PhoneOptics => "phone-optics",
+            Self::FlatbedArchivalSharp => "flatbed-archival-sharp",
+            Self::LibraryOverhead => "library-overhead",
+            Self::PhoneSoft => "phone-soft",
+        }
+    }
+
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "phone-optics" | "phone_optics" | "phone" => Some(Self::PhoneOptics),
+            "flatbed-archival-sharp" | "flatbed_archival_sharp" | "flatbed" => {
+                Some(Self::FlatbedArchivalSharp)
+            }
+            "library-overhead" | "library_overhead" | "overhead" => Some(Self::LibraryOverhead),
+            "phone-soft" | "phone_soft" => Some(Self::PhoneSoft),
+            _ => None,
+        }
+    }
+}
 
 /// Per-effect toggles & paper-physics configs for Wave 2 + Wave 3 photorealism,
 /// calibrated per [`crate::DocumentProfile`].
@@ -136,11 +179,26 @@ pub struct RealismConfig {
     /// Optional minimum base JPEG quality (`None` = legacy `[30, 95]` formula; `Some(75)` remaps base quality into `[75, 95]`).
     pub min_base_jpeg_quality: Option<u8>,
     /// Flat scanner/photocopy geometry mode: disables 3D perspective warp, glare,
-    /// and vignette, and clamps rotation to `±1.5°`.
+    /// vignette, tilt-shift blur, and handheld micro-shake, and clamps rotation to `±1.5°`.
     pub flat_geometry: bool,
     /// Force Stage-2 page bend into edge-gutter spine mode (`bend_spine_cx` biased
     /// toward left `0.0..0.14w` or right `0.86..1.0w` binding edge).
     pub force_edge_gutter_spine: bool,
+    /// Optical / sensor MTF profile (`PhoneOptics`, `FlatbedArchivalSharp`, `LibraryOverhead`, `PhoneSoft`).
+    pub mtf_profile: ScannerMtfProfile,
+    /// Probability of applying luma-gated (`luma < 0.42`) warm-rust iron-gall corrosion
+    /// halos and sparse micro-pinholes near dense dark ink (`0.0` default on modern profiles).
+    pub iron_gall_prob: f32,
+    /// Explicit 20c-21c pre-printed stationery stock overlay (`StationeryStock::None` default).
+    pub stationery_stock: StationeryStock,
+    /// Probabilistic 20c-21c stationery stock overlay when `stationery_stock == None` (`0.0` default).
+    pub stationery_prob: f32,
+    /// Skip paper yellowing, foxing, grain, weave, BRDF, and archival paper aging
+    /// (used by `CameraOnly` / `real-scan-phone-photo` to avoid double-aging already-aged scans).
+    pub skip_paper_aging: bool,
+    /// Skip ink fading, dropout, bleed-through, micro-texture, porous spread, and iron-gall corrosion
+    /// (used by `CameraOnly` / `real-scan-phone-photo`).
+    pub skip_ink_degrade: bool,
 }
 
 impl Default for RealismConfig {
@@ -202,10 +260,16 @@ impl RealismConfig {
             min_base_jpeg_quality: None,
             flat_geometry: false,
             force_edge_gutter_spine: false,
+            mtf_profile: ScannerMtfProfile::PhoneOptics,
+            iron_gall_prob: 0.0,
+            stationery_stock: StationeryStock::None,
+            stationery_prob: 0.0,
+            skip_paper_aging: false,
+            skip_ink_degrade: false,
         }
     }
 
-    /// Flatbed scanner / photocopy mode (camera/desk/crumple/optics disabled).
+    /// Flatbed scanner / photocopy mode (camera/desk/crumple/optics disabled, flat geometry enforced).
     pub const fn flat_scanner() -> Self {
         Self {
             enable_awb: false,
@@ -255,8 +319,14 @@ impl RealismConfig {
             pencil_prob_cap: None,
             highlighter_prob_cap: None,
             min_base_jpeg_quality: None,
-            flat_geometry: false,
+            flat_geometry: true,
             force_edge_gutter_spine: false,
+            mtf_profile: ScannerMtfProfile::FlatbedArchivalSharp,
+            iron_gall_prob: 0.0,
+            stationery_stock: StationeryStock::None,
+            stationery_prob: 0.0,
+            skip_paper_aging: false,
+            skip_ink_degrade: false,
         }
     }
 
@@ -314,6 +384,12 @@ impl RealismConfig {
             min_base_jpeg_quality: None,
             flat_geometry: false,
             force_edge_gutter_spine: false,
+            mtf_profile: ScannerMtfProfile::PhoneOptics,
+            iron_gall_prob: 0.0,
+            stationery_stock: StationeryStock::None,
+            stationery_prob: 0.0,
+            skip_paper_aging: false,
+            skip_ink_degrade: false,
         }
     }
 
@@ -993,6 +1069,7 @@ pub(crate) fn apply_micro_relief_shading(
 // Edge-Aware Smartphone HDR Unsharp-Mask (USM) + Shadow-Recovery Lift
 // ===========================================================================
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_usm_hdr(
     buf: &mut [f32],
     w: u32,
@@ -1000,15 +1077,31 @@ pub(crate) fn apply_usm_hdr(
     rng: &mut ChaCha8Rng,
     strength: f32,
     enabled: bool,
+    mtf_profile: ScannerMtfProfile,
+    file_seed: u64,
 ) -> (f32, f32) {
+    let is_flatbed_sharp = matches!(mtf_profile, ScannerMtfProfile::FlatbedArchivalSharp);
     if !enabled || strength <= 0.05 || w < 8 || h < 8 {
         return (0.0, 0.0);
     }
-    let usm_strength = strength * rng.gen_range(0.28..0.65);
-    let hdr_shadow_boost = strength * rng.gen_range(0.25..0.55);
-    let coring_thresh = rng.gen_range(4.0..9.0);
+    let (usm_strength, hdr_shadow_boost, coring_thresh) = if is_flatbed_sharp {
+        // Archival flatbed CCD edge-acutance USM (0.14..0.22) with ZERO smartphone HDR shadow boost.
+        (rng.gen_range(0.14..0.22), 0.0, rng.gen_range(2.5..5.0))
+    } else {
+        (
+            strength * rng.gen_range(0.28..0.65),
+            strength * rng.gen_range(0.25..0.55),
+            rng.gen_range(4.0..9.0),
+        )
+    };
     let inv_ramp = 1.0 / (coring_thresh * 0.75 + 1.0);
-    let rad: usize = if w.max(h) >= 900 { 2 } else { 1 };
+    let rad: usize = if is_flatbed_sharp {
+        1
+    } else if w.max(h) >= 900 {
+        2
+    } else {
+        1
+    };
     let (wu, hu) = (w as usize, h as usize);
     let n = wu * hu;
 
@@ -1084,6 +1177,25 @@ pub(crate) fn apply_usm_hdr(
             buf[p + 2] = (buf[p + 2] + delta).clamp(0.0, 255.0);
         }
     }
+
+    // Subtle horizontal CCD scanline / laid-wire tooth on FlatbedArchivalSharp.
+    if is_flatbed_sharp {
+        let mut scan_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x4343_4453_4341_4E4C);
+        let phase = scan_rng.gen_range(0.0..std::f32::consts::TAU);
+        let wire_amp = scan_rng.gen_range(0.45..1.10);
+        for y in 0..hu {
+            let row_jitter = (scan_rng.gen::<f32>() - 0.5) * 1.1;
+            let laid_tooth = ((y as f32) * 1.2566 + phase).sin() * wire_amp;
+            let line_delta = row_jitter + laid_tooth;
+            let row = &mut buf[y * wu * 3..(y + 1) * wu * 3];
+            for px in row.as_chunks_mut::<3>().0.iter_mut() {
+                px[0] = (px[0] + line_delta).clamp(0.0, 255.0);
+                px[1] = (px[1] + line_delta).clamp(0.0, 255.0);
+                px[2] = (px[2] + line_delta).clamp(0.0, 255.0);
+            }
+        }
+    }
+
     (usm_strength, hdr_shadow_boost)
 }
 
@@ -2092,8 +2204,8 @@ mod tests {
         assert_eq!(a, b);
         assert!(ca.crumple_strength > 0.0 && a != base);
 
-        let (ua, ha) = apply_usm_hdr(&mut a, w, h, &mut ra, 0.7, true);
-        let (ub, hb) = apply_usm_hdr(&mut b, w, h, &mut rb, 0.7, true);
+        let (ua, ha) = apply_usm_hdr(&mut a, w, h, &mut ra, 0.7, true, ScannerMtfProfile::PhoneOptics, 42);
+        let (ub, hb) = apply_usm_hdr(&mut b, w, h, &mut rb, 0.7, true, ScannerMtfProfile::PhoneOptics, 42);
         assert_eq!((ua, ha), (ub, hb));
         assert_eq!(a, b);
         assert!(ua > 0.0 && ha > 0.0);

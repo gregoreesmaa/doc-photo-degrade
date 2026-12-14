@@ -30,6 +30,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::banks::PaperWeaveProfile;
 use crate::geometry::CornerDetachConfig;
 use crate::paper::{PaperStock, PulpInclusionConfig};
+use crate::realism::ScannerMtfProfile;
 use crate::{
     BackendPreference, DegradeConfig, DegradeResult, MaskRequest, Preset, RealismConfig,
     StageToggles,
@@ -111,6 +112,18 @@ pub enum DocumentProfile {
     BookGutterBend,
     /// Sheet music capture tuned to preserve fine notation topology.
     SheetMusic,
+    /// Archival flatbed scanner capture: sharp uniform Gaussian PSF (`0.22..0.36`),
+    /// subtle CCD edge-acutance USM (`0.14..0.22`, zero HDR shadow boost),
+    /// subtle horizontal CCD scanline/laid-wire tooth, archival paper scale,
+    /// flat geometry, zero tilt-shift / handheld micro-shake / perspective / glare.
+    ArchivalFlatbedScan,
+    /// Library overhead book-cradle scanner: mild book-cradle gutter bend,
+    /// uniform PSF (`0.42..0.64`), mild overhead lighting, zero handheld micro-shake.
+    LibraryOverhead,
+    /// Camera-only phone-photo capture for already-aged real archival scans:
+    /// skips paper yellowing, foxing, grain, and ink fade/bleed to avoid double-aging
+    /// while applying full smartphone geometry, lighting, optics, and JPEG compression.
+    CameraOnly,
 }
 
 impl DocumentProfile {
@@ -123,6 +136,9 @@ impl DocumentProfile {
         DocumentProfile::PhotocopyXerox,
         DocumentProfile::BookGutterBend,
         DocumentProfile::SheetMusic,
+        DocumentProfile::ArchivalFlatbedScan,
+        DocumentProfile::LibraryOverhead,
+        DocumentProfile::CameraOnly,
     ];
 
     /// Parse a profile from its canonical name (or common alias), case-insensitively.
@@ -150,6 +166,24 @@ impl DocumentProfile {
             "sheet-music" | "sheet_music" | "sheetmusic" | "music" => {
                 Some(DocumentProfile::SheetMusic)
             }
+            "archival-flatbed-scan"
+            | "archival_flatbed_scan"
+            | "archivalflatbedscan"
+            | "archival-flatbed"
+            | "archival_flatbed"
+            | "flatbed-archival" => Some(DocumentProfile::ArchivalFlatbedScan),
+            "library-overhead"
+            | "library_overhead"
+            | "libraryoverhead"
+            | "overhead-scan"
+            | "overhead_scan"
+            | "overhead" => Some(DocumentProfile::LibraryOverhead),
+            "camera-only"
+            | "camera_only"
+            | "cameraonly"
+            | "real-scan-phone-photo"
+            | "real_scan_phone_photo"
+            | "realscanphonephoto" => Some(DocumentProfile::CameraOnly),
             _ => None,
         }
     }
@@ -164,6 +198,9 @@ impl DocumentProfile {
             DocumentProfile::PhotocopyXerox => "photocopy-xerox",
             DocumentProfile::BookGutterBend => "book-gutter-bend",
             DocumentProfile::SheetMusic => "sheet-music",
+            DocumentProfile::ArchivalFlatbedScan => "archival-flatbed-scan",
+            DocumentProfile::LibraryOverhead => "library-overhead",
+            DocumentProfile::CameraOnly => "camera-only",
         }
     }
 
@@ -203,6 +240,7 @@ impl DocumentProfile {
                     paper_stock: PaperStock::UncoatedRag,
                     allow_ink_spread: true,
                     archival_paper_scale: 1.0,
+                    iron_gall_prob: 0.45,
                     enable_plate_mark: true,
                     ..RealismConfig::phone()
                 };
@@ -317,6 +355,104 @@ impl DocumentProfile {
                     enable_plate_mark: true,
                     enable_stand_ledge: true,
                     spiral_prob: crate::capture::DEFAULT_SHEET_MUSIC_SPIRAL_PROB,
+                    ..RealismConfig::phone()
+                };
+                cfg.corner_detach = CornerDetachConfig::phone();
+            }
+            DocumentProfile::ArchivalFlatbedScan => {
+                cfg.strength = 0.55;
+                cfg.scale_min = 0.80;
+                cfg.jpeg_quality = None;
+                cfg.toggles = StageToggles {
+                    skip_grain: false,
+                    skip_bend: true,
+                    skip_chromatic: true,
+                    skip_noise: false,
+                    coarsen_ink: false,
+                    coarsen_aging: false,
+                    fast_banks,
+                };
+                cfg.realism = RealismConfig {
+                    enable_usm: true,
+                    enable_scanner_bar: true,
+                    flat_geometry: true,
+                    mtf_profile: ScannerMtfProfile::FlatbedArchivalSharp,
+                    paper_weave: PaperWeaveProfile::archival(),
+                    pulp_inclusions: PulpInclusionConfig::archival(),
+                    paper_stock: PaperStock::UncoatedRag,
+                    allow_ink_spread: true,
+                    archival_paper_scale: 0.85,
+                    iron_gall_prob: 0.35,
+                    min_base_jpeg_quality: Some(80),
+                    ..RealismConfig::flat_scanner()
+                };
+                cfg.corner_detach = CornerDetachConfig::disabled();
+            }
+            DocumentProfile::LibraryOverhead => {
+                cfg.strength = 0.50;
+                cfg.scale_min = 0.75;
+                cfg.jpeg_quality = None;
+                cfg.toggles = StageToggles {
+                    skip_grain: false,
+                    skip_bend: false,
+                    skip_chromatic: true,
+                    skip_noise: false,
+                    coarsen_ink: false,
+                    coarsen_aging: false,
+                    fast_banks,
+                };
+                cfg.realism = RealismConfig {
+                    enable_awb: false,
+                    enable_usm: false,
+                    enable_sheen: false,
+                    enable_phone_shadow: false,
+                    enable_radial_optics: false,
+                    enable_specular_bloom: false,
+                    enable_tone_curve: false,
+                    enable_double_jpeg: false,
+                    enable_edge_occluder: false,
+                    enable_stand_ledge: false,
+                    flat_geometry: false,
+                    force_edge_gutter_spine: true,
+                    max_rotation_deg: 2.5,
+                    mtf_profile: ScannerMtfProfile::LibraryOverhead,
+                    paper_weave: PaperWeaveProfile::archival(),
+                    pulp_inclusions: PulpInclusionConfig::archival(),
+                    paper_stock: PaperStock::UncoatedRag,
+                    allow_ink_spread: true,
+                    archival_paper_scale: 0.70,
+                    iron_gall_prob: 0.25,
+                    sticky_prob: 0.0,
+                    ..RealismConfig::phone()
+                };
+                cfg.corner_detach = CornerDetachConfig::disabled();
+            }
+            DocumentProfile::CameraOnly => {
+                cfg.strength = 0.45;
+                cfg.scale_min = 0.65;
+                cfg.jpeg_quality = None;
+                cfg.toggles = StageToggles {
+                    skip_grain: true,
+                    skip_bend: false,
+                    skip_chromatic: false,
+                    skip_noise: false,
+                    coarsen_ink: true,
+                    coarsen_aging: true,
+                    fast_banks,
+                };
+                cfg.realism = RealismConfig {
+                    paper_weave: PaperWeaveProfile::smooth(),
+                    pulp_inclusions: PulpInclusionConfig::disabled(),
+                    paper_stock: PaperStock::None,
+                    allow_ink_spread: false,
+                    archival_paper_scale: 0.0,
+                    iron_gall_prob: 0.0,
+                    enable_ink_micro_tex: false,
+                    enable_cockle_relief: false,
+                    enable_tooth_bump: false,
+                    enable_plate_mark: false,
+                    skip_paper_aging: true,
+                    skip_ink_degrade: true,
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -1547,5 +1683,119 @@ mod tests {
             assert_eq!(res.params.preset, "reduced");
             assert_eq!(res.params.noise_sigma, 0.0);
         }
+    }
+
+    #[test]
+    fn scanner_mtf_profiles_archival_flatbed_library_overhead_office_scan_and_camera_only() {
+        assert_eq!(
+            DocumentProfile::from_str_name("archival-flatbed-scan"),
+            Some(DocumentProfile::ArchivalFlatbedScan)
+        );
+        assert_eq!(
+            DocumentProfile::from_str_name("library-overhead"),
+            Some(DocumentProfile::LibraryOverhead)
+        );
+        assert_eq!(
+            DocumentProfile::from_str_name("camera-only"),
+            Some(DocumentProfile::CameraOnly)
+        );
+        assert_eq!(
+            DocumentProfile::from_str_name("real-scan-phone-photo"),
+            Some(DocumentProfile::CameraOnly)
+        );
+
+        let img = sample_doc(128, 128);
+
+        // 1. ArchivalFlatbedScan: flat geometry, sharp Gaussian PSF 0.22..0.36, CCD USM 0.14..0.22,
+        // zero HDR shadow boost, zero tilt-shift / micro-shake / perspective / glare.
+        let flatbed = Degrader::builder()
+            .profile(DocumentProfile::ArchivalFlatbedScan)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        for seed in 0..8u64 {
+            let a = flatbed.degrade_image(&img, seed).unwrap();
+            let b = flatbed.degrade_image(&img, seed).unwrap();
+            assert_eq!(a.image.as_raw(), b.image.as_raw(), "ArchivalFlatbedScan must be deterministic");
+            let p = &a.params;
+            assert_eq!(p.mtf_profile, "flatbed-archival-sharp");
+            assert_eq!(p.focus_mode, "uniform");
+            assert_eq!(p.tilt_sigma, 0.0);
+            assert_eq!(p.micro_shake_len_px, 0.0);
+            assert_eq!(p.perspective_max_frac, 0.0);
+            assert_eq!(p.glare_alpha, 0.0);
+            assert_eq!(p.vignette_strength, 0.0);
+            assert!(
+                (0.22..=0.36).contains(&p.blur_sigma),
+                "seed {seed}: flatbed blur_sigma {} out of [0.22, 0.36]",
+                p.blur_sigma
+            );
+            assert!(
+                (0.14..=0.22).contains(&p.usm_strength),
+                "seed {seed}: flatbed usm_strength {} out of [0.14, 0.22]",
+                p.usm_strength
+            );
+            assert_eq!(p.hdr_shadow_boost, 0.0);
+        }
+
+        // 2. LibraryOverhead: PSF 0.42..0.64, mild book-cradle gutter, zero tilt-shift / micro-shake / glare.
+        let overhead = Degrader::builder()
+            .profile(DocumentProfile::LibraryOverhead)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        for seed in 0..8u64 {
+            let a = overhead.degrade_image(&img, seed).unwrap();
+            let b = overhead.degrade_image(&img, seed).unwrap();
+            assert_eq!(a.image.as_raw(), b.image.as_raw(), "LibraryOverhead must be deterministic");
+            let p = &a.params;
+            assert_eq!(p.mtf_profile, "library-overhead");
+            assert_eq!(p.focus_mode, "uniform");
+            assert_eq!(p.tilt_sigma, 0.0);
+            assert_eq!(p.micro_shake_len_px, 0.0);
+            assert_eq!(p.glare_alpha, 0.0);
+            assert_eq!(p.curl_side, "spine");
+            assert!(
+                (0.42..=0.64).contains(&p.blur_sigma),
+                "seed {seed}: overhead blur_sigma {} out of [0.42, 0.64]",
+                p.blur_sigma
+            );
+        }
+
+        // 3. OfficeScan: respects flat_geometry=true, zero tilt-shift / micro-shake / perspective / glare.
+        let office = Degrader::builder()
+            .profile(DocumentProfile::OfficeScan)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        for seed in 0..8u64 {
+            let res = office.degrade_image(&img, seed).unwrap();
+            let p = &res.params;
+            assert_eq!(p.focus_mode, "uniform");
+            assert_eq!(p.tilt_sigma, 0.0);
+            assert_eq!(p.micro_shake_len_px, 0.0);
+            assert_eq!(p.perspective_max_frac, 0.0);
+            assert_eq!(p.glare_alpha, 0.0);
+        }
+
+        // 4. CameraOnly (real-scan-phone-photo): skips paper aging and ink degradation (no double-aging).
+        let cam_only = Degrader::builder()
+            .profile(DocumentProfile::CameraOnly)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        let res = cam_only.degrade_image(&img, 42).unwrap();
+        let p = &res.params;
+        assert_eq!(p.capture_profile, "camera-only");
+        assert!(!p.paper.enabled);
+        assert!(!p.ink.enabled);
+        assert_eq!(p.paper_stock, "none");
+        assert_eq!(p.edge_oxidation_strength, 0.0);
+        assert_eq!(p.iron_gall_strength, 0.0);
+        assert!(p.noise_sigma > 0.0 || p.shadow_strength > 0.0);
     }
 }

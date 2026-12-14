@@ -69,8 +69,10 @@ pub use geometry::{
 pub use gpu_backend::Gpu;
 pub use ink::InkParams;
 pub use masks::{artifact_bits, DegradeMasks, MaskFormat, MaskRequest};
-pub use paper::{PaperParams, PaperStock, PulpInclusionConfig, SurfaceBrdfParams};
-pub use realism::RealismConfig;
+pub use paper::{
+    PaperParams, PaperStock, PulpInclusionConfig, StationeryStock, SurfaceBrdfParams,
+};
+pub use realism::{RealismConfig, ScannerMtfProfile};
 pub use reproject::{
     bend_backward, bend_forward_exact, transform_bbox, transform_bbox_exact, transform_point_exact,
     transform_point_linear, transform_polygon, transform_polygon_exact, unproject_point_exact,
@@ -328,6 +330,8 @@ impl DegradeConfig {
             ),
             ("sticky_prob", self.realism.sticky_prob),
             ("spiral_prob", self.realism.spiral_prob),
+            ("iron_gall_prob", self.realism.iron_gall_prob),
+            ("stationery_prob", self.realism.stationery_prob),
         ] {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
@@ -753,6 +757,20 @@ pub struct DegradeParams {
     /// `"spiral_top"`, `"comb"`, `"book_gutter"`).
     #[serde(default)]
     pub binding_mode: String,
+    /// Active optical / scanner MTF profile (e.g. `"phone-optics"`,
+    /// `"flatbed-archival-sharp"`, `"library-overhead"`, `"phone-soft"`).
+    #[serde(default)]
+    pub mtf_profile: String,
+    /// Luma-gated iron-gall corrosion halo strength (`0.0` = off).
+    #[serde(default)]
+    pub iron_gall_strength: f32,
+    /// Sparse acidic micro-pinholes punched near dense dark ink (`0` = off).
+    #[serde(default)]
+    pub iron_gall_pinholes: u32,
+    /// Applied 20c-21c pre-printed stationery stock (`"none"`, `"yellow_legal_pad"`,
+    /// `"graph_5mm"`, `"green_pad_grid"`, `"faint_gray_lined"`, `"ozalid_blue"`).
+    #[serde(default)]
+    pub stationery_stock: String,
 }
 
 /// Degrade an in-memory `RgbImage` on the CPU backend.
@@ -978,60 +996,103 @@ fn degrade_image_inner(
     tick!("paper-grain");
 
     // --- 1a.5. laid / wove / cold-press 256×256 seamless micro-weave bank ---
-    let weave_s = banks::apply_paper_weave(
-        &mut buf,
-        w,
-        h,
-        file_seed,
-        s,
-        rescale_k,
-        &cfg.realism.paper_weave,
-    );
+    let weave_s = if cfg.realism.skip_paper_aging {
+        banks::WeaveSample::default()
+    } else {
+        banks::apply_paper_weave(
+            &mut buf,
+            w,
+            h,
+            file_seed,
+            s,
+            rescale_k,
+            &cfg.realism.paper_weave,
+        )
+    };
 
     // --- 1b. paper aging (foxing, mottling, fibers, water damage) ---
-    let paper_p = paper::apply_with(
-        &mut buf,
-        w,
-        h,
-        &mut rng,
-        s,
-        toggles.coarsen_aging,
-        rescale_k,
-    );
+    let paper_p = if cfg.realism.skip_paper_aging {
+        paper::PaperParams::default()
+    } else {
+        paper::apply_with(
+            &mut buf,
+            w,
+            h,
+            &mut rng,
+            s,
+            toggles.coarsen_aging,
+            rescale_k,
+        )
+    };
 
     // --- 1b2. micro-surface paper BRDF base (albedo, Dmax, OBA, velvet, absorbance) ---
-    let brdf_p = paper::SurfaceBrdfParams::sample(
-        cfg.realism.paper_stock,
-        file_seed,
-        s,
-        cfg.realism.allow_ink_spread,
-    );
-    paper::apply_surface_brdf_base(&mut buf, w, h, file_seed, &brdf_p);
+    let brdf_p = if cfg.realism.skip_paper_aging {
+        paper::SurfaceBrdfParams::default()
+    } else {
+        let bp = paper::SurfaceBrdfParams::sample(
+            cfg.realism.paper_stock,
+            file_seed,
+            s,
+            cfg.realism.allow_ink_spread,
+        );
+        paper::apply_surface_brdf_base(&mut buf, w, h, file_seed, &bp);
+        bp
+    };
 
     // --- 1b3. Y-sorted curved cellulose fibers, recycled pulp flecks & lint ---
-    let pulp_out = paper::apply_pulp_inclusions(
-        &mut buf,
-        w,
-        h,
-        file_seed,
-        s,
-        rescale_k,
-        &cfg.realism.pulp_inclusions,
-    );
+    let pulp_out = if cfg.realism.skip_paper_aging {
+        paper::PulpInclusionOutcome::default()
+    } else {
+        paper::apply_pulp_inclusions(
+            &mut buf,
+            w,
+            h,
+            file_seed,
+            s,
+            rescale_k,
+            &cfg.realism.pulp_inclusions,
+        )
+    };
+
+    // --- 1b4. 20c-21c pre-printed stationery stock overlay (blended strictly under ink) ---
+    let stationery_applied = if cfg.realism.skip_paper_aging {
+        paper::StationeryStock::None
+    } else if cfg.realism.stationery_stock != paper::StationeryStock::None
+        || cfg.realism.stationery_prob > 0.0
+    {
+        let mut st_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x5354_4154_494F_4E45);
+        paper::apply_stationery_overlay(
+            &mut buf,
+            w,
+            h,
+            &mut st_rng,
+            s,
+            cfg.realism.stationery_stock,
+            cfg.realism.stationery_prob,
+            rescale_k,
+        )
+    } else {
+        paper::StationeryStock::None
+    };
 
     tick!("paper-aging");
 
     // --- 1c. ink & print degradation (fading, dropout, bleed-through) ---
-    let ink_p = ink::apply_with(&mut buf, w, h, &mut rng, s, toggles.coarsen_ink, rescale_k);
-
-    // --- 1c2. thermal receipt physics + ink micro-texture + porous ink spread ---
-    let (thermal_fade, thermal_tone, thermal_scratches) = if cfg.realism.enable_thermal_physics {
-        ink::apply_thermal_physics(&mut buf, w, h, &mut rng, s, rescale_k)
+    let ink_p = if cfg.realism.skip_ink_degrade {
+        ink::InkParams::default()
     } else {
-        (0.0, "none".to_string(), 0)
+        ink::apply_with(&mut buf, w, h, &mut rng, s, toggles.coarsen_ink, rescale_k)
     };
+
+    // --- 1c2. thermal receipt physics + ink micro-texture + porous ink spread + iron-gall ---
+    let (thermal_fade, thermal_tone, thermal_scratches) =
+        if !cfg.realism.skip_ink_degrade && cfg.realism.enable_thermal_physics {
+            ink::apply_thermal_physics(&mut buf, w, h, &mut rng, s, rescale_k)
+        } else {
+            (0.0, "none".to_string(), 0)
+        };
     let (ink_micro_grain_sigma, ink_edge_feather_amp, ink_halftone_amp) =
-        if cfg.realism.enable_ink_micro_tex && s > 0.05 {
+        if !cfg.realism.skip_ink_degrade && cfg.realism.enable_ink_micro_tex && s > 0.05 {
             let g_sig = s * if cfg.realism.xerox_heavy {
                 rng.gen_range(12.0..20.0)
             } else {
@@ -1052,21 +1113,40 @@ fn degrade_image_inner(
         } else {
             (0.0, 0.0, 0.0)
         };
-    if brdf_p.ink_spread > 0.01 {
+    if !cfg.realism.skip_ink_degrade && brdf_p.ink_spread > 0.01 {
         paper::apply_porous_ink_spread(&mut buf, w, h, brdf_p.ink_spread);
     }
+    let (iron_gall_strength, iron_gall_pinholes) =
+        if !cfg.realism.skip_ink_degrade && cfg.realism.iron_gall_prob > 0.0 {
+            let mut ig_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x4952_4F4E_4741_4C4C);
+            ink::apply_iron_gall_corrosion(
+                &mut buf,
+                w,
+                h,
+                &mut ig_rng,
+                s,
+                cfg.realism.iron_gall_prob,
+                rescale_k,
+            )
+        } else {
+            (0.0, 0)
+        };
 
     // --- 1d. archival chemical aging (edge oxidation LUT, ferric foxing, grease, watermark) ---
-    let archival_p = paper::apply_archival_paper(
-        &mut buf,
-        w,
-        h,
-        &mut rng,
-        s,
-        cfg.realism.archival_paper_scale,
-        toggles.coarsen_aging,
-        rescale_k,
-    );
+    let archival_p = if cfg.realism.skip_paper_aging {
+        paper::ArchivalPaperParams::default()
+    } else {
+        paper::apply_archival_paper(
+            &mut buf,
+            w,
+            h,
+            &mut rng,
+            s,
+            cfg.realism.archival_paper_scale,
+            toggles.coarsen_aging,
+            rescale_k,
+        )
+    };
 
     tick!("ink");
 
@@ -2088,25 +2168,25 @@ fn degrade_image_inner(
         }
     }
 
-    // Folded corner: shaded dog-ear + crease highlight, quiet corner only.
+    // Folded corner: realistic triangular dog-ear flap + underside albedo + diagonal cast shadow, quiet corner only.
     if rng.gen::<f32>() < s * 0.35 {
         let leg = (w.min(h) as f32 * rng.gen_range(0.04..0.10)) as u32;
+        let shadow_pad = ((leg as f32 * 0.16).round() as u32).clamp(3, 22);
+        let check_span = (leg + shadow_pad).min(w).min(h);
         let specs = [
-            ("tl", 0u32, 0u32, false, false),
-            ("tr", w.saturating_sub(leg), 0, true, false),
-            ("bl", 0, h.saturating_sub(leg), false, true),
+            ("tl", 0u32, 0u32),
+            ("tr", w.saturating_sub(check_span), 0),
+            ("bl", 0, h.saturating_sub(check_span)),
             (
                 "br",
-                w.saturating_sub(leg),
-                h.saturating_sub(leg),
-                true,
-                true,
+                w.saturating_sub(check_span),
+                h.saturating_sub(check_span),
             ),
         ];
         let mut best: Option<(&str, f32)> = None;
-        for (name, x0, y0, _, _) in &specs {
-            let gx1 = ((x0 + leg).min(w.saturating_sub(1))) / ink_cell;
-            let gy1 = ((y0 + leg).min(h.saturating_sub(1))) / ink_cell;
+        for (name, x0, y0) in &specs {
+            let gx1 = ((x0 + check_span).min(w.saturating_sub(1))) / ink_cell;
+            let gy1 = ((y0 + check_span).min(h.saturating_sub(1))) / ink_cell;
             let (mut sum, mut n) = (0.0f32, 0u32);
             for gy in (y0 / ink_cell)..=gy1 {
                 for gx in (x0 / ink_cell)..=gx1 {
@@ -2120,29 +2200,17 @@ fn degrade_image_inner(
             }
         }
         if let Some((name, avg)) = best {
-            if avg < 0.10 {
-                let (_, x0, y0, mx, my) = *specs.iter().find(|s| s.0 == name).unwrap();
-                for dy in 0..leg {
-                    for dx in 0..leg {
-                        let lx = if mx { leg - 1 - dx } else { dx };
-                        let ly = if my { leg - 1 - dy } else { dy };
-                        if lx + ly < leg {
-                            let pix = ((y0 + dy) as usize) * (w as usize) + ((x0 + dx) as usize);
-                            let i = pix * 3;
-                            buf[i] *= 0.82;
-                            buf[i + 1] *= 0.82;
-                            buf[i + 2] *= 0.82;
-                            if ((lx + ly) as f32 - leg as f32).abs() < 2.5 {
-                                buf[i] = buf[i] * 0.55 + 255.0 * 0.45;
-                                buf[i + 1] = buf[i + 1] * 0.55 + 255.0 * 0.45;
-                                buf[i + 2] = buf[i + 2] * 0.55 + 255.0 * 0.45;
-                            }
-                            if let Some(ref mut am) = art_mask {
-                                am[pix] |= artifact_bits::FOLD_CREASE;
-                            }
-                        }
-                    }
-                }
+            if avg < 0.08 {
+                wear::apply_dog_ear_corner(
+                    &mut buf,
+                    w,
+                    h,
+                    name,
+                    leg,
+                    desk_fill_rgb,
+                    art_mask.as_deref_mut(),
+                    artifact_bits::FOLD_CREASE,
+                );
                 fold_corner = name.to_string();
             }
         }
@@ -2328,7 +2396,16 @@ fn degrade_image_inner(
     tick!("lens");
 
     // --- 4. focus: uniform defocus or oblique tilt-shift band + Petzval field curvature + handheld micro-shake ---
-    let focus_mode: &str = if rng.gen::<f32>() < 0.5 {
+    // Flat-geometry scanners (`OfficeScan`, `PhotocopyXerox`, `ArchivalFlatbedScan`) and
+    // `LibraryOverhead` never run phone-camera tilt-shift blur or handheld micro-shake.
+    let is_scanner_mtf = cfg.realism.flat_geometry
+        || matches!(
+            cfg.realism.mtf_profile,
+            realism::ScannerMtfProfile::FlatbedArchivalSharp
+                | realism::ScannerMtfProfile::LibraryOverhead
+        );
+    let focus_roll: f32 = rng.gen();
+    let focus_mode: &str = if is_scanner_mtf || focus_roll < 0.5 {
         "uniform"
     } else {
         "tilt"
@@ -2338,10 +2415,36 @@ fn degrade_image_inner(
     let focus_h = rng.gen_range(0.10..0.35);
     // Arbitrary oblique angle theta in [0, 180) deg (diagonal/angled depth-of-field band).
     let focus_angle_deg: f32 = rng.gen_range(0.0..180.0);
-    let tilt_sigma = s * rng.gen_range(0.55..1.75) * rescale_k;
-    let blur_sigma = s * rng.gen_range(0.25..1.35) * rescale_k;
+    let raw_tilt_sigma = s * rng.gen_range(0.55..1.75) * rescale_k;
+    let raw_blur_sigma = s * rng.gen_range(0.25..1.35) * rescale_k;
+    let (tilt_sigma, blur_sigma) = match cfg.realism.mtf_profile {
+        realism::ScannerMtfProfile::FlatbedArchivalSharp => (
+            0.0,
+            if s > 0.05 {
+                rng.gen_range(0.22..0.36) * rescale_k
+            } else {
+                0.0
+            },
+        ),
+        realism::ScannerMtfProfile::LibraryOverhead => (
+            0.0,
+            if s > 0.05 {
+                rng.gen_range(0.42..0.64) * rescale_k
+            } else {
+                0.0
+            },
+        ),
+        realism::ScannerMtfProfile::PhoneSoft => {
+            let bs = s * rng.gen_range(0.65..1.85) * rescale_k;
+            (if is_scanner_mtf { 0.0 } else { raw_tilt_sigma }, bs)
+        }
+        realism::ScannerMtfProfile::PhoneOptics => (
+            if is_scanner_mtf { 0.0 } else { raw_tilt_sigma },
+            raw_blur_sigma,
+        ),
+    };
     let (micro_shake_angle_deg, micro_shake_len_px) =
-        if !cfg.realism.flat_geometry && s > 0.15 && rng.gen::<f32>() < 0.30 {
+        if !is_scanner_mtf && s > 0.15 && rng.gen::<f32>() < 0.30 {
             (
                 rng.gen_range(0.0..180.0f32),
                 (s * rng.gen_range(0.7..2.2) * rescale_k).clamp(0.5, 3.5),
@@ -2482,11 +2585,18 @@ fn degrade_image_inner(
     let glare_radius = wf.min(hf) * rng.gen_range(0.2..0.6);
     let mut glare_alpha = s * rng.gen_range(0.08..0.26);
     let shadow_angle_deg: f32 = rng.gen_range(0.0..360.0);
-    let shadow_strength = s * rng.gen_range(0.08..0.28);
+    let mut shadow_strength = s * rng.gen_range(0.08..0.28);
     let mut vignette_strength = s * rng.gen_range(0.03..0.15);
     if cfg.realism.flat_geometry {
         glare_alpha = 0.0;
         vignette_strength = 0.0;
+    } else if matches!(
+        cfg.realism.mtf_profile,
+        realism::ScannerMtfProfile::LibraryOverhead
+    ) {
+        glare_alpha = 0.0;
+        shadow_strength *= 0.45;
+        vignette_strength *= 0.50;
     }
     let awb_angle_deg: f32 = rng.gen_range(0.0..360.0);
     let awb_warm_cool_strength = if cfg.realism.enable_awb && s > 0.05 {
@@ -2685,9 +2795,17 @@ fn degrade_image_inner(
 
     tick!("capture");
 
-    // --- 5d. smartphone ISP edge-aware HDR unsharp-mask (USM) ---
-    let (usm_strength, hdr_shadow_boost) =
-        realism::apply_usm_hdr(&mut buf, w, h, &mut rng, s, cfg.realism.enable_usm);
+    // --- 5d. smartphone ISP edge-aware HDR USM / archival flatbed CCD edge-acutance USM ---
+    let (usm_strength, hdr_shadow_boost) = realism::apply_usm_hdr(
+        &mut buf,
+        w,
+        h,
+        &mut rng,
+        s,
+        cfg.realism.enable_usm,
+        cfg.realism.mtf_profile,
+        file_seed,
+    );
 
     tick!("usm");
 
@@ -3033,6 +3151,10 @@ fn degrade_image_inner(
         spiral_binding: SpiralBindingParams::default(),
         capture_profile: cfg.capture_profile.clone(),
         binding_mode: "none".to_string(),
+        mtf_profile: cfg.realism.mtf_profile.as_str().to_string(),
+        iron_gall_strength,
+        iron_gall_pinholes,
+        stationery_stock: stationery_applied.as_str().to_string(),
     };
 
     let occluder =
