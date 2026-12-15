@@ -484,6 +484,20 @@ pub enum ProfileMix {
     /// `low_jpeg_q_lt70_prob <= 0.06`, and enables margin-safe `spiral_binding`
     /// at `~12%` across portrait and landscape pages.
     VarianceV4,
+    /// `VARIANCE.md` v5 / v6.4 deterministic per-file capture profile mix sampling all
+    /// 6 clean-master profiles (never `CameraOnly`, which stays explicit via `--profile camera-only`):
+    /// - `44%` [`DocumentProfile::SheetMusic`]
+    /// - `14%` [`DocumentProfile::PhonePhoto`]
+    /// - `10%` [`DocumentProfile::PhotocopyXerox`]
+    /// - `10%` [`DocumentProfile::BookGutterBend`]
+    /// - `11%` [`DocumentProfile::ArchivalFlatbedScan`]
+    /// - `11%` [`DocumentProfile::LibraryOverhead`]
+    ///
+    /// Preserves all §4.3 caps (`pencil <= 0.12`, `highlighter <= 0.10`, `q < 70 <= 0.06`,
+    /// `spiral_left >= 0.15`) and activates bounded `G7` `Φ` ink physics, `G5` crossing-safe
+    /// stamps/pencil, `V6` thin wire-stand arms, `V10` viewer UI + diagonal geometric watermark,
+    /// and `V3` structured shadows + dual-CCT split lighting.
+    VarianceV5,
 }
 
 impl ProfileMix {
@@ -492,6 +506,7 @@ impl ProfileMix {
         match name.trim().to_ascii_lowercase().as_str() {
             "single" | "none" | "fixed" => Some(ProfileMix::Single),
             "variance_v4" | "variance-v4" | "variancev4" | "v4" => Some(ProfileMix::VarianceV4),
+            "variance_v5" | "variance-v5" | "variancev5" | "v5" => Some(ProfileMix::VarianceV5),
             _ => None,
         }
     }
@@ -501,6 +516,7 @@ impl ProfileMix {
         match self {
             ProfileMix::Single => "single",
             ProfileMix::VarianceV4 => "variance_v4",
+            ProfileMix::VarianceV5 => "variance_v5",
         }
     }
 
@@ -521,6 +537,23 @@ impl ProfileMix {
                     DocumentProfile::BookGutterBend
                 })
             }
+            ProfileMix::VarianceV5 => {
+                let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_PROFILE_MIX);
+                let r: f32 = rng.gen();
+                Some(if r < 0.44 {
+                    DocumentProfile::SheetMusic
+                } else if r < 0.58 {
+                    DocumentProfile::PhonePhoto
+                } else if r < 0.68 {
+                    DocumentProfile::PhotocopyXerox
+                } else if r < 0.78 {
+                    DocumentProfile::BookGutterBend
+                } else if r < 0.89 {
+                    DocumentProfile::ArchivalFlatbedScan
+                } else {
+                    DocumentProfile::LibraryOverhead
+                })
+            }
         }
     }
 
@@ -534,7 +567,7 @@ impl ProfileMix {
     ) -> Option<DocumentProfile> {
         let profile = self.sample_profile(file_seed)?;
         profile.apply_to_config(cfg);
-        if matches!(self, ProfileMix::VarianceV4) {
+        if matches!(self, ProfileMix::VarianceV4 | ProfileMix::VarianceV5) {
             cfg.realism.pencil_prob_cap = Some(0.12);
             cfg.realism.highlighter_prob_cap = Some(0.10);
             cfg.realism.min_base_jpeg_quality = Some(75);
@@ -545,20 +578,62 @@ impl ProfileMix {
             cfg.realism.mobile_scanner_prob = crate::variance_v3::TARGET_MOBILE_SCANNER;
             cfg.realism.archival_pdf_jbig2_prob = crate::variance_v3::TARGET_ARCHIVAL_PDF_JBIG2;
             cfg.realism.pwm_banding_prob = crate::variance_v3::TARGET_PWM_BANDING;
-            // Raise spiral binding to 22% on non-BookGutterBend profiles (0% on BookGutterBend
-            // so open-book gutter never collides with spiral coils; 65% left bias in capture.rs
-            // + 10% binding_sliver_stamp hits spiral_left >= 15%).
-            cfg.realism.spiral_prob = if matches!(profile, DocumentProfile::BookGutterBend) {
-                0.0
+            if matches!(self, ProfileMix::VarianceV4) {
+                // Raise spiral binding to 22% on non-BookGutterBend profiles (0% on BookGutterBend
+                // so open-book gutter never collides with spiral coils; 65% left bias in capture.rs
+                // + 10% binding_sliver_stamp hits spiral_left >= 15%).
+                cfg.realism.spiral_prob = if matches!(profile, DocumentProfile::BookGutterBend) {
+                    0.0
+                } else {
+                    0.22
+                };
+                // Decouple 12.5–26 deg oblique stand keystone (12%) from screen moiré (3%) and
+                // widen max page rotation to +/-15 deg on non-flat phone/stand-photo profiles.
+                if !cfg.realism.flat_geometry {
+                    cfg.realism.oblique_keystone_prob = 0.12;
+                    cfg.realism.screen_moire_prob = 0.03;
+                    cfg.realism.max_rotation_deg = 15.0;
+                }
             } else {
-                0.22
-            };
-            // Decouple 12.5–26 deg oblique stand keystone (12%) from screen moiré (3%) and
-            // widen max page rotation to +/-15 deg on non-flat phone/stand-photo profiles.
-            if !cfg.realism.flat_geometry {
-                cfg.realism.oblique_keystone_prob = 0.12;
-                cfg.realism.screen_moire_prob = 0.03;
-                cfg.realism.max_rotation_deg = 15.0;
+                // VarianceV5 (§4.2 / v6.4):
+                // 0% spiral on BookGutterBend & LibraryOverhead; 30% on the remaining 79% of pages
+                // (65% left bias + binding_sliver left hits => spiral_left >= 15%).
+                cfg.realism.spiral_prob = if matches!(
+                    profile,
+                    DocumentProfile::BookGutterBend | DocumentProfile::LibraryOverhead
+                ) {
+                    0.0
+                } else {
+                    0.30
+                };
+                cfg.realism.viewer_ui_chrome_prob = crate::variance_v3::TARGET_VIEWER_UI_CHROME;
+                cfg.realism.low_page_fill_prob = crate::variance_v3::TARGET_LOW_PAGE_FILL;
+                if !cfg.realism.flat_geometry
+                    && !matches!(profile, DocumentProfile::LibraryOverhead)
+                {
+                    cfg.realism.oblique_keystone_prob = 0.12;
+                    cfg.realism.screen_moire_prob = 0.03;
+                    cfg.realism.max_rotation_deg = 15.0;
+                    cfg.realism.structured_shadow_prob = 0.14;
+                    cfg.realism.dual_cct_split_prob = 0.15;
+                }
+                // G7 6-axis ink physics Φ (strictly bypassed whenever skip_ink_degrade == true).
+                cfg.realism.phi_ink = crate::ink::PhiInkConfig::variance_v5();
+                // G5 crossing-safe library stamps (30%) and staff-crossing pencil strokes (35%).
+                cfg.realism.stamp_graze_prob = 0.30;
+                cfg.realism.pencil_cross_staff_prob = 0.35;
+                // V6 thin crossing wire-stand arms on handheld/music-stand profiles.
+                cfg.realism.wire_stand_arms_prob = if matches!(
+                    profile,
+                    DocumentProfile::SheetMusic | DocumentProfile::PhonePhoto
+                ) {
+                    0.12
+                } else {
+                    0.0
+                };
+                // V10 enhanced viewer UI + purely geometric diagonal translucent watermark.
+                cfg.realism.viewer_ui_enhanced_v10 = true;
+                cfg.realism.diagonal_watermark_prob = 0.08;
             }
         }
         Some(profile)
@@ -1797,5 +1872,215 @@ mod tests {
         assert_eq!(p.edge_oxidation_strength, 0.0);
         assert_eq!(p.iron_gall_strength, 0.0);
         assert!(p.noise_sigma > 0.0 || p.shadow_strength > 0.0);
+        // P0 guard: CameraOnly must strictly bypass Φ ink physics (0 double-transfer).
+        assert_eq!(p.polarity, 1);
+        assert!(!p.m_bi);
+        assert!(!p.sdf_smin);
+        assert_eq!(p.chromatic_ink, "none");
+        assert_eq!(p.verso_mode, "none");
+        assert!(!p.phi_clean_anchor);
+    }
+
+    #[test]
+    fn profile_mix_variance_v5_samples_all_six_profiles_caps_and_phys_v7_fields() {
+        assert_eq!(
+            ProfileMix::from_str_name("variance_v5"),
+            Some(ProfileMix::VarianceV5)
+        );
+        assert_eq!(
+            ProfileMix::from_str_name("variance-v5"),
+            Some(ProfileMix::VarianceV5)
+        );
+        assert_eq!(ProfileMix::VarianceV5.as_str(), "variance_v5");
+
+        let degrader = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV5)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .expect("VarianceV5 builder must succeed");
+        assert_eq!(degrader.profile_mix(), ProfileMix::VarianceV5);
+
+        let portrait = sample_doc(128, 160);
+        let landscape = sample_doc(160, 128);
+
+        // 1. Determinism check.
+        let det_a = degrader.degrade_image(&portrait, 999).unwrap();
+        let det_b = degrader.degrade_image(&portrait, 999).unwrap();
+        assert_eq!(det_a.image.as_raw(), det_b.image.as_raw());
+        assert_eq!(det_a.params.capture_profile, det_b.params.capture_profile);
+        assert_eq!(det_a.params.binding_mode, det_b.params.binding_mode);
+        assert_eq!(det_a.params.polarity, det_b.params.polarity);
+        assert_eq!(det_a.params.chromatic_ink, det_b.params.chromatic_ink);
+        assert_eq!(det_a.params.verso_mode, det_b.params.verso_mode);
+
+        // 2. Distribution across N=240 seeds.
+        const N: usize = 240;
+        let mut profile_counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut pencil_hits = 0usize;
+        let mut pencil_cross_hits = 0usize;
+        let mut highlight_hits = 0usize;
+        let mut q_lt70_hits = 0usize;
+        let mut spiral_left_hits = 0usize;
+        let mut m_bi_hits = 0usize;
+        let mut smin_hits = 0usize;
+        let mut chromatic_hits = 0usize;
+        let mut cross_verso_hits = 0usize;
+        let mut anchor_hits = 0usize;
+        let mut wire_arm_hits = 0usize;
+        let mut watermark_hits = 0usize;
+        let mut struct_shadow_hits = 0usize;
+        let mut dual_cct_hits = 0usize;
+
+        for i in 0..N {
+            let seed = 50_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+            let page = if i % 4 == 0 { &landscape } else { &portrait };
+            let res = degrader.degrade_image(page, seed).unwrap();
+            let p = &res.params;
+
+            assert_ne!(
+                p.capture_profile, "camera-only",
+                "VarianceV5 must never sample CameraOnly"
+            );
+            *profile_counts.entry(p.capture_profile.clone()).or_insert(0) += 1;
+
+            if p.pencil_count > 0 {
+                pencil_hits += 1;
+            }
+            if p.pencil_crossing_count > 0 {
+                pencil_cross_hits += 1;
+            }
+            if p.highlight != "none" && !p.highlight.is_empty() {
+                highlight_hits += 1;
+            }
+            if p.jpeg_quality < 70 {
+                q_lt70_hits += 1;
+            }
+            if (p.spiral_binding.enabled && p.spiral_binding.edge == crate::capture::SPIRAL_EDGE_LEFT)
+                || p.spiral_binding_edge == "left"
+            {
+                spiral_left_hits += 1;
+            }
+            if p.m_bi {
+                m_bi_hits += 1;
+            }
+            if p.sdf_smin {
+                smin_hits += 1;
+            }
+            if p.chromatic_ink != "none" && !p.chromatic_ink.is_empty() {
+                chromatic_hits += 1;
+            }
+            if p.verso_mode == "cross_page_synthetic" {
+                cross_verso_hits += 1;
+            }
+            if p.phi_clean_anchor {
+                anchor_hits += 1;
+            }
+            if p.wire_stand_arms_count > 0 {
+                wire_arm_hits += 1;
+            }
+            if p.diagonal_watermark_alpha > 0.0 {
+                watermark_hits += 1;
+            }
+            if p.structured_shadow_kind != "none" && !p.structured_shadow_kind.is_empty() {
+                struct_shadow_hits += 1;
+            }
+            if p.dual_cct_kelvin != [0, 0] {
+                dual_cct_hits += 1;
+            }
+
+            if i < 8 {
+                let json = serde_json::to_string(p).expect("serialize DegradeParams");
+                for field in [
+                    "\"capture_profile\"",
+                    "\"binding_mode\"",
+                    "\"polarity\"",
+                    "\"m_bi\"",
+                    "\"sdf_smin\"",
+                    "\"chromatic_ink\"",
+                    "\"verso_mode\"",
+                    "\"phi_clean_anchor\"",
+                ] {
+                    assert!(json.contains(field), "missing JSON field {field}");
+                }
+                let back: crate::DegradeParams =
+                    serde_json::from_str(&json).expect("deserialize DegradeParams");
+                assert_eq!(back.polarity, p.polarity);
+                assert_eq!(back.chromatic_ink, p.chromatic_ink);
+                assert_eq!(back.verso_mode, p.verso_mode);
+            }
+        }
+
+        // All 6 clean-master profiles must be sampled.
+        for expected in [
+            "sheet-music",
+            "phone-photo",
+            "photocopy-xerox",
+            "book-gutter-bend",
+            "archival-flatbed-scan",
+            "library-overhead",
+        ] {
+            let cnt = *profile_counts.get(expected).unwrap_or(&0);
+            assert!(
+                cnt > 0,
+                "VarianceV5 missing clean-master profile `{expected}`; counts={profile_counts:?}"
+            );
+        }
+
+        let pencil_pct = pencil_hits as f64 / N as f64;
+        let highlight_pct = highlight_hits as f64 / N as f64;
+        let q_lt70_pct = q_lt70_hits as f64 / N as f64;
+        let spiral_left_pct = spiral_left_hits as f64 / N as f64;
+
+        assert!(pencil_pct <= 0.16, "pencil rate {pencil_pct:.3} exceeded cap");
+        assert!(highlight_pct <= 0.14, "highlighter rate {highlight_pct:.3} exceeded cap");
+        assert!(q_lt70_pct <= 0.10, "q<70 rate {q_lt70_pct:.3} exceeded cap");
+        assert!(
+            spiral_left_pct >= 0.14,
+            "spiral_left rate {spiral_left_pct:.3} below ~15% floor ({spiral_left_hits}/{N})"
+        );
+        assert!(
+            m_bi_hits > 0
+                && smin_hits > 0
+                && chromatic_hits > 0
+                && cross_verso_hits > 0
+                && anchor_hits > 0,
+            "expected all G7 Φ axes to fire: m_bi={m_bi_hits}, smin={smin_hits}, chrom={chromatic_hits}, cp_verso={cross_verso_hits}, anchor={anchor_hits}"
+        );
+        assert!(
+            pencil_cross_hits > 0
+                && wire_arm_hits > 0
+                && watermark_hits > 0
+                && struct_shadow_hits > 0
+                && dual_cct_hits > 0,
+            "expected G5/V6/V10/V3 features to fire: pencil_cross={pencil_cross_hits}, wire={wire_arm_hits}, wm={watermark_hits}, shadow={struct_shadow_hits}, cct={dual_cct_hits}"
+        );
+    }
+
+    #[test]
+    fn camera_only_explicit_profile_strictly_bypasses_phi_ink_even_when_enabled() {
+        let img = sample_doc(96, 96);
+        let mut cfg = DegradeConfig::default().with_seed(42).with_strength(0.7);
+        DocumentProfile::CameraOnly.apply_to_config(&mut cfg);
+        // Even if someone manually flips phi_ink.enabled = true on CameraOnly, skip_ink_degrade MUST bypass it!
+        cfg.realism.phi_ink = crate::ink::PhiInkConfig {
+            enabled: true,
+            m_bi_prob: 1.0,
+            sdf_smin_prob: 1.0,
+            chromatic_prob: 1.0,
+            invert_polarity_prob: 1.0,
+            cross_page_verso_prob: 1.0,
+            clean_anchor_prob: 0.0,
+        };
+        let res = crate::degrade_image(img, &cfg).unwrap();
+        let p = &res.params;
+        assert_eq!(p.capture_profile, "camera-only");
+        assert_eq!(p.polarity, 1);
+        assert!(!p.m_bi);
+        assert!(!p.sdf_smin);
+        assert_eq!(p.chromatic_ink, "none");
+        assert_eq!(p.verso_mode, "none");
+        assert!(!p.phi_clean_anchor);
     }
 }

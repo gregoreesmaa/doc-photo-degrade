@@ -29,9 +29,9 @@ struct Args {
     #[arg(long)]
     profile: Option<String>,
 
-    /// Per-file deterministic profile mix: `single` or `variance_v4`
-    /// (65% sheet-music, 15% phone-photo, 10% photocopy-xerox, 10% book-gutter-bend,
-    /// clamped pencil/highlighter/low-JPEG, ~12% margin-safe spiral binding).
+    /// Per-file deterministic profile mix: `single`, `variance_v4`, or `variance_v5`
+    /// (`variance_v5` samples all 6 clean-master profiles + bounded G7/G5/V6/V10/V3 physics;
+    /// keep `camera-only` explicit via `--profile camera-only` for already-aged real HW).
     #[arg(long, conflicts_with = "profile")]
     profile_mix: Option<String>,
 
@@ -212,7 +212,9 @@ fn run(args: &Args) -> Result<(), String> {
 
     let selected_profile_mix = if let Some(ref mix_name) = args.profile_mix {
         let m = ProfileMix::from_str_name(mix_name).ok_or_else(|| {
-            format!("--profile-mix must be one of [single, variance_v4], got `{mix_name}`")
+            format!(
+                "--profile-mix must be one of [single, variance_v4, variance_v5], got `{mix_name}`"
+            )
         })?;
         Some(m)
     } else {

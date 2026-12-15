@@ -199,6 +199,24 @@ pub struct RealismConfig {
     /// Skip ink fading, dropout, bleed-through, micro-texture, porous spread, and iron-gall corrosion
     /// (used by `CameraOnly` / `real-scan-phone-photo`).
     pub skip_ink_degrade: bool,
+
+    // --- Wave 5: VARIANCE.md v6.4 Adherence Upgrades (all default-off for bit-exact back-compat) ---
+    /// `G7` 6-axis ink physics `Φ` config (default disabled; strictly bypassed when `skip_ink_degrade == true`).
+    pub phi_ink: crate::ink::PhiInkConfig,
+    /// `G5` probability that a library stamp grazes staves/headers with `alpha ∈ [0.18, 0.32]` (`0.0` default; `0.30` in `VarianceV5`).
+    pub stamp_graze_prob: f32,
+    /// `G5` probability that a pencil stroke crosses staff zones while preserving residual ink contrast `>= 25%` (`0.0` default; `0.35` in `VarianceV5`).
+    pub pencil_cross_staff_prob: f32,
+    /// `V6` probability of drawing 1–2 thin metallic crossing music-stand wire arms `<= 0.35 sp` wide (`0.0` default).
+    pub wire_stand_arms_prob: f32,
+    /// `V10` enable enhanced digital viewer UI (`>= 30%` vertical playhead/measure-highlight bar + `>= 20%` dark-mode/sepia theme).
+    pub viewer_ui_enhanced_v10: bool,
+    /// `V10` probability of a purely geometric translucent diagonal watermark (`alpha <= 0.32`, residual contrast `>= 25%`, `0` OCR text).
+    pub diagonal_watermark_prob: f32,
+    /// `V3` probability of structured shadows (`venetian_blinds` / `stand_silhouette` / `dual_umbra`, `>= 10%` residual contrast).
+    pub structured_shadow_prob: f32,
+    /// `V3` probability of `2400K↔8000K` dual-CCT spatial lighting split (`0.0` default).
+    pub dual_cct_split_prob: f32,
 }
 
 impl Default for RealismConfig {
@@ -266,6 +284,14 @@ impl RealismConfig {
             stationery_prob: 0.0,
             skip_paper_aging: false,
             skip_ink_degrade: false,
+            phi_ink: crate::ink::PhiInkConfig::disabled(),
+            stamp_graze_prob: 0.0,
+            pencil_cross_staff_prob: 0.0,
+            wire_stand_arms_prob: 0.0,
+            viewer_ui_enhanced_v10: false,
+            diagonal_watermark_prob: 0.0,
+            structured_shadow_prob: 0.0,
+            dual_cct_split_prob: 0.0,
         }
     }
 
@@ -327,6 +353,14 @@ impl RealismConfig {
             stationery_prob: 0.0,
             skip_paper_aging: false,
             skip_ink_degrade: false,
+            phi_ink: crate::ink::PhiInkConfig::disabled(),
+            stamp_graze_prob: 0.0,
+            pencil_cross_staff_prob: 0.0,
+            wire_stand_arms_prob: 0.0,
+            viewer_ui_enhanced_v10: false,
+            diagonal_watermark_prob: 0.0,
+            structured_shadow_prob: 0.0,
+            dual_cct_split_prob: 0.0,
         }
     }
 
@@ -390,6 +424,14 @@ impl RealismConfig {
             stationery_prob: 0.0,
             skip_paper_aging: false,
             skip_ink_degrade: false,
+            phi_ink: crate::ink::PhiInkConfig::disabled(),
+            stamp_graze_prob: 0.0,
+            pencil_cross_staff_prob: 0.0,
+            wire_stand_arms_prob: 0.0,
+            viewer_ui_enhanced_v10: false,
+            diagonal_watermark_prob: 0.0,
+            structured_shadow_prob: 0.0,
+            dual_cct_split_prob: 0.0,
         }
     }
 
@@ -2143,6 +2185,304 @@ pub(crate) fn stamp_realism_masks(
     }
 }
 
+// ===========================================================================
+// Wave 5: V6 Crossing Wire-Stand Arms, V3 Structured Shadows & Dual-CCT Split
+// ===========================================================================
+
+const TAG_WIRE_ARMS: u64 = 0x5636_5749_5245_4152;
+const TAG_STRUCTURED_SHADOW: u64 = 0x5636_5354_5253_4844;
+const TAG_DUAL_CCT: u64 = 0x5636_4455_414C_4343;
+
+/// `V6` — Render 1–2 thin metallic music-stand wire page-holder arms (`<= 0.35 sp` wide,
+/// `G3`-safe) extending inward from the page edges.
+/// Returns the number of wire arms rendered (`0`, `1`, or `2`).
+pub fn apply_crossing_wire_arms(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    strength: f32,
+    prob: f32,
+) -> u32 {
+    if prob <= 0.0 || strength <= 0.05 || w < 32 || h < 32 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return 0;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_WIRE_ARMS);
+    if rng.gen::<f32>() >= prob.clamp(0.0, 1.0) {
+        return 0;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    // Standard sheet-music staff space ~1.2% of page height; hard cap wire width <= 0.35 sp (G3-safe).
+    let sp = (hf * 0.012).clamp(4.0, 24.0);
+    let max_wire_w = (sp * 0.35).max(1.0);
+    let n_arms = rng.gen_range(1..=2u32);
+    let dark_wire = rng.gen_bool(0.45);
+    let metal_base = if dark_wire {
+        [36.0f32, 38.0, 42.0]
+    } else {
+        [156.0f32, 162.0, 170.0]
+    };
+
+    for arm_idx in 0..n_arms {
+        let half_w = (sp * rng.gen_range(0.09..0.17)).min(max_wire_w * 0.5).max(0.5);
+        // Anchor on bottom or left/right edge and extend inward diagonally across lower/side staves.
+        let from_bottom = arm_idx == 0 && rng.gen_bool(0.55);
+        let (x0, y0, x1, y1) = if from_bottom {
+            let side_left = if n_arms == 2 {
+                arm_idx == 0
+            } else {
+                rng.gen_bool(0.5)
+            };
+            let ax = if side_left {
+                wf * rng.gen_range(0.18..0.36)
+            } else {
+                wf * rng.gen_range(0.64..0.82)
+            };
+            let ay = hf - 1.0;
+            let len = hf * rng.gen_range(0.18..0.34);
+            let tilt = rng.gen_range(-0.22..0.22f32);
+            (ax, ay, (ax + len * tilt).clamp(0.0, wf - 1.0), (ay - len).max(0.0))
+        } else {
+            let left_side = if n_arms == 2 {
+                arm_idx == 0
+            } else {
+                rng.gen_bool(0.5)
+            };
+            let ax = if left_side { 0.0 } else { wf - 1.0 };
+            let ay = hf * rng.gen_range(0.45..0.86);
+            let len = wf * rng.gen_range(0.16..0.32);
+            let dx = if left_side { len } else { -len };
+            let dy = -len * rng.gen_range(0.10..0.35);
+            (ax, ay, (ax + dx).clamp(0.0, wf - 1.0), (ay + dy).clamp(0.0, hf - 1.0))
+        };
+
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len2 = (vx * vx + vy * vy).max(1.0);
+        let pad = (half_w + 3.0).ceil() as i32;
+        let min_x = (x0.min(x1).floor() as i32 - pad).max(0) as u32;
+        let max_x = (x0.max(x1).ceil() as i32 + pad).min(w as i32 - 1) as u32;
+        let min_y = (y0.min(y1).floor() as i32 - pad).max(0) as u32;
+        let max_y = (y0.max(y1).ceil() as i32 + pad).min(h as i32 - 1) as u32;
+
+        for y in min_y..=max_y {
+            let fy = y as f32;
+            for x in min_x..=max_x {
+                let fx = x as f32;
+                let t = (((fx - x0) * vx + (fy - y0) * vy) / len2).clamp(0.0, 1.0);
+                let px = x0 + vx * t;
+                let py = y0 + vy * t;
+                let d = (fx - px).hypot(fy - py);
+                let idx = ((y * w + x) * 3) as usize;
+                if d <= half_w + 0.6 {
+                    let aa = ((half_w + 0.6 - d) / 1.2).clamp(0.0, 1.0);
+                    let spec = 1.0 + 0.38 * (1.0 - (d / half_w.max(0.5)).clamp(0.0, 1.0));
+                    for c in 0..3 {
+                        let wire_c = (metal_base[c] * spec).clamp(0.0, 255.0);
+                        buf[idx + c] = (buf[idx + c] * (1.0 - aa) + wire_c * aa).clamp(0.0, 255.0);
+                    }
+                } else {
+                    // Subtle soft cast shadow offset by (+1.5, +1.5) px.
+                    let ds = ((fx - 1.5) - px).hypot((fy - 1.5) - py);
+                    if ds <= half_w + 1.4 {
+                        let sh = 1.0 - 0.24 * (1.0 - ds / (half_w + 1.4)).clamp(0.0, 1.0);
+                        for c in 0..3 {
+                            buf[idx + c] *= sh;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    n_arms
+}
+
+/// `V3` — Apply structured shadows (`venetian_blinds`, `stand_silhouette`, or `dual_umbra`),
+/// strictly preserving `>= 10%` residual ink contrast (shadow multiplier floored at `>= 0.22`).
+/// Returns `(kind, shadow_strength)`.
+pub fn apply_structured_shadow(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    strength: f32,
+    prob: f32,
+) -> (String, f32) {
+    if prob <= 0.0 || strength <= 0.05 || w < 16 || h < 16 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return ("none".to_string(), 0.0);
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_STRUCTURED_SHADOW);
+    if rng.gen::<f32>() >= prob.clamp(0.0, 1.0) {
+        return ("none".to_string(), 0.0);
+    }
+    let kinds = ["venetian_blinds", "stand_silhouette", "dual_umbra"];
+    let kind = kinds[rng.gen_range(0..kinds.len())];
+    // Cap max attenuation at 0.72 so multiplier m >= 0.28 >> 0.10 (guaranteed >= 10% residual contrast).
+    let sh_str = (rng.gen_range(0.28..0.68f32) * strength.clamp(0.45, 1.0)).clamp(0.15, 0.72);
+    let wf = w as f32;
+    let hf = h as f32;
+    let inv_wf = 1.0 / wf.max(1.0);
+    let inv_hf = 1.0 / hf.max(1.0);
+
+    match kind {
+        "venetian_blinds" => {
+            let cycles = rng.gen_range(5.0..13.0f32);
+            let ang = rng.gen_range(-28.0..28.0f32).to_radians();
+            let (ca, sa) = (ang.cos(), ang.sin());
+            let phase = rng.gen_range(0.0..std::f32::consts::TAU);
+            let duty = rng.gen_range(0.35..0.55f32);
+            for y in 0..h {
+                let vn = y as f32 * inv_hf;
+                let row = (y * w) as usize * 3;
+                for x in 0..w {
+                    let un = x as f32 * inv_wf;
+                    let proj = (un * sa + vn * ca) * cycles * std::f32::consts::TAU + phase;
+                    // Smooth square-like slat shadow with soft penumbra.
+                    let slat = (proj.sin() * 2.4 + (duty - 0.5) * 2.0).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                    let m = (1.0 - sh_str * slat).clamp(0.22, 1.0);
+                    let cool = 1.0 + 0.05 * sh_str * slat;
+                    let i = row + (x as usize) * 3;
+                    buf[i] = (buf[i] * m * (1.0 - 0.03 * sh_str * slat)).clamp(0.0, 255.0);
+                    buf[i + 1] = (buf[i + 1] * m).clamp(0.0, 255.0);
+                    buf[i + 2] = (buf[i + 2] * m * cool).clamp(0.0, 255.0);
+                }
+            }
+        }
+        "stand_silhouette" => {
+            let cx = rng.gen_range(0.20..0.80f32);
+            let cy = rng.gen_range(0.55..0.95f32);
+            let hw = rng.gen_range(0.18..0.38f32);
+            let hh = rng.gen_range(0.16..0.35f32);
+            let pen = rng.gen_range(0.03..0.08f32);
+            let tilt = rng.gen_range(-0.35..0.35f32);
+            let (ct, st) = (tilt.cos(), tilt.sin());
+            for y in 0..h {
+                let vn = y as f32 * inv_hf;
+                let row = (y * w) as usize * 3;
+                for x in 0..w {
+                    let un = x as f32 * inv_wf;
+                    let dx = un - cx;
+                    let dy = vn - cy;
+                    let lx = dx * ct + dy * st;
+                    let ly = -dx * st + dy * ct;
+                    // Tapered music-stand / lamp-arm silhouette SDF.
+                    let taper_hw = hw * (0.75 + 0.35 * ((ly / hh.max(0.05)) + 0.5).clamp(0.0, 1.0));
+                    let qx = lx.abs() - taper_hw;
+                    let qy = ly.abs() - hh;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0);
+                    let occ = 0.5 * (1.0 - (d / pen.max(1e-3)).clamp(-3.0, 3.0) / 3.0);
+                    let occ_s = occ * occ * (3.0 - 2.0 * occ);
+                    let m = (1.0 - sh_str * occ_s).clamp(0.22, 1.0);
+                    let i = row + (x as usize) * 3;
+                    buf[i] = (buf[i] * m * (1.0 - 0.03 * sh_str * occ_s)).clamp(0.0, 255.0);
+                    buf[i + 1] = (buf[i + 1] * m).clamp(0.0, 255.0);
+                    buf[i + 2] = (buf[i + 2] * m * (1.0 + 0.05 * sh_str * occ_s)).clamp(0.0, 255.0);
+                }
+            }
+        }
+        _ => {
+            // "dual_umbra": two offset directional light shadows creating distinct penumbra + darker umbra.
+            let ang1 = rng.gen_range(0.0..std::f32::consts::TAU);
+            let ang2 = ang1 + rng.gen_range(0.45..1.25f32);
+            let (dx1, dy1) = (ang1.cos(), ang1.sin());
+            let (dx2, dy2) = (ang2.cos(), ang2.sin());
+            let off1 = rng.gen_range(-0.18..0.22f32);
+            let off2 = rng.gen_range(-0.18..0.22f32);
+            let soft1 = rng.gen_range(0.04..0.12f32);
+            let soft2 = rng.gen_range(0.04..0.12f32);
+            for y in 0..h {
+                let vn = y as f32 * inv_hf - 0.5;
+                let row = (y * w) as usize * 3;
+                for x in 0..w {
+                    let un = x as f32 * inv_wf - 0.5;
+                    let s1 = ((un * dx1 + vn * dy1 - off1) / soft1).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                    let s2 = ((un * dx2 + vn * dy2 - off2) / soft2).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                    let occ = 0.5 * (s1 + s2);
+                    let m = (1.0 - sh_str * occ).clamp(0.22, 1.0);
+                    let i = row + (x as usize) * 3;
+                    buf[i] = (buf[i] * m * (1.0 - 0.02 * sh_str * occ)).clamp(0.0, 255.0);
+                    buf[i + 1] = (buf[i + 1] * m).clamp(0.0, 255.0);
+                    buf[i + 2] = (buf[i + 2] * m * (1.0 + 0.04 * sh_str * occ)).clamp(0.0, 255.0);
+                }
+            }
+        }
+    }
+
+    (kind.to_string(), sh_str)
+}
+
+/// Approximate luminance-normalized RGB gains for a Planckian color temperature `kelvin ∈ [2400, 8000]`.
+#[inline]
+fn kelvin_to_rgb_gains(kelvin: f32) -> [f32; 3] {
+    let t = (kelvin.clamp(2400.0, 8000.0)) / 100.0;
+    let r = if t <= 66.0 {
+        255.0
+    } else {
+        (329.698_73 * (t - 60.0).powf(-0.133_204_76)).clamp(0.0, 255.0)
+    };
+    let g = if t <= 66.0 {
+        (99.470_8 * t.ln() - 161.119_57).clamp(0.0, 255.0)
+    } else {
+        (288.122_16 * (t - 60.0).powf(-0.075_514_85)).clamp(0.0, 255.0)
+    };
+    let b = if t >= 66.0 {
+        255.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        (138.517_73 * (t - 10.0).ln() - 305.044_8).clamp(0.0, 255.0)
+    };
+    let lum = (0.299 * r + 0.587 * g + 0.114 * b).max(1.0);
+    [r / lum, g / lum, b / lum]
+}
+
+/// `V3` — Apply optional `2400K↔8000K` dual-CCT spatial lighting split (e.g., tungsten stand lamp
+/// on one side and cool daylight/fluorescent window on the opposite side).
+/// Returns `[k_warm, k_cool]` in Kelvin (`[0, 0]` when inactive).
+pub fn apply_dual_cct_split(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    strength: f32,
+    prob: f32,
+) -> [u32; 2] {
+    if prob <= 0.0 || strength <= 0.05 || w < 8 || h < 8 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return [0, 0];
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_DUAL_CCT);
+    if rng.gen::<f32>() >= prob.clamp(0.0, 1.0) {
+        return [0, 0];
+    }
+    let k_warm = rng.gen_range(2400..=3400u32);
+    let k_cool = rng.gen_range(6800..=8000u32);
+    let g_warm = kelvin_to_rgb_gains(k_warm as f32);
+    let g_cool = kelvin_to_rgb_gains(k_cool as f32);
+    let ang = rng.gen_range(0.0..std::f32::consts::TAU);
+    let (dx, dy) = (ang.cos(), ang.sin());
+    let blend = (0.32 + 0.36 * strength.clamp(0.0, 1.0)).clamp(0.25, 0.70);
+    let inv_wf = 1.0 / (w as f32).max(1.0);
+    let inv_hf = 1.0 / (h as f32).max(1.0);
+
+    for y in 0..h {
+        let vn = y as f32 * inv_hf - 0.5;
+        let row = (y * w) as usize * 3;
+        for x in 0..w {
+            let un = x as f32 * inv_wf - 0.5;
+            let t = ((un * dx + vn * dy) * 1.45 + 0.5).clamp(0.0, 1.0);
+            let st = t * t * (3.0 - 2.0 * t);
+            let i = row + (x as usize) * 3;
+            for c in 0..3 {
+                let g_raw = g_warm[c] * (1.0 - st) + g_cool[c] * st;
+                let g_eff = 1.0 + blend * (g_raw - 1.0);
+                buf[i + c] = (buf[i + c] * g_eff).clamp(0.0, 255.0);
+            }
+        }
+    }
+    [k_warm, k_cool]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2270,5 +2610,110 @@ mod tests {
             saw_phone_shadow,
             "expected at least one handheld phone shadow hit in 20 seeds"
         );
+    }
+
+    #[test]
+    fn crossing_wire_arms_is_thin_g3_safe_and_deterministic() {
+        let (w, h) = (200u32, 260u32);
+        let orig = vec![242.0f32; (w * h * 3) as usize];
+
+        // prob = 0.0 is a strict no-op.
+        let mut noop = orig.clone();
+        assert_eq!(apply_crossing_wire_arms(&mut noop, w, h, 42, 0.7, 0.0), 0);
+        assert_eq!(noop, orig);
+
+        // prob = 1.0 renders 1..=2 thin metallic arms deterministically without obliterating page.
+        let mut a = orig.clone();
+        let mut b = orig.clone();
+        let na = apply_crossing_wire_arms(&mut a, w, h, 17, 0.7, 1.0);
+        let nb = apply_crossing_wire_arms(&mut b, w, h, 17, 0.7, 1.0);
+        assert_eq!(na, nb);
+        assert!((1..=2).contains(&na));
+        assert_eq!(a, b);
+        assert_ne!(a, orig);
+
+        // Thin wire arms must modify only a small fraction (< 3%) of total page pixels (G3-safe).
+        let changed = a
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(orig.as_chunks::<3>().0.iter())
+            .filter(|(p, q)| (p[0] - q[0]).abs() > 1.0)
+            .count();
+        let frac = changed as f32 / (w * h) as f32;
+        assert!(
+            frac > 0.0005 && frac < 0.03,
+            "wire arms coverage {frac:.4} out of G3-safe thin bounds"
+        );
+    }
+
+    #[test]
+    fn structured_shadow_covers_all_three_kinds_and_preserves_contrast() {
+        let (w, h) = (96u32, 96u32);
+        let mut base = vec![240.0f32; (w * h * 3) as usize];
+        // Draw alternating dark ink stripes across the whole canvas.
+        for y in (8..88).step_by(8) {
+            for x in 8..88 {
+                let i = ((y * w + x) * 3) as usize;
+                base[i..i + 3].copy_from_slice(&[20.0, 20.0, 20.0]);
+            }
+        }
+        let orig_contrast = 240.0 - 20.0;
+        let mut kinds = std::collections::HashSet::new();
+        for seed in 0..32u64 {
+            let mut a = base.clone();
+            let mut b = base.clone();
+            let (ka, sa) = apply_structured_shadow(&mut a, w, h, seed, 0.9, 1.0);
+            let (kb, sb) = apply_structured_shadow(&mut b, w, h, seed, 0.9, 1.0);
+            assert_eq!(ka, kb);
+            assert_eq!(sa, sb);
+            assert_eq!(a, b);
+            assert!(sa > 0.0);
+            kinds.insert(ka);
+
+            // Check residual ink-vs-paper contrast everywhere is strictly >= 10% of original.
+            for y in (8..88).step_by(8) {
+                for x in (8..88).step_by(8) {
+                    let i_ink = ((y * w + x) * 3) as usize;
+                    let i_pap = (((y + 4) * w + x) * 3) as usize;
+                    let l_ink = 0.299 * a[i_ink] + 0.587 * a[i_ink + 1] + 0.114 * a[i_ink + 2];
+                    let l_pap = 0.299 * a[i_pap] + 0.587 * a[i_pap + 1] + 0.114 * a[i_pap + 2];
+                    assert!(
+                        (l_pap - l_ink) >= 0.10 * orig_contrast,
+                        "seed {seed}: residual contrast {:.1} < 10% floor at ({x},{y})",
+                        l_pap - l_ink
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            kinds.len(),
+            3,
+            "expected all 3 structured shadow kinds, got {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn dual_cct_split_is_deterministic_and_splits_warm_and_cool_sides() {
+        let (w, h) = (64u32, 64u32);
+        let base = vec![200.0f32; (w * h * 3) as usize];
+
+        let mut noop = base.clone();
+        assert_eq!(apply_dual_cct_split(&mut noop, w, h, 42, 0.7, 0.0), [0, 0]);
+        assert_eq!(noop, base);
+
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let ka = apply_dual_cct_split(&mut a, w, h, 29, 0.8, 1.0);
+        let kb = apply_dual_cct_split(&mut b, w, h, 29, 0.8, 1.0);
+        assert_eq!(ka, kb);
+        assert_eq!(a, b);
+        assert!((2400..=3400).contains(&ka[0]), "warm CCT out of range: {ka:?}");
+        assert!((6800..=8000).contains(&ka[1]), "cool CCT out of range: {ka:?}");
+
+        // Must exhibit both a warm region (R > B) and a cool region (B > R).
+        let has_warm = a.as_chunks::<3>().0.iter().any(|p| p[0] > p[2] + 5.0);
+        let has_cool = a.as_chunks::<3>().0.iter().any(|p| p[2] > p[0] + 2.0);
+        assert!(has_warm && has_cool, "expected both warm and cool sides in dual-CCT split");
     }
 }

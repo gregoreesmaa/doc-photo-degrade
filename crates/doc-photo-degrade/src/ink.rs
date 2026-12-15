@@ -2,11 +2,101 @@
 //! speckles, broken strokes, bleed-through ghost, toner patches, browning.
 //! Buffer: RGB interleaved `f32` 0..=255, row-major; all randomness from `rng`.
 
-use rand::Rng;
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 const PAPER: [f32; 3] = [244.0, 241.0, 235.0];
 const PAPER_LUM: f32 = 241.19;
+
+/// Isolated deterministic domain tag for `G7` 6-axis ink physics `Φ`.
+const TAG_PHI_INK: u64 = 0x5636_5048_4949_4E4B;
+
+/// `VARIANCE.md v6.4` `G7` hard probability caps & floors.
+pub const CAP_PHI_M_BI: f32 = 0.18;
+pub const CAP_PHI_CHROMATIC: f32 = 0.25;
+pub const CAP_PHI_INVERT_POLARITY: f32 = 0.035;
+pub const FLOOR_PHI_CROSS_PAGE_VERSO: f32 = 0.40;
+
+/// Configuration for `VARIANCE.md v6.4` `G7` 6-axis ink physics `Φ`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhiInkConfig {
+    pub enabled: bool,
+    /// Bimodal ink transfer (`M_bi`: thin-stroke drop + thick-stroke bloom), clamped `<= 0.18`.
+    pub m_bi_prob: f32,
+    /// SDF `smin` capillary pooling at stroke junctions.
+    pub sdf_smin_prob: f32,
+    /// Beer-Lambert chromatic ink (`methyl_violet_ditto`, `ozalid_blue`, `sepia`, `cobalt`), clamped `<= 0.25`.
+    pub chromatic_prob: f32,
+    /// Inverted polarity (`polarity = -1`, negative microfilm / dark-mode), clamped `<= 0.035`.
+    pub invert_polarity_prob: f32,
+    /// Probability that an active verso bleed hit uses synthetic distinct non-self-mirror staves (`>= 0.40`).
+    pub cross_page_verso_prob: f32,
+    /// Probability of preserving a clean-ink anchor (`phi_clean_anchor = true`, skips all `Φ` axes).
+    pub clean_anchor_prob: f32,
+}
+
+impl Default for PhiInkConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl PhiInkConfig {
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            m_bi_prob: 0.0,
+            sdf_smin_prob: 0.0,
+            chromatic_prob: 0.0,
+            invert_polarity_prob: 0.0,
+            cross_page_verso_prob: 0.0,
+            clean_anchor_prob: 0.0,
+        }
+    }
+
+    /// Bounded `VARIANCE.md v6.4` `G7` defaults used by `ProfileMix::VarianceV5`.
+    pub const fn variance_v5() -> Self {
+        Self {
+            enabled: true,
+            m_bi_prob: 0.16,
+            sdf_smin_prob: 0.20,
+            chromatic_prob: 0.22,
+            invert_polarity_prob: 0.03,
+            cross_page_verso_prob: 0.50,
+            clean_anchor_prob: 0.15,
+        }
+    }
+}
+
+/// Recorded outcome of `G7` 6-axis ink physics `Φ` for `DegradeParams` (`phys_v7` provenance).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhiInkOutcome {
+    pub polarity: i8,
+    pub m_bi: bool,
+    pub sdf_smin: bool,
+    pub chromatic_ink: String,
+    pub verso_mode: String,
+    pub phi_clean_anchor: bool,
+}
+
+impl PhiInkOutcome {
+    pub fn neutral(verso_mode: &str) -> Self {
+        Self {
+            polarity: 1,
+            m_bi: false,
+            sdf_smin: false,
+            chromatic_ink: "none".to_string(),
+            verso_mode: verso_mode.to_string(),
+            phi_clean_anchor: false,
+        }
+    }
+}
+
+impl Default for PhiInkOutcome {
+    fn default() -> Self {
+        Self::neutral("none")
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
 pub struct InkParams {
@@ -646,6 +736,326 @@ pub(crate) fn apply_ink_micro_texture(
     }
 }
 
+/// `G7` Axis 1 — `M_bi` bimodal ink transfer: partial thin-stroke drop + mild thick-stroke bloom.
+pub fn apply_m_bi_bimodal_transfer(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+) {
+    let s = strength.clamp(0.0, 1.0);
+    let (wsz, hsz) = (w as usize, h as usize);
+    if s <= 0.05 || wsz < 3 || hsz < 3 || buf.len() < wsz * hsz * 3 {
+        return;
+    }
+    let drop_gain = s * rng.gen_range(0.18..0.40);
+    let bloom_gain = s * rng.gen_range(0.12..0.28);
+    let n = wsz * hsz;
+    let mut density = vec![0.0f32; n];
+    for (d, px) in density.iter_mut().zip(buf.as_chunks::<3>().0) {
+        let l = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+        *d = ((PAPER_LUM - l) / PAPER_LUM).clamp(0.0, 1.0);
+    }
+    let mut delta = vec![0.0f32; n];
+    for y in 1..(hsz - 1) {
+        let row = y * wsz;
+        for x in 1..(wsz - 1) {
+            let p = row + x;
+            let d = density[p];
+            let sum_n = density[p - wsz - 1]
+                + density[p - wsz]
+                + density[p - wsz + 1]
+                + density[p - 1]
+                + density[p + 1]
+                + density[p + wsz - 1]
+                + density[p + wsz]
+                + density[p + wsz + 1];
+            let mean_n = sum_n * 0.125;
+            if d > 0.35 && mean_n < 0.42 {
+                // Thin stroke: lift partially toward paper (thin-stroke drop).
+                delta[p] += drop_gain * d * (0.45 - mean_n).max(0.0) * 1.8;
+            } else if d < 0.25 && mean_n > 0.48 {
+                // Adjacent to thick stroke core: bleed/bloom ink outward.
+                delta[p] -= bloom_gain * (mean_n - 0.35).max(0.0) * 1.4;
+            }
+        }
+    }
+    for (i, px) in buf.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let dv = delta[i];
+        if dv > 1e-4 {
+            let k = dv.clamp(0.0, 0.55);
+            for c in 0..3 {
+                px[c] = (px[c] * (1.0 - k) + PAPER[c] * k).clamp(0.0, 255.0);
+            }
+        } else if dv < -1e-4 {
+            let k = (-dv).clamp(0.0, 0.45);
+            for c in 0..3 {
+                px[c] = (px[c] * (1.0 - k) + 22.0 * k).clamp(0.0, 255.0);
+            }
+        }
+    }
+}
+
+/// Polynomial smooth minimum (`smin`) for capillary meniscus pooling at stroke junctions.
+#[inline]
+fn poly_smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = (k - (a - b).abs()).max(0.0) / k.max(1e-5);
+    a.min(b) - h * h * k * 0.25
+}
+
+/// `G7` Axis 2 — SDF `smin` capillary pooling at concave stroke junctions (stem/beam/staff crossings).
+pub fn apply_sdf_smin_capillary_pooling(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+) {
+    let s = strength.clamp(0.0, 1.0);
+    let (wsz, hsz) = (w as usize, h as usize);
+    if s <= 0.05 || wsz < 3 || hsz < 3 || buf.len() < wsz * hsz * 3 {
+        return;
+    }
+    let pool_k = rng.gen_range(0.28..0.55);
+    let pool_gain = s * rng.gen_range(0.30..0.60);
+    let n = wsz * hsz;
+    // Approximate unsigned normalized distance-to-ink field `u ∈ [0, 1]` (0 = solid ink, 1 = paper).
+    let mut dist = vec![1.0f32; n];
+    for (u, px) in dist.iter_mut().zip(buf.as_chunks::<3>().0) {
+        let l = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+        *u = (l / PAPER_LUM).clamp(0.0, 1.0);
+    }
+    let mut pooled = vec![0.0f32; n];
+    for y in 1..(hsz - 1) {
+        let row = y * wsz;
+        for x in 1..(wsz - 1) {
+            let p = row + x;
+            let u0 = dist[p];
+            if u0 < 0.25 {
+                continue;
+            }
+            // Orthogonal horizontal & vertical stroke proximity.
+            let dh = dist[p - 1].min(dist[p + 1]);
+            let dv = dist[p - wsz].min(dist[p + wsz]);
+            // Only pool at concave junctions where BOTH orthogonal directions meet dark ink.
+            if dh < 0.45 && dv < 0.45 {
+                let sm = poly_smin(dh, dv, pool_k);
+                let meniscus = ((u0 - sm) * pool_gain).clamp(0.0, 0.65);
+                pooled[p] = meniscus;
+            }
+        }
+    }
+    for (i, px) in buf.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let a = pooled[i];
+        if a > 1e-4 {
+            for c in 0..3 {
+                px[c] = (px[c] * (1.0 - a) + 26.0 * a).clamp(0.0, 255.0);
+            }
+        }
+    }
+}
+
+/// `G7` Axis 3 — Beer-Lambert chromatic ink (`methyl_violet_ditto`, `ozalid_blue`, `sepia`, `cobalt`).
+/// Returns the selected chromatic ink name.
+pub fn apply_beer_lambert_chromatic_ink(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+) -> &'static str {
+    let s = strength.clamp(0.0, 1.0);
+    let (wsz, hsz) = (w as usize, h as usize);
+    if s <= 0.05 || wsz == 0 || hsz == 0 || buf.len() < wsz * hsz * 3 {
+        return "none";
+    }
+    // (name, Beer-Lambert RGB absorption coefficients k_rgb, optical depth scale)
+    const PALETTE: [(&str, [f32; 3], f32); 4] = [
+        ("methyl_violet_ditto", [0.85, 2.15, 0.55], 1.15),
+        ("ozalid_blue", [2.10, 1.05, 0.42], 1.10),
+        ("sepia", [0.78, 1.32, 2.05], 1.20),
+        ("cobalt", [2.25, 1.45, 0.38], 1.15),
+    ];
+    let (name, k_rgb, tau_scale) = PALETTE[rng.gen_range(0..PALETTE.len())];
+    let blend = (0.55 + 0.40 * s).clamp(0.45, 0.95);
+    for px in buf.as_chunks_mut::<3>().0 {
+        let l = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+        let d = ((PAPER_LUM - l) / PAPER_LUM).clamp(0.0, 1.0);
+        if d <= 0.04 {
+            continue;
+        }
+        let tau = d * tau_scale;
+        for c in 0..3 {
+            let bl = (PAPER[c] * (-tau * k_rgb[c]).exp()).clamp(0.0, 255.0);
+            px[c] = (px[c] * (1.0 - blend) + bl * blend).clamp(0.0, 255.0);
+        }
+    }
+    name
+}
+
+/// `G7` Axis 4 — Cross-page verso bleed using synthetic distinct non-self-mirror verso staves
+/// (so the model never learns a shortcut by mirroring the recto page).
+pub fn apply_cross_page_verso_bleed(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+    px: f32,
+) {
+    let s = strength.clamp(0.0, 1.0);
+    let (wsz, hsz) = (w as usize, h as usize);
+    if s <= 0.05 || wsz < 8 || hsz < 8 || buf.len() < wsz * hsz * 3 {
+        return;
+    }
+    // Synthesize a distinct verso page luminance buffer (white paper + independent 5-line staves & blobs).
+    let mut verso_snap = vec![PAPER_LUM; wsz * hsz];
+    let sp = ((hsz as f32 * rng.gen_range(0.010..0.016)).max(2.0)).round();
+    let sys_step = (sp * rng.gen_range(11.0..15.0)).max(sp * 7.0);
+    let y_phase = rng.gen_range(0.04..0.14) * hsz as f32;
+    let x_margin = (wsz as f32 * rng.gen_range(0.07..0.13)) as usize;
+    let x_end = wsz.saturating_sub(x_margin).max(x_margin + 1);
+
+    let mut sys_y = y_phase;
+    while (sys_y + sp * 4.0) < (hsz as f32 * 0.94) {
+        // 5 horizontal verso staff lines.
+        for li in 0..5 {
+            let ly = (sys_y + li as f32 * sp).round() as usize;
+            if ly < hsz {
+                let row = ly * wsz;
+                for x in x_margin..x_end {
+                    verso_snap[row + x] = 36.0;
+                }
+            }
+        }
+        // Synthetic verso notehead/stem clusters (distinct horizontal rhythm from recto).
+        let n_notes = rng.gen_range(6..=16usize);
+        let r_note = (sp * 0.42).clamp(1.0, 4.5) as i32;
+        for _ in 0..n_notes {
+            let nx = rng.gen_range(x_margin..x_end) as i32;
+            let ny = (sys_y + rng.gen_range(-0.5..4.5) * sp).round() as i32;
+            for oy in -r_note..=r_note {
+                let yy = ny + oy;
+                if yy < 0 || yy >= hsz as i32 {
+                    continue;
+                }
+                for ox in -r_note..=r_note {
+                    let xx = nx + ox;
+                    if xx >= 0 && xx < wsz as i32 && ox * ox + oy * oy <= r_note * r_note {
+                        verso_snap[yy as usize * wsz + xx as usize] = 28.0;
+                    }
+                }
+            }
+        }
+        sys_y += sys_step;
+    }
+
+    let gr = (1.5 * px).round().clamp(1.0, 3.0) as i32;
+    let ghost_blur = box_blur_verso(&verso_snap, wsz, hsz, gr, false, 0);
+    let ghost_alpha = s * rng.gen_range(0.06..0.14);
+    for (i, pix) in buf.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let l = 0.299 * pix[0] + 0.587 * pix[1] + 0.114 * pix[2];
+        let d = ((PAPER_LUM - l) / PAPER_LUM).clamp(0.0, 1.0);
+        let g = ((PAPER_LUM - ghost_blur[i]) / PAPER_LUM).clamp(0.0, 1.0);
+        let tau_bleed = ghost_alpha * 1.35 * g * (1.0 - d);
+        if tau_bleed > 1e-4 {
+            pix[0] = (pix[0] * (-tau_bleed * 0.78).exp()).clamp(0.0, 255.0);
+            pix[1] = (pix[1] * (-tau_bleed * 1.00).exp()).clamp(0.0, 255.0);
+            pix[2] = (pix[2] * (-tau_bleed * 1.32).exp()).clamp(0.0, 255.0);
+        }
+    }
+}
+
+/// `G7` Axis 5 — Inverted polarity (`polarity = -1` for negative microfilm / dark-mode).
+pub fn apply_inverted_polarity(buf: &mut [f32], rng: &mut ChaCha8Rng, strength: f32) {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.01 {
+        return;
+    }
+    let floor = rng.gen_range(10.0..28.0f32);
+    let ceil = rng.gen_range(215.0..244.0f32);
+    let scale = (ceil - floor) / 255.0;
+    for px in buf.as_chunks_mut::<3>().0 {
+        for c in 0..3 {
+            px[c] = (floor + (255.0 - px[c]) * scale).clamp(0.0, 255.0);
+        }
+    }
+}
+
+/// Orchestrate `VARIANCE.md v6.4` `G7` 6-axis ink physics `Φ` using an isolated deterministic RNG.
+///
+/// **CRITICAL `[P0]` GUARD:** Strictly bypassed when `skip_ink_degrade == true`
+/// (`CameraOnly` / real HW = `0` double-transfer).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_phi_ink_physics(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    strength: f32,
+    px: f32,
+    skip_ink_degrade: bool,
+    cfg: &PhiInkConfig,
+    verso_active: bool,
+) -> PhiInkOutcome {
+    let default_verso = if verso_active && !skip_ink_degrade {
+        "self_mirror"
+    } else {
+        "none"
+    };
+    if skip_ink_degrade || !cfg.enabled || strength <= 0.01 || w < 8 || h < 8 {
+        return PhiInkOutcome::neutral(default_verso);
+    }
+
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_PHI_INK);
+    let mut out = PhiInkOutcome::neutral(default_verso);
+
+    // Clean-ink anchor preserves an untouched ink reference inside the Φ mix.
+    if cfg.clean_anchor_prob > 0.0 && rng.gen::<f32>() < cfg.clean_anchor_prob.clamp(0.0, 1.0) {
+        out.phi_clean_anchor = true;
+        return out;
+    }
+
+    // 1. M_bi bimodal ink transfer (clamped <= 18%).
+    let m_bi_p = cfg.m_bi_prob.clamp(0.0, CAP_PHI_M_BI);
+    if m_bi_p > 0.0 && rng.gen::<f32>() < m_bi_p {
+        apply_m_bi_bimodal_transfer(buf, w, h, &mut rng, strength);
+        out.m_bi = true;
+    }
+
+    // 2. SDF smin capillary pooling at stroke junctions.
+    let smin_p = cfg.sdf_smin_prob.clamp(0.0, 1.0);
+    if smin_p > 0.0 && rng.gen::<f32>() < smin_p {
+        apply_sdf_smin_capillary_pooling(buf, w, h, &mut rng, strength);
+        out.sdf_smin = true;
+    }
+
+    // 3. Beer-Lambert chromatic ink (clamped <= 25%).
+    let chrom_p = cfg.chromatic_prob.clamp(0.0, CAP_PHI_CHROMATIC);
+    if chrom_p > 0.0 && rng.gen::<f32>() < chrom_p {
+        out.chromatic_ink = apply_beer_lambert_chromatic_ink(buf, w, h, &mut rng, strength).to_string();
+    }
+
+    // 4. Cross-page verso bleed (>= 40% of verso hits use distinct synthetic non-self-mirror staves).
+    if verso_active {
+        let cp_p = cfg.cross_page_verso_prob.clamp(0.0, 1.0);
+        if cp_p > 0.0 && rng.gen::<f32>() < cp_p {
+            apply_cross_page_verso_bleed(buf, w, h, &mut rng, strength, px);
+            out.verso_mode = "cross_page_synthetic".to_string();
+        }
+    }
+
+    // 5. Inverted polarity (negative microfilm / dark-mode, clamped <= 3.5%).
+    let inv_p = cfg.invert_polarity_prob.clamp(0.0, CAP_PHI_INVERT_POLARITY);
+    if inv_p > 0.0 && rng.gen::<f32>() < inv_p {
+        apply_inverted_polarity(buf, &mut rng, strength);
+        out.polarity = -1;
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1321,141 @@ mod tests {
         );
         assert_eq!(pl, 0);
         assert_eq!(light, light_orig);
+    }
+
+    #[test]
+    fn phi_ink_physics_skip_ink_degrade_p0_guard_is_strict_noop() {
+        let (w, h) = (64u32, 64u32);
+        let orig = synth(w as usize, h as usize);
+        let mut buf = orig.clone();
+        let cfg = PhiInkConfig {
+            enabled: true,
+            m_bi_prob: 1.0,
+            sdf_smin_prob: 1.0,
+            chromatic_prob: 1.0,
+            invert_polarity_prob: 1.0,
+            cross_page_verso_prob: 1.0,
+            clean_anchor_prob: 0.0,
+        };
+        for seed in 0..16u64 {
+            let out = apply_phi_ink_physics(&mut buf, w, h, seed, 1.0, 1.0, true, &cfg, true);
+            assert_eq!(buf, orig, "P0 guard violated: skip_ink_degrade modified pixels");
+            assert_eq!(out.polarity, 1);
+            assert!(!out.m_bi);
+            assert!(!out.sdf_smin);
+            assert_eq!(out.chromatic_ink, "none");
+            assert_eq!(out.verso_mode, "none");
+            assert!(!out.phi_clean_anchor);
+        }
+    }
+
+    #[test]
+    fn phi_ink_physics_individual_axes_and_determinism() {
+        let (w, h) = (64u32, 64u32);
+        let base = synth(w as usize, h as usize);
+
+        // 1. M_bi bimodal transfer: thin horizontal line drops (brightens), thick block edges bloom (darken).
+        let mut a = base.clone();
+        let mut b = base.clone();
+        apply_m_bi_bimodal_transfer(&mut a, w, h, &mut ChaCha8Rng::seed_from_u64(11), 0.9);
+        apply_m_bi_bimodal_transfer(&mut b, w, h, &mut ChaCha8Rng::seed_from_u64(11), 0.9);
+        assert_eq!(a, b);
+        assert_ne!(a, base);
+        // Thin 1-px line at y=8, x=35 (far from thick block) must brighten slightly.
+        assert!(a[(8 * w as usize + 35) * 3] > base[(8 * w as usize + 35) * 3]);
+
+        // 2. SDF smin capillary pooling at concave intersection of horizontal + vertical stroke.
+        let mut cross = vec![244.0f32; (w * h * 3) as usize];
+        for x in 10..50usize {
+            let j = (32 * w as usize + x) * 3;
+            cross[j..j + 3].copy_from_slice(&[18.0, 18.0, 18.0]);
+        }
+        for y in 10..50usize {
+            let j = (y * w as usize + 32) * 3;
+            cross[j..j + 3].copy_from_slice(&[18.0, 18.0, 18.0]);
+        }
+        let cross_orig = cross.clone();
+        apply_sdf_smin_capillary_pooling(&mut cross, w, h, &mut ChaCha8Rng::seed_from_u64(19), 0.9);
+        // Concave corner pixel (33, 33) adjacent to both strokes must darken.
+        assert!(
+            cross[(33 * w as usize + 33) * 3] < cross_orig[(33 * w as usize + 33) * 3] - 10.0,
+            "expected capillary pooling at concave junction (33,33)"
+        );
+        // Far paper corner untouched.
+        assert_eq!(&cross[0..3], &[244.0, 244.0, 244.0]);
+
+        // 3. Beer-Lambert chromatic ink covers distinct chromatic stocks and leaves paper untouched.
+        let mut seen_inks = std::collections::HashSet::new();
+        for seed in 0..32u64 {
+            let mut cbuf = base.clone();
+            let ink_name =
+                apply_beer_lambert_chromatic_ink(&mut cbuf, w, h, &mut ChaCha8Rng::seed_from_u64(seed), 0.85);
+            seen_inks.insert(ink_name);
+            // Paper pixel (2, 2) untouched.
+            assert_eq!(&cbuf[(2 * w as usize + 2) * 3..(2 * w as usize + 2) * 3 + 3], &[244.0, 244.0, 244.0]);
+        }
+        assert!(seen_inks.len() >= 3, "expected multiple chromatic inks, got {seen_inks:?}");
+
+        // 4. Cross-page synthetic verso bleed modifies paper with distinct warm-sepia staves.
+        let mut blank = vec![244.0f32; (w * h * 3) as usize];
+        apply_cross_page_verso_bleed(&mut blank, w, h, &mut ChaCha8Rng::seed_from_u64(7), 0.9, 1.0);
+        assert!(
+            blank.as_chunks::<3>().0.iter().any(|p| p[2] < 238.0 && p[0] > p[2]),
+            "expected synthetic cross-page verso staves with warm-sepia tint on blank paper"
+        );
+
+        // 5. Inverted polarity flips paper dark and ink light.
+        let mut inv = base.clone();
+        apply_inverted_polarity(&mut inv, &mut ChaCha8Rng::seed_from_u64(5), 0.8);
+        assert!(inv[(2 * w as usize + 2) * 3] < 60.0, "paper must invert to dark");
+        assert!(inv[(8 * w as usize + 35) * 3] > 180.0, "ink must invert to light");
+    }
+
+    #[test]
+    fn phi_ink_physics_respects_hard_caps_and_clean_anchor() {
+        let (w, h) = (32u32, 32u32);
+        let base = synth(w as usize, h as usize);
+        // Request 1.0 for every axis -> orchestrator must clamp m_bi <= 0.18, chromatic <= 0.25, invert <= 0.035.
+        let cfg = PhiInkConfig {
+            enabled: true,
+            m_bi_prob: 1.0,
+            sdf_smin_prob: 0.25,
+            chromatic_prob: 1.0,
+            invert_polarity_prob: 1.0,
+            cross_page_verso_prob: 0.50,
+            clean_anchor_prob: 0.15,
+        };
+        let n = 600u64;
+        let (mut m_bi_n, mut chrom_n, mut inv_n, mut cp_verso_n, mut anchor_n) = (0, 0, 0, 0, 0);
+        for seed in 0..n {
+            let mut buf = base.clone();
+            let out = apply_phi_ink_physics(&mut buf, w, h, seed, 0.8, 1.0, false, &cfg, true);
+            if out.phi_clean_anchor {
+                anchor_n += 1;
+                assert_eq!(buf, base, "clean anchor must not mutate pixels");
+                assert!(!out.m_bi && !out.sdf_smin && out.chromatic_ink == "none" && out.polarity == 1);
+            }
+            if out.m_bi {
+                m_bi_n += 1;
+            }
+            if out.chromatic_ink != "none" {
+                chrom_n += 1;
+            }
+            if out.polarity == -1 {
+                inv_n += 1;
+            }
+            if out.verso_mode == "cross_page_synthetic" {
+                cp_verso_n += 1;
+            }
+        }
+        let m_bi_rate = m_bi_n as f32 / n as f32;
+        let chrom_rate = chrom_n as f32 / n as f32;
+        let inv_rate = inv_n as f32 / n as f32;
+        let cp_rate = cp_verso_n as f32 / (n - anchor_n).max(1) as f32;
+        assert!(m_bi_rate <= 0.22, "m_bi rate {m_bi_rate:.3} exceeded ~18% cap");
+        assert!(chrom_rate <= 0.28, "chromatic rate {chrom_rate:.3} exceeded ~25% cap");
+        assert!(inv_rate <= 0.055, "invert polarity rate {inv_rate:.3} exceeded ~3.5% cap");
+        assert!(cp_rate >= 0.40, "cross-page verso rate {cp_rate:.3} below 40% floor");
+        assert!(anchor_n > 30, "expected clean anchor hits, got {anchor_n}");
     }
 }

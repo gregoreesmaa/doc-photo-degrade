@@ -67,7 +67,7 @@ pub use geometry::{
 };
 #[cfg(feature = "gpu")]
 pub use gpu_backend::Gpu;
-pub use ink::InkParams;
+pub use ink::{InkParams, PhiInkConfig, PhiInkOutcome};
 pub use masks::{artifact_bits, DegradeMasks, MaskFormat, MaskRequest};
 pub use paper::{
     PaperParams, PaperStock, PulpInclusionConfig, StationeryStock, SurfaceBrdfParams,
@@ -332,6 +332,27 @@ impl DegradeConfig {
             ("spiral_prob", self.realism.spiral_prob),
             ("iron_gall_prob", self.realism.iron_gall_prob),
             ("stationery_prob", self.realism.stationery_prob),
+            ("phi_ink.m_bi_prob", self.realism.phi_ink.m_bi_prob),
+            ("phi_ink.sdf_smin_prob", self.realism.phi_ink.sdf_smin_prob),
+            ("phi_ink.chromatic_prob", self.realism.phi_ink.chromatic_prob),
+            (
+                "phi_ink.invert_polarity_prob",
+                self.realism.phi_ink.invert_polarity_prob,
+            ),
+            (
+                "phi_ink.cross_page_verso_prob",
+                self.realism.phi_ink.cross_page_verso_prob,
+            ),
+            (
+                "phi_ink.clean_anchor_prob",
+                self.realism.phi_ink.clean_anchor_prob,
+            ),
+            ("stamp_graze_prob", self.realism.stamp_graze_prob),
+            ("pencil_cross_staff_prob", self.realism.pencil_cross_staff_prob),
+            ("wire_stand_arms_prob", self.realism.wire_stand_arms_prob),
+            ("diagonal_watermark_prob", self.realism.diagonal_watermark_prob),
+            ("structured_shadow_prob", self.realism.structured_shadow_prob),
+            ("dual_cct_split_prob", self.realism.dual_cct_split_prob),
         ] {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
@@ -375,6 +396,10 @@ pub struct DegradeResult {
 }
 
 fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_polarity() -> i8 {
     1
 }
 
@@ -771,6 +796,53 @@ pub struct DegradeParams {
     /// `"graph_5mm"`, `"green_pad_grid"`, `"faint_gray_lined"`, `"ozalid_blue"`).
     #[serde(default)]
     pub stationery_stock: String,
+
+    // --- Wave 5: VARIANCE.md v6.4 phys_v7 / G7 / G5 / V6 / V10 / V3 fields (all #[serde(default)]) ---
+    /// Image polarity (`1` = normal dark-on-light, `-1` = inverted negative microfilm / dark-mode).
+    #[serde(default = "default_polarity")]
+    pub polarity: i8,
+    /// Whether `M_bi` bimodal ink transfer (thin-stroke drop + thick-stroke bloom) fired.
+    #[serde(default)]
+    pub m_bi: bool,
+    /// Whether SDF `smin` capillary pooling at stroke junctions fired.
+    #[serde(default)]
+    pub sdf_smin: bool,
+    /// Applied Beer-Lambert chromatic ink (`"none"`, `"methyl_violet_ditto"`, `"ozalid_blue"`, `"sepia"`, `"cobalt"`).
+    #[serde(default)]
+    pub chromatic_ink: String,
+    /// Active verso bleed mode (`"none"`, `"self_mirror"`, `"cross_page_synthetic"`).
+    #[serde(default)]
+    pub verso_mode: String,
+    /// Whether `G7` clean-ink anchor preserved untouched ink inside the `Φ` mix.
+    #[serde(default)]
+    pub phi_clean_anchor: bool,
+    /// Whether the archival library ink stamp grazed staves/headers (`G5`, `alpha ∈ [0.18, 0.32]`).
+    #[serde(default)]
+    pub library_stamp_grazed: bool,
+    /// Number of pencil markings that crossed staff zones while preserving `>= 25%` contrast (`G5`).
+    #[serde(default)]
+    pub pencil_crossing_count: u32,
+    /// Number of thin metallic crossing music-stand wire arms (`<= 0.35 sp` wide, `V6`).
+    #[serde(default)]
+    pub wire_stand_arms_count: u32,
+    /// Whether the digital viewer UI rendered a vertical playhead / measure-highlight bar (`V10`).
+    #[serde(default)]
+    pub viewer_ui_playhead: bool,
+    /// Digital viewer UI viewport theme (`"none"`, `"light"`, `"dark"`, `"sepia"`, `V10`).
+    #[serde(default)]
+    pub viewer_ui_theme: String,
+    /// Purely geometric diagonal translucent watermark alpha (`0.0` = off, `<= 0.32`, `V10`).
+    #[serde(default)]
+    pub diagonal_watermark_alpha: f32,
+    /// Structured shadow pattern (`"none"`, `"venetian_blinds"`, `"stand_silhouette"`, `"dual_umbra"`, `V3`).
+    #[serde(default)]
+    pub structured_shadow_kind: String,
+    /// Structured shadow attenuation strength (`0.0` = off, `V3`).
+    #[serde(default)]
+    pub structured_shadow_strength: f32,
+    /// Dual-CCT spatial lighting split temperatures in Kelvin `[k_warm, k_cool]` (`[0, 0]` = off, `V3`).
+    #[serde(default)]
+    pub dual_cct_kelvin: [u32; 2],
 }
 
 /// Degrade an in-memory `RgbImage` on the CPU backend.
@@ -1131,6 +1203,27 @@ fn degrade_image_inner(
         } else {
             (0.0, 0)
         };
+
+    // --- 1c3. G7 6-axis ink physics Φ (CRITICAL [P0] guard: strictly bypassed when skip_ink_degrade == true) ---
+    let phi_out = if !cfg.realism.skip_ink_degrade && cfg.realism.phi_ink.enabled {
+        ink::apply_phi_ink_physics(
+            &mut buf,
+            w,
+            h,
+            file_seed,
+            s,
+            rescale_k,
+            cfg.realism.skip_ink_degrade,
+            &cfg.realism.phi_ink,
+            ink_p.ghost_alpha > 0.0,
+        )
+    } else {
+        ink::PhiInkOutcome::neutral(if !cfg.realism.skip_ink_degrade && ink_p.ghost_alpha > 0.0 {
+            "self_mirror"
+        } else {
+            "none"
+        })
+    };
 
     // --- 1d. archival chemical aging (edge oxidation LUT, ferric foxing, grease, watermark) ---
     let archival_p = if cfg.realism.skip_paper_aging {
@@ -2120,7 +2213,7 @@ fn degrade_image_inner(
         }
     }
 
-    // Pencil markings: thin gray polylines in quiet areas.
+    // Pencil markings: thin gray polylines in quiet areas (and >=30% crossing staff zones when G5 enabled).
     let pencil_prob = match cfg.realism.pencil_prob_cap {
         Some(cap) => (s * 0.6).min(cap),
         None => s * 0.6,
@@ -2130,9 +2223,81 @@ fn degrade_image_inner(
     } else {
         0
     };
+    let mut pencil_crossing_count = 0u32;
     const PENCIL: [f32; 3] = [150.0, 150.0, 156.0];
+    let mut pencil_cross_rng = if cfg.realism.pencil_cross_staff_prob > 0.0 {
+        Some(ChaCha8Rng::seed_from_u64(file_seed ^ 0x5045_4E43_494C_5853))
+    } else {
+        None
+    };
     for _ in 0..n_pencil {
-        if let Some((gx, gy)) = pick_quiet_cell(&mut rng, &ink, igw, igh, 0.06) {
+        let do_cross = pencil_cross_rng
+            .as_mut()
+            .is_some_and(|cr| cr.gen::<f32>() < cfg.realism.pencil_cross_staff_prob.clamp(0.0, 1.0));
+        if do_cross {
+            let cr = pencil_cross_rng.as_mut().unwrap();
+            // Pick a staff/ink cell (density >= 0.04) or fallback to central content area.
+            let mut ink_cells: Vec<(u32, u32)> = Vec::new();
+            for gy in 0..igh {
+                for gx in 0..igw {
+                    if ink[(gy * igw + gx) as usize] >= 0.04 {
+                        ink_cells.push((gx, gy));
+                    }
+                }
+            }
+            let (gx, gy) = if !ink_cells.is_empty() {
+                ink_cells[cr.gen_range(0..ink_cells.len())]
+            } else {
+                (igw / 2, igh / 2)
+            };
+            let mut px = (gx * ink_cell) as f32 + cr.gen_range(0.0..ink_cell as f32);
+            let mut py = (gy * ink_cell) as f32 + cr.gen_range(0.0..ink_cell as f32);
+            let mut ang = cr.gen_range(0.0..std::f32::consts::TAU);
+            let graphite = cr.gen_range(112.0..146.0f32);
+            let p_col = [graphite, graphite, (graphite + 5.0).min(255.0)];
+            let alpha_base = cr.gen_range(0.32..0.52f32);
+            for _ in 0..cr.gen_range(3..=5) {
+                let len = ink_cell as f32 * cr.gen_range(0.22..0.60);
+                let qx = (px + len * ang.cos()).clamp(0.0, (w - 1) as f32);
+                let qy = (py + len * ang.sin()).clamp(0.0, (h - 1) as f32);
+                let steps = ((qx - px).abs().max((qy - py).abs()) as i64).max(1);
+                for si in 0..=steps {
+                    let t = si as f32 / steps as f32;
+                    let cx = (px + (qx - px) * t) as i64;
+                    let cy = (py + (qy - py) * t) as i64;
+                    for dy in -1..=1i64 {
+                        for dx in -1..=1i64 {
+                            if dx * dx + dy * dy <= 1 {
+                                let (sx, sy) = (cx + dx, cy + dy);
+                                if sx >= 0 && sy >= 0 && (sx as u32) < w && (sy as u32) < h {
+                                    let pix = (sy as u32 * w + sx as u32) as usize;
+                                    let i = pix * 3;
+                                    let luma = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+                                    // Preserve residual ink contrast >= 25% (cap blend <= 0.45 on dark ink).
+                                    let a = if luma < 120.0 {
+                                        alpha_base.min(0.45)
+                                    } else {
+                                        alpha_base
+                                    };
+                                    for c in 0..3 {
+                                        buf[i + c] = (buf[i + c] * (1.0 - a) + p_col[c] * a)
+                                            .clamp(0.0, 255.0);
+                                    }
+                                    if let Some(ref mut am) = art_mask {
+                                        am[pix] |= artifact_bits::PENCIL;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                px = qx;
+                py = qy;
+                ang += cr.gen_range(-0.85..0.85);
+            }
+            pencil_count += 1;
+            pencil_crossing_count += 1;
+        } else if let Some((gx, gy)) = pick_quiet_cell(&mut rng, &ink, igw, igh, 0.06) {
             let mut px = (gx * ink_cell) as f32 + rng.gen_range(0.0..ink_cell as f32);
             let mut py = (gy * ink_cell) as f32 + rng.gen_range(0.0..ink_cell as f32);
             let mut ang = rng.gen_range(0.0..std::f32::consts::TAU);
@@ -2779,6 +2944,12 @@ fn degrade_image_inner(
 
     tick!("chromatic");
 
+    // --- 5b2. V3 structured shadows & 2400K↔8000K dual-CCT spatial lighting split (zero-op when default-off) ---
+    let (structured_shadow_kind, structured_shadow_strength) =
+        realism::apply_structured_shadow(&mut buf, w, h, file_seed, s, cfg.realism.structured_shadow_prob);
+    let dual_cct_kelvin =
+        realism::apply_dual_cct_split(&mut buf, w, h, file_seed, s, cfg.realism.dual_cct_split_prob);
+
     // --- 5c. capture optics & handling ---
     let mut capture_p = capture::apply_with_sticky_prob(
         &mut buf,
@@ -3155,6 +3326,21 @@ fn degrade_image_inner(
         iron_gall_strength,
         iron_gall_pinholes,
         stationery_stock: stationery_applied.as_str().to_string(),
+        polarity: phi_out.polarity,
+        m_bi: phi_out.m_bi,
+        sdf_smin: phi_out.sdf_smin,
+        chromatic_ink: phi_out.chromatic_ink,
+        verso_mode: phi_out.verso_mode,
+        phi_clean_anchor: phi_out.phi_clean_anchor,
+        library_stamp_grazed: false,
+        pencil_crossing_count,
+        wire_stand_arms_count: 0,
+        viewer_ui_playhead: false,
+        viewer_ui_theme: "none".to_string(),
+        diagonal_watermark_alpha: 0.0,
+        structured_shadow_kind,
+        structured_shadow_strength,
+        dual_cct_kelvin,
     };
 
     let occluder =
@@ -3300,11 +3486,12 @@ fn degrade_image_inner(
     );
     params.archival_pdf_mode = pdf_mode;
     params.archival_pdf_dropout = pdf_drop;
-    let bind_out = variance_v3::apply_binding_sliver_and_stamp(
+    let bind_out = variance_v3::apply_binding_sliver_and_stamp_with_graze(
         &mut buf,
         &params,
         file_seed,
         cfg.realism.binding_sliver_stamp_prob,
+        cfg.realism.stamp_graze_prob,
     );
     params.opposite_sliver_edge = bind_out.opposite_sliver_edge;
     params.opposite_sliver_frac = bind_out.opposite_sliver_frac;
@@ -3312,6 +3499,22 @@ fn degrade_image_inner(
     params.spiral_binding_coils = bind_out.spiral_binding_coils;
     params.library_stamp_present = bind_out.library_stamp_present;
     params.library_stamp_style = bind_out.library_stamp_style;
+    params.library_stamp_grazed = bind_out.library_stamp_grazed;
+    params.wire_stand_arms_count = realism::apply_crossing_wire_arms(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        s,
+        cfg.realism.wire_stand_arms_prob,
+    );
+    params.diagonal_watermark_alpha = variance_v3::apply_diagonal_watermark(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        cfg.realism.diagonal_watermark_prob,
+    );
     params.binding_mode = if params.spiral_binding.enabled {
         if params.spiral_binding.style == capture::SPIRAL_STYLE_PLASTIC_COMB {
             "comb".to_string()
@@ -3335,16 +3538,19 @@ fn degrade_image_inner(
     } else {
         "none".to_string()
     };
-    let ui_out = variance_v3::apply_viewer_ui_chrome(
+    let ui_out = variance_v3::apply_viewer_ui_chrome_v10(
         &mut buf,
         &params,
         file_seed,
         cfg.realism.viewer_ui_chrome_prob,
+        cfg.realism.viewer_ui_enhanced_v10,
     );
     params.viewer_ui_style = ui_out.style;
     params.viewer_ui_top_px = ui_out.top_px;
     params.viewer_ui_bottom_px = ui_out.bottom_px;
     params.viewer_ui_scrollbar_px = ui_out.scrollbar_px;
+    params.viewer_ui_playhead = ui_out.playhead;
+    params.viewer_ui_theme = ui_out.theme;
     tick!("desk+sheen");
 
     let mut out_img = if tone_curve.enabled {

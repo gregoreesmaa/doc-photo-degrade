@@ -23,6 +23,7 @@ const TAG_VIEWER_UI: u64 = 0x5633_5549_4348_5207;
 const TAG_WHATSAPP_JPEG: u64 = 0x5633_5741_4A50_4708;
 const TAG_OBLIQUE_KEYSTONE_ONLY: u64 = 0x5633_4B45_594F_4E09;
 const TAG_SCREEN_MOIRE_ONLY: u64 = 0x5633_4D4F_4952_450A;
+const TAG_DIAGONAL_WATERMARK: u64 = 0x5636_5741_5445_520B;
 
 /// `VARIANCE.md` v3 §4.3 hard upper-bound probability caps.
 pub const CAP_OBLIQUE_KEYSTONE_MOIRE: f32 = 0.05;
@@ -780,6 +781,7 @@ pub(crate) struct BindingSliverStampOutcome {
     pub spiral_binding_coils: u32,
     pub library_stamp_present: bool,
     pub library_stamp_style: String,
+    pub library_stamp_grazed: bool,
 }
 
 impl Default for BindingSliverStampOutcome {
@@ -791,17 +793,32 @@ impl Default for BindingSliverStampOutcome {
             spiral_binding_coils: 0,
             library_stamp_present: false,
             library_stamp_style: "none".to_string(),
+            library_stamp_grazed: false,
         }
     }
 }
 
 /// Apply opposite-page sliver (`<=8%` width) + spiral binding wire + library ink stamp,
 /// strictly content-safe outside the projected content bounding box (+4 px).
+#[allow(dead_code)]
 pub(crate) fn apply_binding_sliver_and_stamp(
     buf: &mut [f32],
     params: &DegradeParams,
     file_seed: u64,
     prob: f32,
+) -> BindingSliverStampOutcome {
+    apply_binding_sliver_and_stamp_with_graze(buf, params, file_seed, prob, 0.0)
+}
+
+/// Apply opposite-page sliver (`<=8%` width) + spiral binding wire + library ink stamp.
+/// When `stamp_graze_prob > 0.0` (`VARIANCE.md v6.4` `G5`: `25–35%`), that fraction of library
+/// stamps are allowed to graze staves/headers with translucent `alpha ∈ [0.18, 0.32]`.
+pub(crate) fn apply_binding_sliver_and_stamp_with_graze(
+    buf: &mut [f32],
+    params: &DegradeParams,
+    file_seed: u64,
+    prob: f32,
+    stamp_graze_prob: f32,
 ) -> BindingSliverStampOutcome {
     let mut out = BindingSliverStampOutcome::default();
     if prob <= 0.0 || params.width < 32 || params.height < 32 {
@@ -960,12 +977,20 @@ pub(crate) fn apply_binding_sliver_and_stamp(
         out.spiral_binding_coils = n_coils;
     }
 
-    // 3. Archival library ink stamp in a quiet margin (top or bottom outside content bbox).
+    // 3. Archival library ink stamp in a quiet margin (or grazing staves/headers when `stamp_graze_prob > 0`).
     let stamp_r = ((w.min(h) as f32 * rng.gen_range(0.032..0.055)).round() as u32).clamp(6, 56);
     let place_top = avail_top >= stamp_r * 2 + 2 || (avail_top >= avail_bot && avail_top >= 12);
     let avail_v = if place_top { avail_top } else { avail_bot };
-    if avail_v >= 12 {
-        let mut ry = stamp_r.min(avail_v / 2).max(5) as f32;
+    let mut graze_rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_BINDING_SLIVER ^ 0x4752_415A);
+    let do_graze = stamp_graze_prob > 0.0
+        && cbox.is_some()
+        && graze_rng.gen::<f32>() < stamp_graze_prob.clamp(0.0, 1.0);
+    if avail_v >= 12 || do_graze {
+        let mut ry = if do_graze {
+            stamp_r.max(6) as f32
+        } else {
+            stamp_r.min(avail_v / 2).max(5) as f32
+        };
         let mut rx = (ry * rng.gen_range(1.25..1.75)).min(w as f32 * 0.14);
         let is_oval = rng.gen_bool(0.55);
         let palette = [
@@ -974,22 +999,40 @@ pub(crate) fn apply_binding_sliver_and_stamp(
             [42.0f32, 102.0, 96.0], // library teal
         ];
         let ink_col = palette[rng.gen_range(0..3)];
-        let alpha_base = rng.gen_range(0.32..0.52f32);
+        let alpha_base = if do_graze {
+            // G5: crossing-safe translucent stamp alpha ∈ [0.18, 0.32].
+            let _ = rng.gen_range(0.32..0.52f32);
+            graze_rng.gen_range(0.18..=0.32f32)
+        } else {
+            rng.gen_range(0.32..0.52f32)
+        };
         let ang = rng.gen_range(-0.18..0.18f32);
         let (ca, sa) = (ang.cos(), ang.sin());
 
-        // Account for rotation `ang` so the rotated vertical half-extent
-        // `rx*|sin(ang)| + ry*|cos(ang)|` fits strictly within `avail_v * 0.5`.
-        let max_half_v = avail_v as f32 * 0.5;
-        let rot_half_v = rx * sa.abs() + ry * ca.abs();
-        if rot_half_v > max_half_v && rot_half_v > 0.0 {
-            let scale = max_half_v / rot_half_v;
-            rx *= scale;
-            ry *= scale;
+        if !do_graze {
+            // Account for rotation `ang` so the rotated vertical half-extent
+            // `rx*|sin(ang)| + ry*|cos(ang)|` fits strictly within `avail_v * 0.5`.
+            let max_half_v = avail_v as f32 * 0.5;
+            let rot_half_v = rx * sa.abs() + ry * ca.abs();
+            if rot_half_v > max_half_v && rot_half_v > 0.0 {
+                let scale = max_half_v / rot_half_v;
+                rx *= scale;
+                ry *= scale;
+            }
         }
         let eff_half_v = rx * sa.abs() + ry * ca.abs();
         let eff_half_h = rx * ca.abs() + ry * sa.abs();
-        let cy = if place_top {
+        let cy = if do_graze {
+            let [_, oy0, _, oy1] = cbox.unwrap();
+            let graze_top = graze_rng.gen_bool(0.65);
+            if graze_top {
+                (oy0 as f32 + eff_half_v * graze_rng.gen_range(0.25..0.55))
+                    .clamp(eff_half_v, (h as f32 - 1.0 - eff_half_v).max(eff_half_v))
+            } else {
+                (oy1 as f32 - eff_half_v * graze_rng.gen_range(0.25..0.55))
+                    .clamp(eff_half_v, (h as f32 - 1.0 - eff_half_v).max(eff_half_v))
+            }
+        } else if place_top {
             (eff_half_v + 2.0).min(avail_top as f32 - eff_half_v)
         } else {
             (h as f32 - 1.0 - eff_half_v - 2.0).max(h as f32 - avail_bot as f32 + eff_half_v)
@@ -1001,7 +1044,9 @@ pub(crate) fn apply_binding_sliver_and_stamp(
 
         let x0 = (cx - eff_half_h - 4.0).max(0.0) as u32;
         let x1 = ((cx + eff_half_h + 4.0).ceil() as u32).min(w - 1);
-        let (y_min_allowed, y_max_allowed) = if place_top {
+        let (y_min_allowed, y_max_allowed) = if do_graze {
+            (0u32, h.saturating_sub(1))
+        } else if place_top {
             (0u32, avail_top.saturating_sub(1).min(h.saturating_sub(1)))
         } else {
             (h.saturating_sub(avail_bot), h.saturating_sub(1))
@@ -1035,7 +1080,11 @@ pub(crate) fn apply_binding_sliver_and_stamp(
                         let n = (((x.wrapping_mul(1103515245) ^ y.wrapping_mul(2654435761)) >> 16)
                             & 255) as f32
                             / 255.0;
-                        let a = alpha_base * (0.55 + 0.45 * n);
+                        let a = if do_graze {
+                            (alpha_base * (0.65 + 0.35 * n)).min(0.32)
+                        } else {
+                            alpha_base * (0.55 + 0.45 * n)
+                        };
                         let idx = ((y * w + x) * 3) as usize;
                         for c in 0..3 {
                             buf[idx + c] =
@@ -1047,6 +1096,7 @@ pub(crate) fn apply_binding_sliver_and_stamp(
         }
         out.library_stamp_present = true;
         out.library_stamp_style = if is_oval { "oval" } else { "rect" }.to_string();
+        out.library_stamp_grazed = do_graze;
     }
 
     out
@@ -1059,6 +1109,8 @@ pub(crate) struct ViewerUiOutcome {
     pub top_px: u32,
     pub bottom_px: u32,
     pub scrollbar_px: u32,
+    pub playhead: bool,
+    pub theme: String,
 }
 
 impl Default for ViewerUiOutcome {
@@ -1068,17 +1120,33 @@ impl Default for ViewerUiOutcome {
             top_px: 0,
             bottom_px: 0,
             scrollbar_px: 0,
+            playhead: false,
+            theme: "none".to_string(),
         }
     }
 }
 
 /// Render digital viewer / app screenshot UI chrome (top toolbar, bottom status/page-number
 /// bar, right vertical scrollbar) strictly outside `frame_content_bbox` (+4 px).
+#[allow(dead_code)]
 pub(crate) fn apply_viewer_ui_chrome(
     buf: &mut [f32],
     params: &DegradeParams,
     file_seed: u64,
     prob: f32,
+) -> ViewerUiOutcome {
+    apply_viewer_ui_chrome_v10(buf, params, file_seed, prob, false)
+}
+
+/// Extended `V10` digital viewer / app screenshot UI chrome:
+/// When `enhanced_v10 == true`, adds `>= 30%` vertical playhead / measure-highlight bar
+/// and `>= 20%` dark-mode / sepia viewport theme while keeping `enhanced_v10 == false` bit-exact.
+pub(crate) fn apply_viewer_ui_chrome_v10(
+    buf: &mut [f32],
+    params: &DegradeParams,
+    file_seed: u64,
+    prob: f32,
+    enhanced_v10: bool,
 ) -> ViewerUiOutcome {
     let mut out = ViewerUiOutcome::default();
     if prob <= 0.0 || params.width < 48 || params.height < 48 {
@@ -1263,7 +1331,158 @@ pub(crate) fn apply_viewer_ui_chrome(
     if out.top_px > 0 || out.bottom_px > 0 || out.scrollbar_px > 0 {
         out.style = style.to_string();
     }
+
+    if enhanced_v10 {
+        let mut v10_rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_VIEWER_UI ^ 0x5631_3000);
+        let y_start = out.top_px;
+        let y_end = h.saturating_sub(out.bottom_px);
+        let x_end = w.saturating_sub(out.scrollbar_px);
+
+        // 1. >= 20% dark-mode / sepia viewport theme (15% dark, 15% sepia, 70% light).
+        let theme_roll: f32 = v10_rng.gen();
+        if theme_roll < 0.15 {
+            out.theme = "dark".to_string();
+            for y in y_start..y_end {
+                let row = (y * w) as usize * 3;
+                for x in 0..x_end as usize {
+                    let i = row + x * 3;
+                    buf[i] = (24.0 + (255.0 - buf[i]) * 0.80).clamp(0.0, 255.0);
+                    buf[i + 1] = (26.0 + (255.0 - buf[i + 1]) * 0.81).clamp(0.0, 255.0);
+                    buf[i + 2] = (32.0 + (255.0 - buf[i + 2]) * 0.82).clamp(0.0, 255.0);
+                }
+            }
+        } else if theme_roll < 0.30 {
+            out.theme = "sepia".to_string();
+            for y in y_start..y_end {
+                let row = (y * w) as usize * 3;
+                for x in 0..x_end as usize {
+                    let i = row + x * 3;
+                    buf[i] = (buf[i] * 0.98 + 4.0).clamp(0.0, 255.0);
+                    buf[i + 1] = (buf[i + 1] * 0.92 + 2.0).clamp(0.0, 255.0);
+                    buf[i + 2] = (buf[i + 2] * 0.78).clamp(0.0, 255.0);
+                }
+            }
+        } else {
+            out.theme = "light".to_string();
+        }
+
+        // 2. >= 30% vertical playhead / measure-highlight bar (40% probability).
+        if v10_rng.gen::<f32>() < 0.40 && y_end > y_start + 8 && x_end > 24 {
+            out.playhead = true;
+            let is_band = v10_rng.gen_bool(0.5);
+            let bar_col = if out.theme == "dark" {
+                [80.0f32, 185.0, 245.0]
+            } else if v10_rng.gen_bool(0.5) {
+                [46.0f32, 134.0, 232.0]
+            } else {
+                [235.0f32, 152.0, 48.0]
+            };
+            let cx = v10_rng.gen_range((x_end / 6)..(x_end * 5 / 6).max(x_end / 6 + 1));
+            if is_band {
+                let bw = ((w as f32 * v10_rng.gen_range(0.03..0.07)).round() as u32).clamp(4, 48);
+                let bx0 = cx.saturating_sub(bw / 2);
+                let bx1 = (bx0 + bw).min(x_end);
+                let alpha = v10_rng.gen_range(0.14..0.24f32);
+                for y in y_start..y_end {
+                    for x in bx0..bx1 {
+                        let i = ((y * w + x) * 3) as usize;
+                        for c in 0..3 {
+                            buf[i + c] = (buf[i + c] * (1.0 - alpha) + bar_col[c] * alpha)
+                                .clamp(0.0, 255.0);
+                        }
+                    }
+                }
+            } else {
+                let pw = v10_rng.gen_range(2..=4u32);
+                let bx0 = cx.saturating_sub(pw / 2);
+                let bx1 = (bx0 + pw).min(x_end);
+                let alpha = v10_rng.gen_range(0.45..0.68f32);
+                for y in y_start..y_end {
+                    for x in bx0..bx1 {
+                        let i = ((y * w + x) * 3) as usize;
+                        for c in 0..3 {
+                            buf[i + c] = (buf[i + c] * (1.0 - alpha) + bar_col[c] * alpha)
+                                .clamp(0.0, 255.0);
+                        }
+                    }
+                }
+            }
+        }
+        if out.style == "none" && (out.playhead || out.theme != "light") {
+            out.style = style.to_string();
+        }
+    }
     out
+}
+
+/// `V10` — Purely geometric translucent diagonal watermark (`alpha <= 0.32`, residual ink
+/// contrast `>= 25%`, `0` OCR-leaking text tokens — uses parallel diagonal double-rules and
+/// repeating diamond/circle vector motifs only).
+/// Returns the applied watermark alpha (`0.0` when inactive).
+pub fn apply_diagonal_watermark(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    prob: f32,
+) -> f32 {
+    if prob <= 0.0 || w < 32 || h < 32 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return 0.0;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_DIAGONAL_WATERMARK);
+    if rng.gen::<f32>() >= prob.clamp(0.0, 1.0) {
+        return 0.0;
+    }
+    let alpha = rng.gen_range(0.14..=0.30f32).min(0.32);
+    let ang_deg = if rng.gen_bool(0.5) {
+        rng.gen_range(28.0..48.0f32)
+    } else {
+        rng.gen_range(-48.0..-28.0f32)
+    };
+    let rad = ang_deg.to_radians();
+    let (ca, sa) = (rad.cos(), rad.sin());
+    let tone = rng.gen_range(135.0..175.0f32);
+    let wm_col = [tone, tone + 2.0, (tone + 8.0).min(255.0)];
+    let min_d = w.min(h) as f32;
+    let pitch = (min_d * rng.gen_range(0.24..0.38)).max(24.0);
+    let band_half = (pitch * 0.075).clamp(1.5, 10.0);
+    let line_w = (min_d * 0.0045).clamp(1.0, 3.5);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        let row = (y * w) as usize * 3;
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            // Rotated coordinates `(u, v)` along and perpendicular to the diagonal axis.
+            let u = dx * ca + dy * sa;
+            let v = -dx * sa + dy * ca;
+            let vm = (v.rem_euclid(pitch)) - pitch * 0.5;
+            let um = (u.rem_euclid(pitch * 0.75)) - pitch * 0.375;
+
+            // Purely geometric vector strokes: parallel double-rules + diamond/ring motif (0 text).
+            let on_rules = (vm.abs() - band_half).abs() <= line_w;
+            let diamond_r = band_half * 0.65;
+            let d_diamond = (um.abs() + vm.abs() - diamond_r).abs();
+            let on_diamond = d_diamond <= line_w * 0.85;
+            if !on_rules && !on_diamond {
+                continue;
+            }
+            let i = row + (x as usize) * 3;
+            // Preserve residual ink contrast >= 25% (cap blend on dark ink <= 0.28).
+            let luma = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+            let a_eff = if luma < 120.0 {
+                alpha.min(0.28)
+            } else {
+                alpha
+            };
+            for c in 0..3 {
+                buf[i + c] = (buf[i + c] * (1.0 - a_eff) + wm_col[c] * a_eff).clamp(0.0, 255.0);
+            }
+        }
+    }
+    alpha
 }
 
 /// Explicit WhatsApp / messaging JPEG tail sampler (`q ∈ [40, 70]`, `P(q < 65) <= 0.60 * prob`).
@@ -1654,6 +1873,125 @@ mod tests {
                         "seed {seed}: pixel ({x},{y}) inside content bbox was modified"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_safe_library_stamp_grazes_at_target_rate_and_preserves_contrast() {
+        let (w, h) = (320u32, 240u32);
+        let mut params = DegradeParams {
+            width: w,
+            height: h,
+            src_width: w,
+            src_height: h,
+            orig_width: w,
+            orig_height: h,
+            frame_mode: "inset".to_string(),
+            frame_content_bbox: [24, 30, w - 25, h - 31],
+            ..Default::default()
+        };
+        params.scale_x = 1.0;
+        params.scale_y = 1.0;
+
+        let mut base = vec![240.0f32; (w * h * 3) as usize];
+        // Put dark header/staff ink along y=34 inside content bbox.
+        for x in 24..(w - 25) {
+            let idx = ((34 * w + x) * 3) as usize;
+            base[idx..idx + 3].copy_from_slice(&[20.0, 20.0, 20.0]);
+        }
+
+        let n = 120u64;
+        let mut grazed = 0u32;
+        for seed in 0..n {
+            let mut buf = base.clone();
+            let res = apply_binding_sliver_and_stamp_with_graze(&mut buf, &params, seed, 1.0, 0.30);
+            assert!(res.library_stamp_present);
+            if res.library_stamp_grazed {
+                grazed += 1;
+                // Because grazing stamp alpha <= 0.32, dark ink at y=34 must remain dark (luma < 100).
+                for x in 24..(w - 25) {
+                    let idx = ((34 * w + x) * 3) as usize;
+                    let l = 0.299 * buf[idx] + 0.587 * buf[idx + 1] + 0.114 * buf[idx + 2];
+                    assert!(
+                        l < 100.0,
+                        "seed {seed}: grazed stamp washed out dark ink at ({x},34): luma={l:.1}"
+                    );
+                }
+            }
+        }
+        let graze_rate = grazed as f32 / n as f32;
+        assert!(
+            (0.20..=0.42).contains(&graze_rate),
+            "expected ~30% stamp graze rate, got {graze_rate:.3} ({grazed}/{n})"
+        );
+    }
+
+    #[test]
+    fn viewer_ui_v10_adds_playhead_and_dark_sepia_themes_and_diagonal_watermark_is_safe() {
+        let (w, h) = (200u32, 240u32);
+        let mut params = DegradeParams {
+            width: w,
+            height: h,
+            src_width: w,
+            src_height: h,
+            orig_width: w,
+            orig_height: h,
+            frame_mode: "inset".to_string(),
+            frame_content_bbox: [24, 24, w - 25, h - 25],
+            ..Default::default()
+        };
+        params.scale_x = 1.0;
+        params.scale_y = 1.0;
+
+        let mut base = vec![244.0f32; (w * h * 3) as usize];
+        for y in (40..200).step_by(12) {
+            for x in 30..170 {
+                let idx = ((y * w + x) * 3) as usize;
+                base[idx..idx + 3].copy_from_slice(&[20.0, 20.0, 20.0]);
+            }
+        }
+
+        // 1. V10 viewer UI: >= 30% playhead and >= 20% dark/sepia themes over 200 seeds.
+        let n = 200u64;
+        let (mut playheads, mut dark_or_sepia) = (0u32, 0u32);
+        for seed in 0..n {
+            let mut buf = base.clone();
+            let ui = apply_viewer_ui_chrome_v10(&mut buf, &params, seed, 1.0, true);
+            assert_ne!(ui.style, "none");
+            if ui.playhead {
+                playheads += 1;
+            }
+            if matches!(ui.theme.as_str(), "dark" | "sepia") {
+                dark_or_sepia += 1;
+            }
+        }
+        let ph_rate = playheads as f32 / n as f32;
+        let ds_rate = dark_or_sepia as f32 / n as f32;
+        assert!(ph_rate >= 0.30, "playhead rate {ph_rate:.3} < 30%");
+        assert!(ds_rate >= 0.20, "dark/sepia theme rate {ds_rate:.3} < 20%");
+
+        // 2. Diagonal geometric watermark: alpha <= 0.32, deterministic, residual ink contrast >= 25%.
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let aa = apply_diagonal_watermark(&mut a, w, h, 42, 1.0);
+        let ab = apply_diagonal_watermark(&mut b, w, h, 42, 1.0);
+        assert_eq!(aa, ab);
+        assert_eq!(a, b);
+        assert!(aa > 0.0 && aa <= 0.32, "watermark alpha {aa} out of (0, 0.32]");
+        assert_ne!(a, base);
+
+        let orig_contrast = 244.0 - 20.0;
+        for y in (40..200).step_by(12) {
+            for x in (30..170).step_by(4) {
+                let i_ink = ((y * w + x) * 3) as usize;
+                let i_pap = (((y + 6) * w + x) * 3) as usize;
+                let l_ink = 0.299 * a[i_ink] + 0.587 * a[i_ink + 1] + 0.114 * a[i_ink + 2];
+                let l_pap = 0.299 * a[i_pap] + 0.587 * a[i_pap + 1] + 0.114 * a[i_pap + 2];
+                assert!(
+                    (l_pap - l_ink) >= 0.25 * orig_contrast,
+                    "diagonal watermark reduced contrast below 25% at ({x},{y})"
+                );
             }
         }
     }
