@@ -634,6 +634,15 @@ impl ProfileMix {
                 // V10 enhanced viewer UI + purely geometric diagonal translucent watermark.
                 cfg.realism.viewer_ui_enhanced_v10 = true;
                 cfg.realism.diagonal_watermark_prob = 0.08;
+                // VARIANCE.md v6.5 Tier-1/Tier-2 physical band-folder & archival scan distractors.
+                let mut bf = crate::band_folder::BandFolderConfig::variance_v65();
+                if matches!(
+                    profile,
+                    DocumentProfile::BookGutterBend | DocumentProfile::LibraryOverhead
+                ) {
+                    bf.comb_punch_prob = 0.0;
+                }
+                cfg.realism.band_folder = bf;
             }
         }
         Some(profile)
@@ -700,6 +709,7 @@ pub struct ConfigOverrides {
     pub low_page_fill_prob: Option<f32>,
     pub viewer_ui_chrome_prob: Option<f32>,
     pub binding_sliver_stamp_prob: Option<f32>,
+    pub band_folder: Option<crate::band_folder::BandFolderConfig>,
 }
 
 impl ConfigOverrides {
@@ -782,6 +792,9 @@ impl ConfigOverrides {
         }
         if let Some(p) = self.binding_sliver_stamp_prob {
             cfg.realism.binding_sliver_stamp_prob = p;
+        }
+        if let Some(bf) = self.band_folder {
+            cfg.realism.band_folder = bf;
         }
     }
 }
@@ -976,6 +989,7 @@ pub struct DegraderBuilder {
     whatsapp_jpeg_tail_prob: Option<f32>,
     sticky_prob: Option<f32>,
     spiral_prob: Option<f32>,
+    band_folder: Option<crate::band_folder::BandFolderConfig>,
 }
 
 impl Default for DegraderBuilder {
@@ -1002,6 +1016,7 @@ impl Default for DegraderBuilder {
             whatsapp_jpeg_tail_prob: None,
             sticky_prob: None,
             spiral_prob: None,
+            band_folder: None,
         }
     }
 }
@@ -1077,6 +1092,12 @@ impl DegraderBuilder {
     /// Override fine-grained [`StageToggles`] directly.
     pub fn toggles(mut self, toggles: StageToggles) -> Self {
         self.toggles = Some(toggles);
+        self
+    }
+
+    /// Override `VARIANCE.md v6.5` physical band-folder & archival scan distractor config.
+    pub fn band_folder(mut self, band_folder: crate::band_folder::BandFolderConfig) -> Self {
+        self.band_folder = Some(band_folder);
         self
     }
 
@@ -1188,6 +1209,7 @@ impl DegraderBuilder {
             whatsapp_jpeg_tail_prob: self.whatsapp_jpeg_tail_prob,
             sticky_prob: self.sticky_prob,
             spiral_prob: self.spiral_prob,
+            band_folder: self.band_folder,
             ..ConfigOverrides::default()
         };
         overrides.apply_to(&mut cfg);
@@ -2082,5 +2104,86 @@ mod tests {
         assert_eq!(p.chromatic_ink, "none");
         assert_eq!(p.verso_mode, "none");
         assert!(!p.phi_clean_anchor);
+    }
+
+    #[test]
+    fn variance_v65_band_folder_distractors_end_to_end_determinism_coverage_and_guards() {
+        let degrader = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV5)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .expect("VarianceV5 builder must succeed");
+
+        let page = sample_doc(160, 180);
+
+        // 1. Determinism check on band_folder params & pixels.
+        let r1 = degrader.degrade_image(&page, 424242).unwrap();
+        let r2 = degrader.degrade_image(&page, 424242).unwrap();
+        assert_eq!(r1.image.as_raw(), r2.image.as_raw());
+        assert_eq!(r1.params.band_folder, r2.params.band_folder);
+
+        // 2. Across N=160 seeds, all 5 band-folder distractors must fire at bounded rates
+        //    and serialize cleanly in DegradeParams JSON.
+        const N: usize = 160;
+        let mut comb_hits = 0usize;
+        let mut stamp_hits = 0usize;
+        let mut fold_hits = 0usize;
+        let mut ditto_hits = 0usize;
+        let mut border_hits = 0usize;
+
+        for i in 0..N {
+            let seed = 88_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+            let res = degrader.degrade_image(&page, seed).unwrap();
+            let bf = &res.params.band_folder;
+            if bf.comb_punch_count > 0 {
+                comb_hits += 1;
+            }
+            if bf.band_stamp_present {
+                stamp_hits += 1;
+                assert!(bf.band_stamp_alpha <= 0.42 + 1e-5);
+            }
+            if bf.booklet_fold_axis != "none" {
+                fold_hits += 1;
+            }
+            if bf.ditto_copy_present {
+                ditto_hits += 1;
+            }
+            if bf.copier_border_edges != 0 {
+                border_hits += 1;
+                assert!((1..=2).contains(&bf.copier_border_edges.count_ones()));
+            }
+            if i == 0 {
+                let json = serde_json::to_string(&res.params).expect("serialize DegradeParams");
+                assert!(json.contains("\"band_folder\""));
+                let back: crate::DegradeParams =
+                    serde_json::from_str(&json).expect("deserialize DegradeParams");
+                assert_eq!(back.band_folder, res.params.band_folder);
+            }
+        }
+
+        assert!(
+            comb_hits > 0 && stamp_hits > 0 && fold_hits > 0 && ditto_hits > 0 && border_hits > 0,
+            "expected all 5 v6.5 band-folder distractors to fire in VarianceV5: comb={comb_hits}, stamp={stamp_hits}, fold={fold_hits}, ditto={ditto_hits}, border={border_hits}"
+        );
+
+        // 3. CameraOnly strictly skips ditto_copy_tint even when forced to prob=1.0.
+        let cam = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile(DocumentProfile::CameraOnly)
+            .scale_min(1.0)
+            .band_folder(crate::band_folder::BandFolderConfig {
+                enabled: true,
+                ditto_copy_prob: 1.0,
+                ..crate::band_folder::BandFolderConfig::disabled()
+            })
+            .build()
+            .unwrap();
+        let cam_res = cam.degrade_image(&page, 77).unwrap();
+        assert!(
+            !cam_res.params.band_folder.ditto_copy_present,
+            "CameraOnly must bypass ditto_copy_tint via skip_ink_degrade"
+        );
     }
 }

@@ -41,6 +41,7 @@
 //! # Ok::<(), doc_photo_degrade::DegradeError>(())
 //! ```
 
+pub mod band_folder;
 pub mod banks;
 pub mod capture;
 pub mod codecs;
@@ -56,6 +57,7 @@ pub mod reproject;
 pub mod variance_v3;
 pub mod wear;
 
+pub use band_folder::{BandFolderConfig, BandFolderContext, BandFolderParams};
 pub use banks::{PaperWeaveProfile, WeaveStock};
 pub use capture::{CaptureParams, SpiralBindingParams};
 pub use codecs::{collect_inputs, decode_image, encode_jpeg, write_artifact};
@@ -353,6 +355,26 @@ impl DegradeConfig {
             ("diagonal_watermark_prob", self.realism.diagonal_watermark_prob),
             ("structured_shadow_prob", self.realism.structured_shadow_prob),
             ("dual_cct_split_prob", self.realism.dual_cct_split_prob),
+            (
+                "band_folder.comb_punch_prob",
+                self.realism.band_folder.comb_punch_prob,
+            ),
+            (
+                "band_folder.band_stamp_prob",
+                self.realism.band_folder.band_stamp_prob,
+            ),
+            (
+                "band_folder.booklet_fold_prob",
+                self.realism.band_folder.booklet_fold_prob,
+            ),
+            (
+                "band_folder.ditto_copy_prob",
+                self.realism.band_folder.ditto_copy_prob,
+            ),
+            (
+                "band_folder.copier_border_prob",
+                self.realism.band_folder.copier_border_prob,
+            ),
         ] {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
@@ -843,6 +865,12 @@ pub struct DegradeParams {
     /// Dual-CCT spatial lighting split temperatures in Kelvin `[k_warm, k_cool]` (`[0, 0]` = off, `V3`).
     #[serde(default)]
     pub dual_cct_kelvin: [u32; 2],
+
+    // --- Wave 6: VARIANCE.md v6.5 Physical Band-Folder & Archival Scan Distractors ---
+    /// Recorded provenance for `VARIANCE.md v6.5` Tier-1 / Tier-2 physical band-folder
+    /// and archival scan distractors.
+    #[serde(default)]
+    pub band_folder: BandFolderParams,
 }
 
 /// Degrade an in-memory `RgbImage` on the CPU backend.
@@ -3341,6 +3369,7 @@ fn degrade_image_inner(
         structured_shadow_kind,
         structured_shadow_strength,
         dual_cct_kelvin,
+        band_folder: BandFolderParams::default(),
     };
 
     let occluder =
@@ -3358,7 +3387,7 @@ fn degrade_image_inner(
         &occluder,
         file_seed,
     );
-    let out_avail_margins = {
+    let (out_avail_margins, out_content_bbox) = {
         let safe_x = ((frame_safe_px as f32) * scale_x).ceil().max(2.0) as u32;
         let safe_y = ((frame_safe_px as f32) * scale_y).ceil().max(2.0) as u32;
         let mut avail_left = ((frame_quiet_px[0]
@@ -3381,6 +3410,7 @@ fn degrade_image_inner(
             .saturating_sub(frame_safe_px)) as f32
             * scale_y)
             .floor() as u32;
+        let mut projected_cbox: Option<[u32; 4]> = None;
         let [cx0, cy0, cx1, cy1] = params.frame_content_bbox;
         if cx1 > cx0 && cy1 > cy0 {
             let rctx = reproject::ReprojectContext::new(&params);
@@ -3405,6 +3435,7 @@ fn degrade_image_inner(
             let ox1 = (max_x.ceil().max(0.0) as u32).min(w.saturating_sub(1));
             let oy1 = (max_y.ceil().max(0.0) as u32).min(h.saturating_sub(1));
             if ox1 > ox0 && oy1 > oy0 {
+                projected_cbox = Some([ox0, oy0, ox1, oy1]);
                 avail_left = avail_left.min(ox0.saturating_sub(safe_x));
                 avail_top = avail_top.min(oy0.saturating_sub(safe_y));
                 avail_right = avail_right.min(
@@ -3419,7 +3450,7 @@ fn degrade_image_inner(
                 );
             }
         }
-        [avail_left, avail_top, avail_right, avail_bottom]
+        ([avail_left, avail_top, avail_right, avail_bottom], projected_cbox)
     };
     if cfg.realism.spiral_prob > 0.0 && s > 0.05 {
         let desk_rgb = realism::desk_base_rgb(&desk_surface);
@@ -3515,6 +3546,29 @@ fn degrade_image_inner(
         file_seed,
         cfg.realism.diagonal_watermark_prob,
     );
+    if cfg.realism.band_folder.enabled {
+        let bf_ctx = band_folder::BandFolderContext {
+            avail_margins: out_avail_margins,
+            content_bbox: out_content_bbox,
+            desk_rgb: realism::desk_base_rgb(&desk_surface),
+            strength: s,
+            has_existing_binding: params.spiral_binding.enabled || params.spiral_binding_coils > 0,
+            has_existing_stamp: params.library_stamp_present,
+            skip_ditto_tint: cfg.realism.skip_ink_degrade
+                || params.polarity != 1
+                || params.phi_clean_anchor
+                || (params.chromatic_ink != "none" && !params.chromatic_ink.is_empty()),
+            has_existing_scanner_border: params.scanner_edge_mask != 0,
+        };
+        params.band_folder = band_folder::apply_band_folder_distractors(
+            &mut buf,
+            w,
+            h,
+            file_seed,
+            &cfg.realism.band_folder,
+            &bf_ctx,
+        );
+    }
     params.binding_mode = if params.spiral_binding.enabled {
         if params.spiral_binding.style == capture::SPIRAL_STYLE_PLASTIC_COMB {
             "comb".to_string()
@@ -3532,6 +3586,14 @@ fn degrade_image_inner(
             "right" => "spiral_right".to_string(),
             "top" => "spiral_top".to_string(),
             _ => "spiral_left".to_string(),
+        }
+    } else if params.band_folder.comb_punch_count > 0 {
+        if params.band_folder.comb_punch_shape == "rounded_rect" {
+            "comb".to_string()
+        } else if params.band_folder.comb_punch_edge == "top" {
+            "spiral_top".to_string()
+        } else {
+            "spiral_left".to_string()
         }
     } else if cfg.capture_profile == "book-gutter-bend" || params.curl_side == "spine" {
         "book_gutter".to_string()

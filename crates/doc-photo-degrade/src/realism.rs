@@ -217,6 +217,12 @@ pub struct RealismConfig {
     pub structured_shadow_prob: f32,
     /// `V3` probability of `2400K↔8000K` dual-CCT spatial lighting split (`0.0` default).
     pub dual_cct_split_prob: f32,
+
+    // --- Wave 6: VARIANCE.md v6.5 Physical Band-Folder & Archival Scan Distractors (default-off) ---
+    /// `VARIANCE.md v6.5` Tier-1 / Tier-2 physical band-folder & archival scan distractors
+    /// (comb/spiral punch holes, translucent rubber library/band stamps, 2-up booklet fold crease,
+    /// faded purple ditto copy tint, and photocopier-lid black margin border).
+    pub band_folder: crate::band_folder::BandFolderConfig,
 }
 
 impl Default for RealismConfig {
@@ -292,6 +298,7 @@ impl RealismConfig {
             diagonal_watermark_prob: 0.0,
             structured_shadow_prob: 0.0,
             dual_cct_split_prob: 0.0,
+            band_folder: crate::band_folder::BandFolderConfig::disabled(),
         }
     }
 
@@ -361,6 +368,7 @@ impl RealismConfig {
             diagonal_watermark_prob: 0.0,
             structured_shadow_prob: 0.0,
             dual_cct_split_prob: 0.0,
+            band_folder: crate::band_folder::BandFolderConfig::disabled(),
         }
     }
 
@@ -432,7 +440,14 @@ impl RealismConfig {
             diagonal_watermark_prob: 0.0,
             structured_shadow_prob: 0.0,
             dual_cct_split_prob: 0.0,
+            band_folder: crate::band_folder::BandFolderConfig::disabled(),
         }
+    }
+
+    /// Enable `VARIANCE.md v6.5` Tier-1 / Tier-2 physical band-folder and archival
+    /// scan distractors at their conservative default probabilities.
+    pub fn enable_band_folder_v65(&mut self) {
+        self.band_folder = crate::band_folder::BandFolderConfig::variance_v65();
     }
 
     /// Enable all 7 `VARIANCE.md` v3 §4.3 real-world capture artifacts and the
