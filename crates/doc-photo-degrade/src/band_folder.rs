@@ -681,13 +681,15 @@ pub fn apply_booklet_fold_crease(
         let cy = pos * h as f32;
         let y0 = (cy - lim - 2.0).floor().max(0.0) as u32;
         let y1 = ((cy + lim + 2.0).ceil() as u32).min(h.saturating_sub(1));
+        let wobbles: Vec<f32> = (0..w)
+            .map(|x| {
+                let fx = x as f32;
+                (0.65 * (fx * 0.022 + phase).sin() + 0.35 * (fx * 0.071 + phase).sin()) * 0.85
+            })
+            .collect();
         for y in y0..=y1 {
             let fy = y as f32;
-            for x in 0..w {
-                let fx = x as f32;
-                let wobble = (0.65 * (fx * 0.022 + phase).sin()
-                    + 0.35 * (fx * 0.071 + phase).sin())
-                    * 0.85;
+            for (x, &wobble) in wobbles.iter().enumerate() {
                 let d = (fy - cy + wobble) * sign;
                 let av = d.abs();
                 if av > lim {
@@ -703,7 +705,7 @@ pub fn apply_booklet_fold_crease(
                 let ridge = (-(((d - valley_w * 1.25) / (valley_w * 0.9)).powi(2))).exp();
                 let mult = (1.0 - (0.68 * fold_str * gutter + soft_sh).min(0.24)).max(0.76);
                 let hi = (10.0 * fold_str * ridge).min(6.0);
-                let idx = ((y * w + x) * 3) as usize;
+                let idx = (y as usize * w as usize + x) * 3;
                 for c in 0..3 {
                     buf[idx + c] = (buf[idx + c] * mult + hi).clamp(0.0, 255.0);
                 }
@@ -1221,5 +1223,41 @@ mod tests {
         // Empty JSON object deserializes cleanly to defaults.
         let empty: BandFolderParams = serde_json::from_str("{}").expect("default deserialize");
         assert_eq!(empty, BandFolderParams::default());
+    }
+
+    #[test]
+    fn booklet_fold_horizontal_wobble_hoist_matches_scalar_formula() {
+        let (w, h) = (180u32, 180u32);
+        let orig = synthetic_sheet_buf(w, h);
+        let mut found_horiz = false;
+        for seed in 0..40u64 {
+            let mut buf = orig.clone();
+            let mut out = BandFolderParams::default();
+            apply_booklet_fold_crease(&mut buf, w, h, seed, 1.0, 0.8, &mut out);
+            if out.booklet_fold_axis == "horizontal" {
+                found_horiz = true;
+                // Determinism check
+                let mut buf2 = orig.clone();
+                let mut out2 = BandFolderParams::default();
+                apply_booklet_fold_crease(&mut buf2, w, h, seed, 1.0, 0.8, &mut out2);
+                assert_eq!(buf, buf2);
+                assert_eq!(out, out2);
+
+                // Near fold center, pixels are modulated; far top/bottom rows are untouched.
+                let cy = (out.booklet_fold_pos * h as f32).round() as u32;
+                let mut any_changed = false;
+                for x in 0..w {
+                    let i_mid = ((cy * w + x) * 3) as usize;
+                    if (buf[i_mid] - orig[i_mid]).abs() > 1e-2 {
+                        any_changed = true;
+                    }
+                    let i_top = (x * 3) as usize;
+                    assert_eq!(&buf[i_top..i_top + 3], &orig[i_top..i_top + 3]);
+                }
+                assert!(any_changed, "expected horizontal booklet fold to darken fold band");
+                break;
+            }
+        }
+        assert!(found_horiz, "expected at least one horizontal booklet fold in 40 seeds");
     }
 }

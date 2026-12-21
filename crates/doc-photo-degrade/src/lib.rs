@@ -2721,43 +2721,46 @@ fn degrade_image_inner(
     if defocus_tail_active {
         field_curvature = 0.0;
     }
+    if defocus_tail_active {
+        if blur_sigma > 0.05 {
+            gaussian_blur_rgb_f32_apply(&mut buf, w, h, blur_sigma, |_y, dst_row, blur_row| {
+                for (dst_px, bl_px) in dst_row
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(blur_row.as_chunks::<3>().0.iter())
+                {
+                    let (sr, sg, sb) = (dst_px[0], dst_px[1], dst_px[2]);
+                    let (br, bg, bb) = (bl_px[0], bl_px[1], bl_px[2]);
+                    let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+                    let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
+                    if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
+                        let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
+                        if blur_luma > max_blur_luma {
+                            let alpha_orig = ((blur_luma - max_blur_luma)
+                                / (blur_luma - orig_luma).max(1e-4))
+                            .clamp(0.0, 1.0);
+                            dst_px[0] =
+                                (br * (1.0 - alpha_orig) + sr * alpha_orig).clamp(0.0, 255.0);
+                            dst_px[1] =
+                                (bg * (1.0 - alpha_orig) + sg * alpha_orig).clamp(0.0, 255.0);
+                            dst_px[2] =
+                                (bb * (1.0 - alpha_orig) + sb * alpha_orig).clamp(0.0, 255.0);
+                            continue;
+                        }
+                    }
+                    dst_px[0] = br.clamp(0.0, 255.0);
+                    dst_px[1] = bg.clamp(0.0, 255.0);
+                    dst_px[2] = bb.clamp(0.0, 255.0);
+                }
+            });
+        }
+    }
     if !use_gpu {
         let tilt_branch = focus_mode == "tilt" && tilt_sigma > 0.05;
         let eff_sigma = if tilt_branch { tilt_sigma } else { blur_sigma };
-        if eff_sigma > 0.05 {
-            if defocus_tail_active {
-                gaussian_blur_rgb_f32_apply(&mut buf, w, h, eff_sigma, |_y, dst_row, blur_row| {
-                    for (dst_px, bl_px) in dst_row
-                        .as_chunks_mut::<3>()
-                        .0
-                        .iter_mut()
-                        .zip(blur_row.as_chunks::<3>().0.iter())
-                    {
-                        let (sr, sg, sb) = (dst_px[0], dst_px[1], dst_px[2]);
-                        let (br, bg, bb) = (bl_px[0], bl_px[1], bl_px[2]);
-                        let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
-                        let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
-                        if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
-                            let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
-                            if blur_luma > max_blur_luma {
-                                let alpha_orig = ((blur_luma - max_blur_luma)
-                                    / (blur_luma - orig_luma).max(1e-4))
-                                .clamp(0.0, 1.0);
-                                dst_px[0] =
-                                    (br * (1.0 - alpha_orig) + sr * alpha_orig).clamp(0.0, 255.0);
-                                dst_px[1] =
-                                    (bg * (1.0 - alpha_orig) + sg * alpha_orig).clamp(0.0, 255.0);
-                                dst_px[2] =
-                                    (bb * (1.0 - alpha_orig) + sb * alpha_orig).clamp(0.0, 255.0);
-                                continue;
-                            }
-                        }
-                        dst_px[0] = br.clamp(0.0, 255.0);
-                        dst_px[1] = bg.clamp(0.0, 255.0);
-                        dst_px[2] = bb.clamp(0.0, 255.0);
-                    }
-                });
-            } else if tilt_branch || field_curvature > 0.0 {
+        if !defocus_tail_active && eff_sigma > 0.05 {
+            if tilt_branch {
                 let max_r = (0.5 * wf.hypot(hf)).max(1.0);
                 let ocx = wf * ca_optical_center[0];
                 let ocy = hf * ca_optical_center[1];
@@ -2766,30 +2769,41 @@ fn degrade_image_inner(
                 let inv_wf = 1.0 / wf.max(1.0);
                 let inv_hf = 1.0 / hf.max(1.0);
                 let step_x = fnx * inv_wf;
+                let has_fc = field_curvature > 0.0;
                 gaussian_blur_rgb_f32_apply(&mut buf, w, h, eff_sigma, |y, dst_row, blur_row| {
                     let uy = (y as f32) * inv_hf - focus_y;
                     let mut proj = -focus_x * fnx + uy * fny;
                     let rny = (y as f32 - ocy) / max_r;
+                    let rny2 = rny * rny;
                     for x in 0..w {
-                        let m_base = if tilt_branch {
-                            let mt = ((proj.abs() - focus_h) / 0.08).clamp(0.0, 1.0);
-                            mt * mt * (3.0 - 2.0 * mt)
-                        } else {
-                            0.45
-                        };
+                        let mt = ((proj.abs() - focus_h) / 0.08).clamp(0.0, 1.0);
+                        let mut m = mt * mt * (3.0 - 2.0 * mt);
                         proj += step_x;
-                        let m = if field_curvature > 0.0 {
+                        if has_fc {
                             let rnx = (x as f32 - ocx) / max_r;
-                            let t = (((rnx * rnx + rny * rny) - 0.20) / 0.80).clamp(0.0, 1.0);
+                            let t = (((rnx * rnx + rny2) - 0.20) / 0.80).clamp(0.0, 1.0);
                             let m_fc = field_curvature * t * t * (3.0 - 2.0 * t);
-                            if tilt_branch {
-                                m_base.max(m_fc)
-                            } else {
-                                (0.45 + 0.55 * m_fc).clamp(0.0, 1.0)
-                            }
-                        } else {
-                            m_base
-                        };
+                            m = m.max(m_fc);
+                        }
+                        let i = (x as usize) * 3;
+                        for c in 0..3 {
+                            dst_row[i + c] =
+                                (dst_row[i + c] * (1.0 - m) + blur_row[i + c] * m).clamp(0.0, 255.0);
+                        }
+                    }
+                });
+            } else if field_curvature > 0.0 {
+                let max_r = (0.5 * wf.hypot(hf)).max(1.0);
+                let ocx = wf * ca_optical_center[0];
+                let ocy = hf * ca_optical_center[1];
+                gaussian_blur_rgb_f32_apply(&mut buf, w, h, eff_sigma, |y, dst_row, blur_row| {
+                    let rny = (y as f32 - ocy) / max_r;
+                    let rny2 = rny * rny;
+                    for x in 0..w {
+                        let rnx = (x as f32 - ocx) / max_r;
+                        let t = (((rnx * rnx + rny2) - 0.20) / 0.80).clamp(0.0, 1.0);
+                        let m_fc = field_curvature * t * t * (3.0 - 2.0 * t);
+                        let m = (0.45 + 0.55 * m_fc).clamp(0.0, 1.0);
                         let i = (x as usize) * 3;
                         for c in 0..3 {
                             dst_row[i + c] =
@@ -2980,42 +2994,8 @@ fn degrade_image_inner(
     tick!("lighting");
 
     // --- 5b. chromatic aberration (legacy linear or off-axis cubic radial) ---
-    if ca_px > 0.05 && !use_gpu {
-        let src = buf.clone();
-        if ca_cubic_weight > 0.0 {
-            let ocx = wf * ca_optical_center[0];
-            let ocy = hf * ca_optical_center[1];
-            let max_r = (0.5 * wf.hypot(hf)).max(1.0);
-            for y in 0..h {
-                let ny = (y as f32 - ocy) / max_r;
-                for x in 0..w {
-                    let nx = (x as f32 - ocx) / max_r;
-                    let r2 = (nx * nx + ny * ny).min(1.5);
-                    let gain = ((1.0 - ca_cubic_weight) + ca_cubic_weight * r2) * ca_px;
-                    let sx = nx * gain;
-                    let sy = ny * gain;
-                    let r = sample_bilinear(&src, w, h, x as f32 - 0.90 * sx, y as f32 - 0.90 * sy);
-                    let b = sample_bilinear(&src, w, h, x as f32 + 1.15 * sx, y as f32 + 1.15 * sy);
-                    let i = ((y * w + x) * 3) as usize;
-                    buf[i] = r[0].clamp(0.0, 255.0);
-                    buf[i + 2] = b[2].clamp(0.0, 255.0);
-                }
-            }
-        } else {
-            for y in 0..h {
-                for x in 0..w {
-                    let dx = (x as f32 - wf / 2.0) / wf.max(1.0);
-                    let dy = (y as f32 - hf / 2.0) / hf.max(1.0);
-                    let r =
-                        sample_bilinear(&src, w, h, x as f32 - dx * ca_px, y as f32 - dy * ca_px);
-                    let b =
-                        sample_bilinear(&src, w, h, x as f32 + dx * ca_px, y as f32 + dy * ca_px);
-                    let i = ((y * w + x) * 3) as usize;
-                    buf[i] = r[0].clamp(0.0, 255.0);
-                    buf[i + 2] = b[2].clamp(0.0, 255.0);
-                }
-            }
-        }
+    if ca_px > 0.05 && !use_gpu && w > 0 && h > 0 {
+        apply_chromatic_aberration_cpu(&mut buf, w, h, ca_px, ca_optical_center, ca_cubic_weight);
     }
 
     // GPU path (optics chain): execute blur -> lighting -> CA BEFORE CPU Stage 5c
@@ -3061,7 +3041,7 @@ fn degrade_image_inner(
             ca_px,
             ca_optical_center,
             ca_cubic_weight,
-            run_blur: tilt_branch || blur_sigma > 0.05,
+            run_blur: !defocus_tail_active && (tilt_branch || blur_sigma > 0.05),
             run_light: true,
             run_ca: ca_px > 0.05,
             tilt_active: tilt_branch,
@@ -3677,8 +3657,18 @@ fn degrade_image_inner(
             &cfg.realism.band_folder,
             &bf_ctx,
         );
-        params.band_folder.copier_border_edges = early_copier_border.copier_border_edges;
-        params.band_folder.copier_border_width_px = early_copier_border.copier_border_width_px;
+        let cb_edges = mask_cropped_copier_border_edges(
+            early_copier_border.copier_border_edges,
+            early_copier_border.copier_border_width_px,
+            frame_mode,
+            frame_cut_px,
+        );
+        params.band_folder.copier_border_edges = cb_edges;
+        params.band_folder.copier_border_width_px = if cb_edges == 0 {
+            0
+        } else {
+            early_copier_border.copier_border_width_px
+        };
     }
     params.binding_mode = if params.spiral_binding.enabled {
         if params.spiral_binding.style == capture::SPIRAL_STYLE_PLASTIC_COMB {
@@ -3865,6 +3855,152 @@ fn gauss(rng: &mut ChaCha8Rng) -> f32 {
 fn clamp_buf(buf: &mut [f32]) {
     for v in buf.iter_mut() {
         *v = v.clamp(0.0, 255.0);
+    }
+}
+
+/// Clear `copier_border_edges` bits whose edge was completely cropped off by `tight` framing.
+fn mask_cropped_copier_border_edges(
+    edges: u8,
+    border_width_px: u32,
+    frame_mode: &str,
+    frame_cut_px: [u32; 4],
+) -> u8 {
+    if frame_mode != "tight" || edges == 0 || border_width_px == 0 {
+        return edges;
+    }
+    let mut out = edges;
+    if frame_cut_px[0] >= border_width_px {
+        out &= !1;
+    }
+    if frame_cut_px[2] >= border_width_px {
+        out &= !2;
+    }
+    if frame_cut_px[1] >= border_width_px {
+        out &= !4;
+    }
+    if frame_cut_px[3] >= border_width_px {
+        out &= !8;
+    }
+    out
+}
+
+/// Stage 5b chromatic aberration on CPU using a `(2 * max_dy + 1)`-row rolling ring buffer.
+fn apply_chromatic_aberration_cpu(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    ca_px: f32,
+    ca_optical_center: [f32; 2],
+    ca_cubic_weight: f32,
+) {
+    if w == 0 || h == 0 || ca_px <= 0.05 {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let max_dy = if ca_cubic_weight > 0.0 {
+        let ocy = hf * ca_optical_center[1];
+        let max_r = (0.5 * wf.hypot(hf)).max(1.0);
+        let max_ny = (ocy.abs().max((hf - ocy).abs())) / max_r;
+        let max_gain = (1.0 - ca_cubic_weight)
+            .abs()
+            .max((1.0 + 0.5 * ca_cubic_weight).abs())
+            * ca_px;
+        ((1.15 * max_ny * max_gain).ceil() as usize) + 1
+    } else {
+        ((0.5 * ca_px).ceil() as usize) + 1
+    };
+    let row_stride = (w as usize) * 3;
+    let ring_rows = (2 * max_dy + 1).min(h as usize);
+    let mut ring = vec![0.0f32; ring_rows * row_stride];
+    let init_end = max_dy.min((h as usize).saturating_sub(1));
+    for ry in 0..=init_end {
+        let dst_off = (ry % ring_rows) * row_stride;
+        let src_off = ry * row_stride;
+        ring[dst_off..dst_off + row_stride].copy_from_slice(&buf[src_off..src_off + row_stride]);
+    }
+    let sample_ring = |ring_buf: &[f32], sx: f32, sy: f32| -> [f32; 3] {
+        let x0 = sx.floor() as i64;
+        let y0 = sy.floor() as i64;
+        let fx = sx - x0 as f32;
+        let fy = sy - y0 as f32;
+        if x0 >= 0 && y0 >= 0 && x0 + 1 < w as i64 && y0 + 1 < h as i64 {
+            let row0 = &ring_buf[(y0 as usize % ring_rows) * row_stride..];
+            let row1 = &ring_buf[((y0 as usize + 1) % ring_rows) * row_stride..];
+            let ix = (x0 as usize) * 3;
+            let t00 = [row0[ix], row0[ix + 1], row0[ix + 2]];
+            let t10 = [row0[ix + 3], row0[ix + 4], row0[ix + 5]];
+            let t01 = [row1[ix], row1[ix + 1], row1[ix + 2]];
+            let t11 = [row1[ix + 3], row1[ix + 4], row1[ix + 5]];
+            return geometry::blend4(t00, t10, t01, t11, fx, fy);
+        }
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let at = |xx: i64, yy: i64| -> f32 {
+                if xx < 0 || yy < 0 || xx >= w as i64 || yy >= h as i64 {
+                    geometry::PAPER_BG[c]
+                } else {
+                    let row = &ring_buf[(yy as usize % ring_rows) * row_stride..];
+                    row[(xx as usize) * 3 + c]
+                }
+            };
+            let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
+            let bot = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
+            out[c] = top * (1.0 - fy) + bot * fy;
+        }
+        out
+    };
+    if ca_cubic_weight > 0.0 {
+        let ocx = wf * ca_optical_center[0];
+        let ocy = hf * ca_optical_center[1];
+        let max_r = (0.5 * wf.hypot(hf)).max(1.0);
+        for y in 0..h {
+            if y > 0 {
+                let load_y = (y as usize) + max_dy;
+                if load_y < h as usize {
+                    let dst_off = (load_y % ring_rows) * row_stride;
+                    let src_off = load_y * row_stride;
+                    ring[dst_off..dst_off + row_stride]
+                        .copy_from_slice(&buf[src_off..src_off + row_stride]);
+                }
+            }
+            let ny = (y as f32 - ocy) / max_r;
+            for x in 0..w {
+                let nx = (x as f32 - ocx) / max_r;
+                let r2 = (nx * nx + ny * ny).min(1.5);
+                let gain = ((1.0 - ca_cubic_weight) + ca_cubic_weight * r2) * ca_px;
+                let sx = nx * gain;
+                let sy = ny * gain;
+                let r = sample_ring(&ring, x as f32 - 0.90 * sx, y as f32 - 0.90 * sy);
+                let b = sample_ring(&ring, x as f32 + 1.15 * sx, y as f32 + 1.15 * sy);
+                let i = ((y * w + x) * 3) as usize;
+                buf[i] = r[0].clamp(0.0, 255.0);
+                buf[i + 2] = b[2].clamp(0.0, 255.0);
+            }
+        }
+    } else {
+        let w_den = wf.max(1.0);
+        let h_den = hf.max(1.0);
+        for y in 0..h {
+            if y > 0 {
+                let load_y = (y as usize) + max_dy;
+                if load_y < h as usize {
+                    let dst_off = (load_y % ring_rows) * row_stride;
+                    let src_off = load_y * row_stride;
+                    ring[dst_off..dst_off + row_stride]
+                        .copy_from_slice(&buf[src_off..src_off + row_stride]);
+                }
+            }
+            let dy = (y as f32 - hf / 2.0) / h_den;
+            for x in 0..w {
+                let dx = (x as f32 - wf / 2.0) / w_den;
+                let r = sample_ring(&ring, x as f32 - dx * ca_px, y as f32 - dy * ca_px);
+                let b = sample_ring(&ring, x as f32 + dx * ca_px, y as f32 + dy * ca_px);
+                let i = ((y * w + x) * 3) as usize;
+                buf[i] = r[0].clamp(0.0, 255.0);
+                buf[i + 2] = b[2].clamp(0.0, 255.0);
+            }
+        }
     }
 }
 
@@ -4735,6 +4871,181 @@ mod tests {
         assert!(
             (sum_orig - sum_blur).abs() < 1e-1,
             "sum_orig={sum_orig}, sum_blur={sum_blur}"
+        );
+    }
+
+    #[test]
+    fn chromatic_aberration_ring_buffer_matches_full_clone_exact() {
+        let (w, h) = (96u32, 72u32);
+        let mut base = vec![0.0f32; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                base[i] = ((x * 7 + y * 3) % 256) as f32;
+                base[i + 1] = ((x * 5 + y * 11) % 256) as f32;
+                base[i + 2] = ((x * 13 + y * 17) % 256) as f32;
+            }
+        }
+
+        for &(cubic_w, center, ca_px) in &[
+            (0.75f32, [0.46f32, 0.55f32], 3.2f32),
+            (0.0f32, [0.5f32, 0.5f32], 2.8f32),
+        ] {
+            let mut ring_out = base.clone();
+            apply_chromatic_aberration_cpu(&mut ring_out, w, h, ca_px, center, cubic_w);
+
+            let mut ref_out = base.clone();
+            let wf = w as f32;
+            let hf = h as f32;
+            if cubic_w > 0.0 {
+                let ocx = wf * center[0];
+                let ocy = hf * center[1];
+                let max_r = (0.5 * wf.hypot(hf)).max(1.0);
+                for y in 0..h {
+                    let ny = (y as f32 - ocy) / max_r;
+                    for x in 0..w {
+                        let nx = (x as f32 - ocx) / max_r;
+                        let r2 = (nx * nx + ny * ny).min(1.5);
+                        let gain = ((1.0 - cubic_w) + cubic_w * r2) * ca_px;
+                        let sx = nx * gain;
+                        let sy = ny * gain;
+                        let r = sample_bilinear(
+                            &base,
+                            w,
+                            h,
+                            x as f32 - 0.90 * sx,
+                            y as f32 - 0.90 * sy,
+                        );
+                        let b = sample_bilinear(
+                            &base,
+                            w,
+                            h,
+                            x as f32 + 1.15 * sx,
+                            y as f32 + 1.15 * sy,
+                        );
+                        let i = ((y * w + x) * 3) as usize;
+                        ref_out[i] = r[0].clamp(0.0, 255.0);
+                        ref_out[i + 2] = b[2].clamp(0.0, 255.0);
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        let dx = (x as f32 - wf / 2.0) / wf.max(1.0);
+                        let dy = (y as f32 - hf / 2.0) / hf.max(1.0);
+                        let r = sample_bilinear(
+                            &base,
+                            w,
+                            h,
+                            x as f32 - dx * ca_px,
+                            y as f32 - dy * ca_px,
+                        );
+                        let b = sample_bilinear(
+                            &base,
+                            w,
+                            h,
+                            x as f32 + dx * ca_px,
+                            y as f32 + dy * ca_px,
+                        );
+                        let i = ((y * w + x) * 3) as usize;
+                        ref_out[i] = r[0].clamp(0.0, 255.0);
+                        ref_out[i + 2] = b[2].clamp(0.0, 255.0);
+                    }
+                }
+            }
+            for (idx, (&a, &b)) in ring_out.iter().zip(ref_out.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "CA ring mismatch at {idx} (cubic={cubic_w}): ring={a} vs ref={b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tight_crop_clears_cropped_copier_border_edge_bits() {
+        // 1=left(cut[0]), 2=right(cut[2]), 4=top(cut[1]), 8=bottom(cut[3])
+        assert_eq!(
+            mask_cropped_copier_border_edges(1 | 2 | 4 | 8, 10, "tight", [10, 4, 12, 9]),
+            4 | 8
+        );
+        assert_eq!(
+            mask_cropped_copier_border_edges(1 | 4, 8, "inset", [20, 20, 20, 20]),
+            1 | 4
+        );
+        assert_eq!(
+            mask_cropped_copier_border_edges(2 | 8, 8, "tight", [0, 0, 8, 8]),
+            0
+        );
+
+        let mut page = RgbImage::from_pixel(220, 280, image::Rgb([248, 246, 240]));
+        for y in (50..230).step_by(12) {
+            for x in 40..180 {
+                page.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        let mut saw_tight = false;
+        for seed in 0..48u64 {
+            let mut cfg = cfg_base(seed, 0.85);
+            cfg.realism.band_folder = BandFolderConfig {
+                enabled: true,
+                copier_border_prob: 1.0,
+                ..BandFolderConfig::disabled()
+            };
+            cfg.realism.enable_scanner_bar = false;
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            if res.params.frame_mode == "tight" {
+                saw_tight = true;
+                let cb_w = res.params.band_folder.copier_border_width_px;
+                let edges = res.params.band_folder.copier_border_edges;
+                if cb_w > 0 {
+                    if res.params.frame_cut_px[0] >= cb_w {
+                        assert_eq!(edges & 1, 0);
+                    }
+                    if res.params.frame_cut_px[2] >= cb_w {
+                        assert_eq!(edges & 2, 0);
+                    }
+                    if res.params.frame_cut_px[1] >= cb_w {
+                        assert_eq!(edges & 4, 0);
+                    }
+                    if res.params.frame_cut_px[3] >= cb_w {
+                        assert_eq!(edges & 8, 0);
+                    }
+                }
+            }
+        }
+        assert!(saw_tight, "expected at least one tight-framed sample");
+    }
+
+    #[test]
+    fn defocus_tail_preserves_faint_ink_strokes() {
+        let (w, h) = (180u32, 180u32);
+        let mut page = RgbImage::from_pixel(w, h, image::Rgb([245, 243, 238]));
+        // High-contrast interior anchor so interior_ink_contrast >= 70.0
+        for y in 40..56 {
+            for x in 40..140 {
+                page.put_pixel(x, y, image::Rgb([12, 12, 12]));
+            }
+        }
+        // Faint 1-px secondary ink line inside interior
+        for x in 40..140 {
+            page.put_pixel(x, 100, image::Rgb([165, 162, 158]));
+        }
+        let mut cfg = cfg_base(77, 0.9);
+        cfg.realism.defocus_tail_prob = 1.0;
+        cfg.realism.skip_ink_degrade = true;
+        cfg.realism.enable_scanner_bar = false;
+        let res = degrade_image(page, &cfg).unwrap();
+        // Verify faint line row stays visibly darker than surrounding paper
+        let mut min_faint = 255.0f32;
+        for x in 50..130 {
+            let p = res.image.get_pixel(x, 100);
+            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            min_faint = min_faint.min(luma);
+        }
+        assert!(
+            min_faint < 230.0,
+            "expected faint ink line to remain legible under defocus_tail, min_faint={min_faint}"
         );
     }
 }
