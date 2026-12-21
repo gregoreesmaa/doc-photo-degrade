@@ -1633,7 +1633,34 @@ pub(crate) fn interior_luma_p02_p90(buf: &[f32], w: u32, h: u32) -> (f32, f32) {
             break;
         }
     }
-    (p02, p90)
+    // Measure sparse / thin-nib ink (< 2% area) via p25 of pixels darker than (p90 - 20),
+    // falling back to p02 only when no darker ink exists.
+    let ink_thresh = p90 - 20.0;
+    let dark_total: u32 = hist
+        .iter()
+        .enumerate()
+        .filter(|&(bin, _)| (bin as f32) < ink_thresh)
+        .map(|(_, &cnt)| cnt)
+        .sum();
+    let ink_luma = if dark_total > 0 {
+        let target_dark_25 = ((dark_total as f32) * 0.25).ceil().max(1.0) as u32;
+        let mut dark_acc = 0u32;
+        let mut p25_dark = p02;
+        for (bin, &cnt) in hist.iter().enumerate() {
+            if (bin as f32) >= ink_thresh {
+                break;
+            }
+            dark_acc += cnt;
+            if dark_acc >= target_dark_25 {
+                p25_dark = bin as f32;
+                break;
+            }
+        }
+        p25_dark
+    } else {
+        p02
+    };
+    (ink_luma, p90)
 }
 
 /// Sampled parameters for the optional plastic sheet-protector / glossy thermal
@@ -1693,28 +1720,24 @@ impl SheenParams {
         if !enabled {
             return Self::default();
         }
-        if localized_prob > 0.0 {
-            if s <= 0.15 {
-                return Self::default();
-            }
+        if localized_prob > 0.0 && s > 0.15 {
             let mut l_rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_LOCALIZED_GLARE);
-            if l_rng.gen::<f32>() >= localized_prob.clamp(0.0, 1.0) {
-                return Self::default();
+            if l_rng.gen::<f32>() < localized_prob.clamp(0.0, 1.0) {
+                let deg = if l_rng.gen::<f32>() < 0.5 {
+                    l_rng.gen_range(18.0..68.0f32)
+                } else {
+                    l_rng.gen_range(112.0..162.0f32)
+                };
+                return Self {
+                    strength: (s * l_rng.gen_range(0.36..0.60)).clamp(0.22, 0.38),
+                    angle_rad: deg.to_radians(),
+                    pos: l_rng.gen_range(0.22..0.78),
+                    width_frac: l_rng.gen_range(0.032..0.065),
+                    localized: true,
+                    along_pos: l_rng.gen_range(0.24..0.76),
+                    along_half_len: l_rng.gen_range(0.14..0.22),
+                };
             }
-            let deg = if l_rng.gen::<f32>() < 0.5 {
-                l_rng.gen_range(18.0..68.0f32)
-            } else {
-                l_rng.gen_range(112.0..162.0f32)
-            };
-            return Self {
-                strength: (s * l_rng.gen_range(0.50..0.95)).clamp(0.24, 0.58),
-                angle_rad: deg.to_radians(),
-                pos: l_rng.gen_range(0.22..0.78),
-                width_frac: l_rng.gen_range(0.035..0.095),
-                localized: true,
-                along_pos: l_rng.gen_range(0.24..0.76),
-                along_half_len: l_rng.gen_range(0.16..0.34),
-            };
         }
         Self::sample(rng, s, enabled, thermal)
     }
@@ -2861,5 +2884,70 @@ mod tests {
         let has_warm = a.as_chunks::<3>().0.iter().any(|p| p[0] > p[2] + 5.0);
         let has_cool = a.as_chunks::<3>().0.iter().any(|p| p[2] > p[0] + 2.0);
         assert!(has_warm && has_cool, "expected both warm and cool sides in dual-CCT split");
+    }
+
+    #[test]
+    fn interior_luma_measures_sparse_thin_nib_ink_and_still_guards_faint_ink() {
+        let (w, h) = (100u32, 100u32);
+        // 1. Sparse thin-nib dark ink (< 1% area): ~0.7% pixels at luma=20 on paper=245.
+        let mut sparse = vec![245.0f32; (w * h * 3) as usize];
+        for x in 20..70 {
+            let idx = (50 * w as usize + x) * 3;
+            sparse[idx..idx + 3].copy_from_slice(&[20.0, 20.0, 20.0]);
+        }
+        let (ink_sparse, p90_sparse) = interior_luma_p02_p90(&sparse, w, h);
+        assert!(
+            (p90_sparse - ink_sparse) > 180.0,
+            "sparse thin-nib ink contrast mismeasured: ink={ink_sparse}, p90={p90_sparse}"
+        );
+
+        // 2. Genuinely faint low-contrast ink: ink=195 on paper=232 (contrast=37 < 70).
+        let mut faint = vec![232.0f32; (w * h * 3) as usize];
+        for y in (20..80).step_by(6) {
+            for x in 20..80 {
+                let idx = (y * w as usize + x) * 3;
+                faint[idx..idx + 3].copy_from_slice(&[195.0, 195.0, 195.0]);
+            }
+        }
+        let (ink_faint, p90_faint) = interior_luma_p02_p90(&faint, w, h);
+        assert!(
+            (p90_faint - ink_faint) < 70.0,
+            "faint ink contrast should stay guarded (<70): ink={ink_faint}, p90={p90_faint}"
+        );
+
+        // 3. Ultra-faint ink (< 20 delta): falls back to p02 cleanly.
+        let mut ultra = vec![240.0f32; (w * h * 3) as usize];
+        for y in 30..60 {
+            for x in 30..60 {
+                let idx = (y * w as usize + x) * 3;
+                ultra[idx..idx + 3].copy_from_slice(&[228.0, 228.0, 228.0]);
+            }
+        }
+        let (ink_ultra, p90_ultra) = interior_luma_p02_p90(&ultra, w, h);
+        assert!((ink_ultra - 228.0).abs() <= 1.0);
+        assert!((p90_ultra - 240.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn sheen_sample_with_localized_falls_back_to_regular_sheen_and_caps_streak() {
+        let mut regular_hits = 0usize;
+        let mut localized_hits = 0usize;
+        for seed in 0..300u64 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x51EE_0001);
+            let sh = SheenParams::sample_with_localized(&mut rng, seed, 0.85, true, false, 0.18);
+            if sh.localized {
+                localized_hits += 1;
+                assert!(sh.strength >= 0.20 && sh.strength <= 0.38);
+                assert!(sh.width_frac <= 0.065);
+                assert!(sh.along_half_len <= 0.22);
+            } else if sh.strength > 0.0 {
+                regular_hits += 1;
+            }
+        }
+        assert!(localized_hits > 0, "expected localized glare streak hits");
+        assert!(
+            regular_hits > 0,
+            "expected regular sheet-protector sheen fallback on localized roll misses"
+        );
     }
 }

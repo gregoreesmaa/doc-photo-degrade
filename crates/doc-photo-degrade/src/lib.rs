@@ -1292,6 +1292,32 @@ fn degrade_image_inner(
         };
     let interior_ink_contrast = (interior_p90 - interior_p02).max(0.0);
 
+    // Apply photocopier-lid black margin border pre-framing on the page sheet itself
+    // (skipping when scanner bars are enabled) so lid borders never draw over desk surfaces.
+    let mut early_copier_border = BandFolderParams::default();
+    if cfg.realism.band_folder.enabled
+        && cfg.realism.band_folder.copier_border_prob > 0.0
+        && !cfg.realism.enable_scanner_bar
+    {
+        let pre_quiet = quiet_margins(w, h, pre_bend_bbox);
+        let safe_px = ((0.004 * w.min(h) as f32).round() as u32).max(2);
+        let safe_avail = [
+            pre_quiet[0].saturating_sub(safe_px),
+            pre_quiet[1].saturating_sub(safe_px),
+            pre_quiet[2].saturating_sub(safe_px),
+            pre_quiet[3].saturating_sub(safe_px),
+        ];
+        band_folder::apply_copier_lid_border(
+            &mut buf,
+            w,
+            h,
+            file_seed,
+            cfg.realism.band_folder.copier_border_prob,
+            safe_avail,
+            &mut early_copier_border,
+        );
+    }
+
     // --- 2. page bend: edge curl (any side), book spine, or ripple + 3D bend normals ---
     let bend_roll: f32 = rng.gen();
     let bend_mode: &str = if cfg.realism.force_edge_gutter_spine {
@@ -2699,35 +2725,39 @@ fn degrade_image_inner(
         let tilt_branch = focus_mode == "tilt" && tilt_sigma > 0.05;
         let eff_sigma = if tilt_branch { tilt_sigma } else { blur_sigma };
         if eff_sigma > 0.05 {
-            let tmp = vec_to_image(&buf, w, h);
-            let blurred = image::imageops::blur(&tmp, eff_sigma);
             if defocus_tail_active {
-                for (dst_px, bl_px) in buf.as_chunks_mut::<3>().0.iter_mut().zip(blurred.pixels()) {
-                    let (sr, sg, sb) = (dst_px[0], dst_px[1], dst_px[2]);
-                    let (br, bg, bb) = (bl_px[0] as f32, bl_px[1] as f32, bl_px[2] as f32);
-                    let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
-                    let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
-                    if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
-                        let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
-                        if blur_luma > max_blur_luma {
-                            let alpha_orig = ((blur_luma - max_blur_luma)
-                                / (blur_luma - orig_luma).max(1e-4))
-                            .clamp(0.0, 1.0);
-                            dst_px[0] = (br * (1.0 - alpha_orig) + sr * alpha_orig).clamp(0.0, 255.0);
-                            dst_px[1] = (bg * (1.0 - alpha_orig) + sg * alpha_orig).clamp(0.0, 255.0);
-                            dst_px[2] = (bb * (1.0 - alpha_orig) + sb * alpha_orig).clamp(0.0, 255.0);
-                            continue;
+                gaussian_blur_rgb_f32_apply(&mut buf, w, h, eff_sigma, |_y, dst_row, blur_row| {
+                    for (dst_px, bl_px) in dst_row
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(blur_row.as_chunks::<3>().0.iter())
+                    {
+                        let (sr, sg, sb) = (dst_px[0], dst_px[1], dst_px[2]);
+                        let (br, bg, bb) = (bl_px[0], bl_px[1], bl_px[2]);
+                        let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+                        let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
+                        if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
+                            let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
+                            if blur_luma > max_blur_luma {
+                                let alpha_orig = ((blur_luma - max_blur_luma)
+                                    / (blur_luma - orig_luma).max(1e-4))
+                                .clamp(0.0, 1.0);
+                                dst_px[0] =
+                                    (br * (1.0 - alpha_orig) + sr * alpha_orig).clamp(0.0, 255.0);
+                                dst_px[1] =
+                                    (bg * (1.0 - alpha_orig) + sg * alpha_orig).clamp(0.0, 255.0);
+                                dst_px[2] =
+                                    (bb * (1.0 - alpha_orig) + sb * alpha_orig).clamp(0.0, 255.0);
+                                continue;
+                            }
                         }
+                        dst_px[0] = br.clamp(0.0, 255.0);
+                        dst_px[1] = bg.clamp(0.0, 255.0);
+                        dst_px[2] = bb.clamp(0.0, 255.0);
                     }
-                    dst_px[0] = br;
-                    dst_px[1] = bg;
-                    dst_px[2] = bb;
-                }
+                });
             } else if tilt_branch || field_curvature > 0.0 {
-                let bb: Vec<f32> = blurred
-                    .pixels()
-                    .flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-                    .collect();
                 let max_r = (0.5 * wf.hypot(hf)).max(1.0);
                 let ocx = wf * ca_optical_center[0];
                 let ocy = hf * ca_optical_center[1];
@@ -2736,11 +2766,10 @@ fn degrade_image_inner(
                 let inv_wf = 1.0 / wf.max(1.0);
                 let inv_hf = 1.0 / hf.max(1.0);
                 let step_x = fnx * inv_wf;
-                for y in 0..h {
+                gaussian_blur_rgb_f32_apply(&mut buf, w, h, eff_sigma, |y, dst_row, blur_row| {
                     let uy = (y as f32) * inv_hf - focus_y;
                     let mut proj = -focus_x * fnx + uy * fny;
                     let rny = (y as f32 - ocy) / max_r;
-                    let row_off = (y as usize) * (w as usize);
                     for x in 0..w {
                         let m_base = if tilt_branch {
                             let mt = ((proj.abs() - focus_h) / 0.08).clamp(0.0, 1.0);
@@ -2761,17 +2790,19 @@ fn degrade_image_inner(
                         } else {
                             m_base
                         };
-                        let i = (row_off + x as usize) * 3;
+                        let i = (x as usize) * 3;
                         for c in 0..3 {
-                            buf[i + c] = buf[i + c] * (1.0 - m) + bb[i + c] * m;
+                            dst_row[i + c] =
+                                (dst_row[i + c] * (1.0 - m) + blur_row[i + c] * m).clamp(0.0, 255.0);
                         }
                     }
-                }
+                });
             } else {
-                buf = blurred
-                    .pixels()
-                    .flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-                    .collect();
+                gaussian_blur_rgb_f32_apply(&mut buf, w, h, eff_sigma, |_y, dst_row, blur_row| {
+                    for (dst, &b) in dst_row.iter_mut().zip(blur_row.iter()) {
+                        *dst = b.clamp(0.0, 255.0);
+                    }
+                });
             }
         }
         // Occasional subtle handheld directional micro-shake (5-tap bilinear 1D motion kernel).
@@ -3636,7 +3667,7 @@ fn degrade_image_inner(
                 || params.polarity != 1
                 || params.phi_clean_anchor
                 || (params.chromatic_ink != "none" && !params.chromatic_ink.is_empty()),
-            has_existing_scanner_border: params.scanner_edge_mask != 0,
+            has_existing_scanner_border: true,
         };
         params.band_folder = band_folder::apply_band_folder_distractors(
             &mut buf,
@@ -3646,6 +3677,8 @@ fn degrade_image_inner(
             &cfg.realism.band_folder,
             &bf_ctx,
         );
+        params.band_folder.copier_border_edges = early_copier_border.copier_border_edges;
+        params.band_folder.copier_border_width_px = early_copier_border.copier_border_width_px;
     }
     params.binding_mode = if params.spiral_binding.enabled {
         if params.spiral_binding.style == capture::SPIRAL_STYLE_PLASTIC_COMB {
@@ -3832,6 +3865,104 @@ fn gauss(rng: &mut ChaCha8Rng) -> f32 {
 fn clamp_buf(buf: &mut [f32]) {
     for v in buf.iter_mut() {
         *v = v.clamp(0.0, 255.0);
+    }
+}
+
+/// Fast separable 1D Gaussian blur operating directly on an interleaved RGB `f32`
+/// buffer via a `(2*r + 1)`-row ring scratch buffer (zero full-canvas allocation,
+/// zero `u8` quantization roundtrip), invoking `apply_row(y, dst_row, blur_row)`
+/// per row while `dst_row` still holds the unblurred input.
+fn gaussian_blur_rgb_f32_apply<F>(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    sigma: f32,
+    mut apply_row: F,
+) where
+    F: FnMut(u32, &mut [f32], &[f32]),
+{
+    let wu = w as usize;
+    let hu = h as usize;
+    let row_len = wu * 3;
+    if wu == 0 || hu == 0 || buf.len() < hu * row_len || sigma <= 0.05 {
+        return;
+    }
+    let r = ((sigma * 3.0).ceil() as usize).clamp(1, 32);
+    let mut k = vec![0.0f32; r + 1];
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    k[0] = 1.0;
+    let mut sum = 1.0f32;
+    for (d, kd) in k.iter_mut().enumerate().skip(1) {
+        let v = (-((d * d) as f32) * inv_2s2).exp();
+        *kd = v;
+        sum += 2.0 * v;
+    }
+    let inv_sum = 1.0 / sum;
+    for kd in &mut k {
+        *kd *= inv_sum;
+    }
+
+    let ring_rows = 2 * r + 1;
+    let mut h_ring = vec![0.0f32; ring_rows * row_len];
+    let mut v_row = vec![0.0f32; row_len];
+
+    let hblur_row = |src_row: &[f32], dst_row: &mut [f32]| {
+        let k0 = k[0];
+        for x in 0..wu {
+            let cx = x * 3;
+            let mut r_acc = src_row[cx] * k0;
+            let mut g_acc = src_row[cx + 1] * k0;
+            let mut b_acc = src_row[cx + 2] * k0;
+            for (d, &kd) in k.iter().enumerate().skip(1) {
+                let lx = x.saturating_sub(d) * 3;
+                let rx = (x + d).min(wu - 1) * 3;
+                r_acc += (src_row[lx] + src_row[rx]) * kd;
+                g_acc += (src_row[lx + 1] + src_row[rx + 1]) * kd;
+                b_acc += (src_row[lx + 2] + src_row[rx + 2]) * kd;
+            }
+            dst_row[cx] = r_acc;
+            dst_row[cx + 1] = g_acc;
+            dst_row[cx + 2] = b_acc;
+        }
+    };
+
+    let init_end = r.min(hu - 1);
+    for sy in 0..=init_end {
+        let slot = sy % ring_rows;
+        hblur_row(
+            &buf[sy * row_len..(sy + 1) * row_len],
+            &mut h_ring[slot * row_len..(slot + 1) * row_len],
+        );
+    }
+
+    for y in 0..hu {
+        if y > 0 && y + r < hu {
+            let sy = y + r;
+            let slot = sy % ring_rows;
+            hblur_row(
+                &buf[sy * row_len..(sy + 1) * row_len],
+                &mut h_ring[slot * row_len..(slot + 1) * row_len],
+            );
+        }
+        let c_slot = y % ring_rows;
+        let k0 = k[0];
+        let c_row = &h_ring[c_slot * row_len..(c_slot + 1) * row_len];
+        for (dst, &src) in v_row.iter_mut().zip(c_row.iter()) {
+            *dst = src * k0;
+        }
+        for (d, &kd) in k.iter().enumerate().skip(1) {
+            let uy = y.saturating_sub(d);
+            let dy = (y + d).min(hu - 1);
+            let u_slot = uy % ring_rows;
+            let d_slot = dy % ring_rows;
+            let u_row = &h_ring[u_slot * row_len..(u_slot + 1) * row_len];
+            let d_row = &h_ring[d_slot * row_len..(d_slot + 1) * row_len];
+            for i in 0..row_len {
+                v_row[i] += (u_row[i] + d_row[i]) * kd;
+            }
+        }
+        let dst_row = &mut buf[y * row_len..(y + 1) * row_len];
+        apply_row(y as u32, dst_row, &v_row);
     }
 }
 
@@ -4469,5 +4600,141 @@ mod tests {
         assert!(saw_pos_gamma && saw_neg_gamma, "expected bidirectional gamma_ev variation");
         assert!(saw_wb_tint, "expected white-balance temperature/tint shift");
         assert!(saw_ambient, "expected uneven 2D ambient variation");
+    }
+
+    #[test]
+    fn copier_border_never_draws_over_desk_surface_pixels() {
+        let mut page = RgbImage::from_pixel(160, 200, image::Rgb([248, 246, 240]));
+        for y in (32..168).step_by(8) {
+            for x in 28..132 {
+                page.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        // Force copier_border_prob=1.0 on CameraOnly (which enables detached corners & desk surface)
+        // and compare outer desk pixels against an identical config with copier_border_prob=0.0.
+        let mut tested_exact = 0usize;
+        let mut tested_light = 0usize;
+        for seed in 100..132u64 {
+            let deg_on = Degrader::builder()
+                .backend(BackendPreference::Cpu)
+                .profile(DocumentProfile::CameraOnly)
+                .strength(0.75)
+                .scale_min(1.0)
+                .jpeg_quality(Some(100))
+                .band_folder(BandFolderConfig {
+                    enabled: true,
+                    copier_border_prob: 1.0,
+                    ..BandFolderConfig::disabled()
+                })
+                .build()
+                .unwrap();
+            let deg_off = Degrader::builder()
+                .backend(BackendPreference::Cpu)
+                .profile(DocumentProfile::CameraOnly)
+                .strength(0.75)
+                .scale_min(1.0)
+                .jpeg_quality(Some(100))
+                .band_folder(BandFolderConfig {
+                    enabled: true,
+                    copier_border_prob: 0.0,
+                    ..BandFolderConfig::disabled()
+                })
+                .build()
+                .unwrap();
+            let res_on = deg_on.degrade_image(&page, seed).unwrap();
+            let res_off = deg_off.degrade_image(&page, seed).unwrap();
+            if res_on.params.band_folder.copier_border_edges == 0 {
+                continue;
+            }
+            assert_eq!(res_on.params.desk_surface, res_off.params.desk_surface);
+            let rctx = reproject::ReprojectContext::new(&res_on.params);
+            let (q_out, r_out) = rctx.visible_page_quads_out();
+            let sdf_q = geometry::QuadSdf2D::from_cw_quad(q_out);
+            let sdf_r = geometry::QuadSdf2D::from_cw_quad(r_out);
+            let rng_matched = (res_on.params.shadow_angle_deg - res_off.params.shadow_angle_deg)
+                .abs()
+                < 1e-4
+                && (res_on.params.tone_gamma_ev - res_off.params.tone_gamma_ev).abs() < 1e-4
+                && res_on.params.edge_occluder_kind == res_off.params.edge_occluder_kind
+                && res_on.params.edge_occluder_edge == res_off.params.edge_occluder_edge;
+            let is_light_desk = matches!(
+                res_on.params.desk_surface.as_str(),
+                "white_table" | "off_white_linen"
+            );
+            if rng_matched {
+                tested_exact += 1;
+            }
+            if is_light_desk {
+                tested_light += 1;
+            }
+            for y in 0..res_on.image.height() {
+                for x in 0..res_on.image.width() {
+                    let fx = x as f64;
+                    let fy = y as f64;
+                    // Strictly outside both page quads -> pure desk surface.
+                    if sdf_q.outside_dist_and_normal(fx, fy).0 > 4.0
+                        && sdf_r.outside_dist_and_normal(fx, fy).0 > 4.0
+                    {
+                        if rng_matched {
+                            assert_eq!(
+                                res_on.image.get_pixel(x, y),
+                                res_off.image.get_pixel(x, y),
+                                "seed {seed}: copier_border modified desk pixel at ({x},{y})"
+                            );
+                        }
+                        if is_light_desk && res_on.params.edge_occluder_kind == "none" {
+                            let p = res_on.image.get_pixel(x, y);
+                            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                            assert!(
+                                luma >= 60.0,
+                                "seed {seed}: dark copier_border pixel (luma={luma:.1}) leaked onto light desk at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            tested_exact > 0 && tested_light > 0,
+            "expected tested_exact={tested_exact} > 0 and tested_light={tested_light} > 0"
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_rgb_f32_apply_matches_separable_gaussian_and_preserves_f32_precision() {
+        let (w, h) = (32u32, 24u32);
+        let mut buf = vec![200.25f32; (w * h * 3) as usize];
+        // Impulse at center + fractional non-integer baseline to confirm no u8 quantization.
+        let cx = 16usize;
+        let cy = 12usize;
+        let ci = (cy * w as usize + cx) * 3;
+        buf[ci] = 100.75;
+        buf[ci + 1] = 150.5;
+        buf[ci + 2] = 240.25;
+
+        let mut flat = vec![127.35f32; (w * h * 3) as usize];
+        gaussian_blur_rgb_f32_apply(&mut flat, w, h, 1.4, |_y, dst_row, blur_row| {
+            dst_row.copy_from_slice(blur_row);
+        });
+        for &v in &flat {
+            assert!(
+                (v - 127.35).abs() < 1e-4,
+                "expected exact f32 constant preservation without u8 quantization, got {v}"
+            );
+        }
+
+        let orig = buf.clone();
+        gaussian_blur_rgb_f32_apply(&mut buf, w, h, 1.5, |_y, dst_row, blur_row| {
+            dst_row.copy_from_slice(blur_row);
+        });
+        // Symmetric kernel preserves channel sum (up to tiny boundary clamp) and reduces center peak.
+        assert!(buf[ci] > 100.75 && buf[ci] < 200.25);
+        assert!(buf[ci + 2] < 240.25 && buf[ci + 2] > 200.25);
+        let sum_orig: f64 = orig.iter().map(|&v| v as f64).sum();
+        let sum_blur: f64 = buf.iter().map(|&v| v as f64).sum();
+        assert!(
+            (sum_orig - sum_blur).abs() < 1e-1,
+            "sum_orig={sum_orig}, sum_blur={sum_blur}"
+        );
     }
 }

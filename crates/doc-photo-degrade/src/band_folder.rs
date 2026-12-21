@@ -195,7 +195,8 @@ pub struct BandFolderContext {
     /// True if ink degradation should be skipped (e.g. `CameraOnly`, `polarity == -1`,
     /// `phi_clean_anchor`, or an active Beer-Lambert chromatic ink).
     pub skip_ditto_tint: bool,
-    /// True if flatbed scanner edge bars are already active on this page.
+    /// True if flatbed scanner edge bars are already active on this page
+    /// (or `copier_border` was already applied pre-framing in page space).
     pub has_existing_scanner_border: bool,
 }
 
