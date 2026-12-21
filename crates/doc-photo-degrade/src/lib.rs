@@ -375,6 +375,11 @@ impl DegradeConfig {
                 "band_folder.copier_border_prob",
                 self.realism.band_folder.copier_border_prob,
             ),
+            ("defocus_tail_prob", self.realism.defocus_tail_prob),
+            (
+                "localized_glare_streak_prob",
+                self.realism.localized_glare_streak_prob,
+            ),
         ] {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(format!("{name} must be finite and in [0.0, 1.0], got {p}"));
@@ -556,6 +561,9 @@ pub struct DegradeParams {
     /// Plastic sheet-protector diagonal specular sheen strength (`0.0` = off).
     #[serde(default)]
     pub sheen_strength: f32,
+    /// True when the sheen pass emitted a localized diagonal specular glare streak.
+    #[serde(default)]
+    pub sheen_localized: bool,
 
     // --- Wave 3 (v0.3.0) backward-compatible fields (all #[serde(default)]) ---
     /// Independent per-corner detachment offsets `[dx, dy]` in working-image px (`[TL, TR, BR, BL]`).
@@ -1274,6 +1282,15 @@ fn degrade_image_inner(
     // Pre-bend content bbox from clean input (immune to paper/BRDF/archival/bend shading).
     let use_detached = cfg.corner_detach.enabled && s > 0.05 && w > 4 && h > 4;
     let pre_bend_bbox = clean_content_bbox;
+    // Measure page-only ink contrast before Stage 2/3 geometry & desk fill so rotated dark
+    // desk corners never masquerade as dark ink in faint-ink guards.
+    let (interior_p02, interior_p90) =
+        if cfg.realism.defocus_tail_prob > 0.0 || cfg.realism.skip_ink_degrade {
+            realism::interior_luma_p02_p90(&buf, w, h)
+        } else {
+            (0.0, 255.0)
+        };
+    let interior_ink_contrast = (interior_p90 - interior_p02).max(0.0);
 
     // --- 2. page bend: edge curl (any side), book spine, or ripple + 3D bend normals ---
     let bend_roll: f32 = rng.gen();
@@ -2598,7 +2615,7 @@ fn degrade_image_inner(
                 | realism::ScannerMtfProfile::LibraryOverhead
         );
     let focus_roll: f32 = rng.gen();
-    let focus_mode: &str = if is_scanner_mtf || focus_roll < 0.5 {
+    let mut focus_mode: &str = if is_scanner_mtf || focus_roll < 0.5 {
         "uniform"
     } else {
         "tilt"
@@ -2610,7 +2627,7 @@ fn degrade_image_inner(
     let focus_angle_deg: f32 = rng.gen_range(0.0..180.0);
     let raw_tilt_sigma = s * rng.gen_range(0.55..1.75) * rescale_k;
     let raw_blur_sigma = s * rng.gen_range(0.25..1.35) * rescale_k;
-    let (tilt_sigma, blur_sigma) = match cfg.realism.mtf_profile {
+    let (mut tilt_sigma, mut blur_sigma) = match cfg.realism.mtf_profile {
         realism::ScannerMtfProfile::FlatbedArchivalSharp => (
             0.0,
             if s > 0.05 {
@@ -2636,6 +2653,26 @@ fn degrade_image_inner(
             raw_blur_sigma,
         ),
     };
+    let mut defocus_tail_active = false;
+    if !is_scanner_mtf && s > 0.05 && cfg.realism.defocus_tail_prob > 0.0 {
+        let mut tail_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x4445_464F_4355_5354);
+        if tail_rng.gen::<f32>() < cfg.realism.defocus_tail_prob.clamp(0.0, 1.0)
+            && interior_ink_contrast >= 70.0
+        {
+            let tail_sigma = tail_rng.gen_range(1.1f32..1.9f32) * rescale_k;
+            focus_mode = "uniform";
+            tilt_sigma = 0.0;
+            blur_sigma = tail_sigma;
+            defocus_tail_active = true;
+        }
+    }
+    // Faint-ink guard: never let heavy defocus or tilt blur erase globally faint low-contrast HW ink.
+    if (cfg.realism.defocus_tail_prob > 0.0 || cfg.realism.skip_ink_degrade)
+        && interior_ink_contrast < 70.0
+    {
+        blur_sigma = blur_sigma.min(0.65 * rescale_k);
+        tilt_sigma = tilt_sigma.min(0.65 * rescale_k);
+    }
     let (micro_shake_angle_deg, micro_shake_len_px) =
         if !is_scanner_mtf && s > 0.15 && rng.gen::<f32>() < 0.30 {
             (
@@ -2645,7 +2682,7 @@ fn degrade_image_inner(
         } else {
             (0.0, 0.0)
         };
-    let (ca_optical_center, ca_cubic_weight, field_curvature) =
+    let (ca_optical_center, ca_cubic_weight, mut field_curvature) =
         if cfg.realism.enable_radial_optics && s > 0.05 {
             (
                 [rng.gen_range(0.44..0.56f32), rng.gen_range(0.44..0.56f32)],
@@ -2655,13 +2692,38 @@ fn degrade_image_inner(
         } else {
             ([0.5, 0.5], 0.0, 0.0)
         };
+    if defocus_tail_active {
+        field_curvature = 0.0;
+    }
     if !use_gpu {
         let tilt_branch = focus_mode == "tilt" && tilt_sigma > 0.05;
         let eff_sigma = if tilt_branch { tilt_sigma } else { blur_sigma };
         if eff_sigma > 0.05 {
             let tmp = vec_to_image(&buf, w, h);
             let blurred = image::imageops::blur(&tmp, eff_sigma);
-            if tilt_branch || field_curvature > 0.0 {
+            if defocus_tail_active {
+                for (dst_px, bl_px) in buf.as_chunks_mut::<3>().0.iter_mut().zip(blurred.pixels()) {
+                    let (sr, sg, sb) = (dst_px[0], dst_px[1], dst_px[2]);
+                    let (br, bg, bb) = (bl_px[0] as f32, bl_px[1] as f32, bl_px[2] as f32);
+                    let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+                    let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
+                    if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
+                        let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
+                        if blur_luma > max_blur_luma {
+                            let alpha_orig = ((blur_luma - max_blur_luma)
+                                / (blur_luma - orig_luma).max(1e-4))
+                            .clamp(0.0, 1.0);
+                            dst_px[0] = (br * (1.0 - alpha_orig) + sr * alpha_orig).clamp(0.0, 255.0);
+                            dst_px[1] = (bg * (1.0 - alpha_orig) + sg * alpha_orig).clamp(0.0, 255.0);
+                            dst_px[2] = (bb * (1.0 - alpha_orig) + sb * alpha_orig).clamp(0.0, 255.0);
+                            continue;
+                        }
+                    }
+                    dst_px[0] = br;
+                    dst_px[1] = bg;
+                    dst_px[2] = bb;
+                }
+            } else if tilt_branch || field_curvature > 0.0 {
                 let bb: Vec<f32> = blurred
                     .pixels()
                     .flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
@@ -2804,14 +2866,27 @@ fn degrade_image_inner(
     let phone_sh = realism::PhoneShadowParams::sample(&mut rng, s, cfg.realism.enable_phone_shadow);
     let ambient_illum =
         realism::AmbientIllumParams::sample(&mut rng, s, !cfg.realism.flat_geometry);
-    let spec_bloom = realism::SpecularBloomParams::sample(
+    let mut spec_bloom = realism::SpecularBloomParams::sample(
         &mut rng,
         s,
         wf,
         hf,
         cfg.realism.enable_specular_bloom,
     );
-    let use_rolloff = spec_bloom.strength > 0.0;
+    if cfg.realism.skip_ink_degrade {
+        if interior_ink_contrast < 75.0 {
+            glare_alpha = 0.0;
+            spec_bloom.strength = 0.0;
+        } else if interior_ink_contrast < 115.0 {
+            glare_alpha *= 0.35;
+            spec_bloom.strength *= 0.35;
+        } else {
+            glare_alpha = glare_alpha.min(0.16);
+            spec_bloom.strength = spec_bloom.strength.min(0.30);
+        }
+    }
+    let use_rolloff =
+        spec_bloom.strength > 0.0 || (cfg.realism.skip_ink_degrade && glare_alpha > 0.0);
     let ca_sampled = s * rng.gen_range(0.0..1.5) * rescale_k;
     let ca_px = if toggles.skip_chromatic {
         0.0
@@ -3119,11 +3194,13 @@ fn degrade_image_inner(
     } else {
         "aged_beige".to_string()
     };
-    let sheen = realism::SheenParams::sample(
+    let sheen = realism::SheenParams::sample_with_localized(
         &mut rng,
+        file_seed,
         s,
         cfg.realism.enable_sheen,
         cfg.realism.enable_thermal_physics,
+        cfg.realism.localized_glare_streak_prob,
     );
     let stand_ledge_px: u32 =
         if cfg.realism.enable_stand_ledge && s > 0.2 && rng.gen::<f32>() < 0.35 {
@@ -3248,6 +3325,7 @@ fn degrade_image_inner(
         desk_surface: desk_surface.clone(),
         crumple_strength,
         sheen_strength: sheen.strength,
+        sheen_localized: sheen.localized,
         corner_detach_px,
         corner_detach_modes,
         paper_weave_stock: weave_s.stock.as_str().to_string(),

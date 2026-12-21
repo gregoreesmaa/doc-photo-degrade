@@ -804,7 +804,7 @@ pub fn apply_copier_lid_border(
 
     let (wsz, hsz) = (w as usize, h as usize);
     let min_dim = w.min(h) as f32;
-    let bar_w = ((min_dim * rng.gen_range(0.008..0.022)).round() as usize).clamp(3, 32);
+    let bar_w = ((min_dim * rng.gen_range(0.008..0.022)).round() as usize).clamp(2, 20);
     let dark_lvl = rng.gen_range(10.0..30.0f32);
 
     // Choose 1 or 2 distinct edges (`1=left, 2=right, 4=top, 8=bottom`).

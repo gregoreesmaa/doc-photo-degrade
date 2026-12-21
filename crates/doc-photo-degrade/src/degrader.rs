@@ -451,8 +451,15 @@ impl DocumentProfile {
                     enable_cockle_relief: false,
                     enable_tooth_bump: false,
                     enable_plate_mark: false,
+                    enable_sheen: false,
                     skip_paper_aging: true,
                     skip_ink_degrade: true,
+                    defocus_tail_prob: 0.18,
+                    band_folder: crate::band_folder::BandFolderConfig {
+                        enabled: true,
+                        copier_border_prob: 0.18,
+                        ..crate::band_folder::BandFolderConfig::disabled()
+                    },
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -622,14 +629,17 @@ impl ProfileMix {
                 // G5 crossing-safe library stamps (30%) and staff-crossing pencil strokes (35%).
                 cfg.realism.stamp_graze_prob = 0.30;
                 cfg.realism.pencil_cross_staff_prob = 0.35;
-                // V6 thin crossing wire-stand arms on handheld/music-stand profiles.
-                cfg.realism.wire_stand_arms_prob = if matches!(
+                // V6 thin crossing wire-stand arms & localized diagonal specular glare streaks
+                // on printed phone-photo draws (`SheetMusic` / `PhonePhoto`).
+                if matches!(
                     profile,
                     DocumentProfile::SheetMusic | DocumentProfile::PhonePhoto
                 ) {
-                    0.12
+                    cfg.realism.wire_stand_arms_prob = 0.12;
+                    cfg.realism.localized_glare_streak_prob = 0.18;
                 } else {
-                    0.0
+                    cfg.realism.wire_stand_arms_prob = 0.0;
+                    cfg.realism.localized_glare_streak_prob = 0.0;
                 };
                 // V10 enhanced viewer UI + purely geometric diagonal translucent watermark.
                 cfg.realism.viewer_ui_enhanced_v10 = true;
@@ -2184,6 +2194,146 @@ mod tests {
         assert!(
             !cam_res.params.band_folder.ditto_copy_present,
             "CameraOnly must bypass ditto_copy_tint via skip_ink_degrade"
+        );
+    }
+
+    #[test]
+    fn camera_only_enables_copier_border_defocus_tail_and_guards_faint_ink() {
+        let cam = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile(DocumentProfile::CameraOnly)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .expect("CameraOnly builder must succeed");
+
+        let page = sample_doc(160, 200);
+        const N: usize = 200;
+        let mut border_hits = 0usize;
+        let mut defocus_tail_hits = 0usize;
+
+        for i in 0..N {
+            let seed = 31_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+            let res = cam.degrade_image(&page, seed).unwrap();
+            let p = &res.params;
+
+            assert_eq!(p.sheen_strength, 0.0, "CameraOnly must not apply sheet-protector sheen");
+            assert!(!p.sheen_localized);
+
+            if p.band_folder.copier_border_edges != 0 {
+                border_hits += 1;
+                assert!((1..=2).contains(&p.band_folder.copier_border_edges.count_ones()));
+                assert!(
+                    (2..=20).contains(&p.band_folder.copier_border_width_px),
+                    "copier_border_width_px {} out of [2, 20]",
+                    p.band_folder.copier_border_width_px
+                );
+            }
+            if p.blur_sigma >= 1.1 && p.blur_sigma <= 1.9 {
+                defocus_tail_hits += 1;
+                assert_eq!(p.focus_mode, "uniform");
+                assert_eq!(p.tilt_sigma, 0.0);
+            }
+        }
+
+        let border_pct = border_hits as f64 / N as f64;
+        let tail_pct = defocus_tail_hits as f64 / N as f64;
+        assert!(
+            (0.11..=0.26).contains(&border_pct),
+            "CameraOnly copier_border rate {border_pct:.3} ({border_hits}/{N}) out of ~18% range"
+        );
+        assert!(
+            (0.11..=0.26).contains(&tail_pct),
+            "CameraOnly defocus tail rate {tail_pct:.3} ({defocus_tail_hits}/{N}) out of ~18% range"
+        );
+
+        // Faint low-contrast HW guard: ink=195 on paper=232 (contrast=37) must NOT be erased
+        // even at high strength=0.85 across 24 seeds.
+        let mut faint = RgbImage::from_pixel(128, 128, Rgb([232, 232, 228]));
+        for y in (32..96).step_by(8) {
+            for x in 24..104 {
+                faint.put_pixel(x, y, Rgb([195, 192, 188]));
+            }
+        }
+        let cam_hi = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile(DocumentProfile::CameraOnly)
+            .strength(0.85)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        for seed in 0..24u64 {
+            let res = cam_hi.degrade_image(&faint, seed).unwrap();
+            let p = &res.params;
+            assert!(
+                p.blur_sigma <= 0.66,
+                "seed {seed}: faint page got unguarded heavy blur_sigma={}",
+                p.blur_sigma
+            );
+            assert_eq!(p.glare_alpha, 0.0, "seed {seed}: faint page must suppress additive glare");
+            assert_eq!(p.specular_bloom_strength, 0.0);
+        }
+    }
+
+    #[test]
+    fn variance_v5_samples_localized_diagonal_specular_glare_streaks_on_phone_photo_draws() {
+        let deg = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV5)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .export_masks(MaskRequest {
+                artifacts: true,
+                ..MaskRequest::none()
+            })
+            .build()
+            .unwrap();
+
+        let page = sample_doc(160, 200);
+        const N: usize = 240;
+        let mut phone_draws = 0usize;
+        let mut localized_hits = 0usize;
+
+        for i in 0..N {
+            let seed = 73_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+            let res = deg.degrade_image(&page, seed).unwrap();
+            let p = &res.params;
+            let is_printed_phone = matches!(
+                p.capture_profile.as_str(),
+                "sheet-music" | "phone-photo"
+            );
+            if is_printed_phone {
+                phone_draws += 1;
+                if p.sheen_localized {
+                    localized_hits += 1;
+                    assert!(p.sheen_strength >= 0.20);
+                    let art = res.masks.as_ref().unwrap().artifacts.as_ref().unwrap();
+                    let glare_px = art
+                        .iter()
+                        .filter(|&&b| (b & crate::masks::artifact_bits::GLARE) != 0)
+                        .count();
+                    let total_px = art.len();
+                    // Localized streak: visible glare (>0 px) yet bounded (<45% of canvas).
+                    assert!(glare_px > 0, "seed {seed}: expected GLARE mask pixels");
+                    assert!(
+                        (glare_px as f32) / (total_px as f32) < 0.45,
+                        "seed {seed}: localized glare covered too much of page ({glare_px}/{total_px})"
+                    );
+                }
+            } else {
+                assert!(
+                    !p.sheen_localized,
+                    "non-phone VarianceV5 profile `{}` must not emit localized glare streak",
+                    p.capture_profile
+                );
+            }
+        }
+
+        assert!(phone_draws >= 100);
+        let rate = localized_hits as f64 / phone_draws as f64;
+        assert!(
+            (0.11..=0.26).contains(&rate),
+            "VarianceV5 localized glare rate on printed phone-photo draws {rate:.3} ({localized_hits}/{phone_draws}) out of ~15-20% range"
         );
     }
 }

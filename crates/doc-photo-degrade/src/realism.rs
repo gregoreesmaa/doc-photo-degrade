@@ -223,6 +223,14 @@ pub struct RealismConfig {
     /// (comb/spiral punch holes, translucent rubber library/band stamps, 2-up booklet fold crease,
     /// faded purple ditto copy tint, and photocopier-lid black margin border).
     pub band_folder: crate::band_folder::BandFolderConfig,
+
+    // --- Wave 7: CameraOnly Defocus Tail & VarianceV5 Localized Diagonal Specular Glare ---
+    /// Probability of sampling a heavy camera defocus blur tail (`blur_sigma ∈ [1.1, 1.9] px`,
+    /// uniform PSF, guarded so faint low-contrast ink is not erased). Default `0.0`; `0.18` on `CameraOnly`.
+    pub defocus_tail_prob: f32,
+    /// Probability of sampling a localized diagonal specular glare streak (like `rwp-v03-rep-tab-01`
+    /// System 2) on printed phone-photo draws (`0.0` default; `0.18` in `ProfileMix::VarianceV5`).
+    pub localized_glare_streak_prob: f32,
 }
 
 impl Default for RealismConfig {
@@ -299,6 +307,8 @@ impl RealismConfig {
             structured_shadow_prob: 0.0,
             dual_cct_split_prob: 0.0,
             band_folder: crate::band_folder::BandFolderConfig::disabled(),
+            defocus_tail_prob: 0.0,
+            localized_glare_streak_prob: 0.0,
         }
     }
 
@@ -369,6 +379,8 @@ impl RealismConfig {
             structured_shadow_prob: 0.0,
             dual_cct_split_prob: 0.0,
             band_folder: crate::band_folder::BandFolderConfig::disabled(),
+            defocus_tail_prob: 0.0,
+            localized_glare_streak_prob: 0.0,
         }
     }
 
@@ -441,6 +453,8 @@ impl RealismConfig {
             structured_shadow_prob: 0.0,
             dual_cct_split_prob: 0.0,
             band_folder: crate::band_folder::BandFolderConfig::disabled(),
+            defocus_tail_prob: 0.0,
+            localized_glare_streak_prob: 0.0,
         }
     }
 
@@ -1575,14 +1589,64 @@ pub(crate) fn desk_pixel_fast(
     }
 }
 
+const TAG_LOCALIZED_GLARE: u64 = 0x5637_4C4F_4347_4C52;
+
+/// Measure central interior `[15%..85%] x [15%..85%]` luminance `(p02, p90)` via a fast 256-bin histogram.
+pub(crate) fn interior_luma_p02_p90(buf: &[f32], w: u32, h: u32) -> (f32, f32) {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || buf.len() < wu * hu * 3 {
+        return (0.0, 255.0);
+    }
+    let x0 = (wu * 15) / 100;
+    let x1 = ((wu * 85) / 100).max(x0 + 1).min(wu);
+    let y0 = (hu * 15) / 100;
+    let y1 = ((hu * 85) / 100).max(y0 + 1).min(hu);
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+    for y in y0..y1 {
+        let row = y * wu * 3;
+        for x in x0..x1 {
+            let i = row + x * 3;
+            let luma = (0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2]).clamp(0.0, 255.0);
+            hist[luma.round() as usize] += 1;
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return (0.0, 255.0);
+    }
+    let target_02 = ((total as f32) * 0.02).ceil() as u32;
+    let target_90 = ((total as f32) * 0.90).ceil() as u32;
+    let mut acc = 0u32;
+    let mut p02 = 0.0f32;
+    let mut p90 = 255.0f32;
+    let mut got_02 = false;
+    for (bin, &cnt) in hist.iter().enumerate() {
+        acc += cnt;
+        if !got_02 && acc >= target_02 {
+            p02 = bin as f32;
+            got_02 = true;
+        }
+        if acc >= target_90 {
+            p90 = bin as f32;
+            break;
+        }
+    }
+    (p02, p90)
+}
+
 /// Sampled parameters for the optional plastic sheet-protector / glossy thermal
-/// diagonal specular sheen band.
+/// diagonal specular sheen band or localized diagonal specular glare streak.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SheenParams {
     pub strength: f32,
     pub angle_rad: f32,
     pub pos: f32,
     pub width_frac: f32,
+    pub localized: bool,
+    pub along_pos: f32,
+    pub along_half_len: f32,
 }
 
 impl SheenParams {
@@ -1612,7 +1676,47 @@ impl SheenParams {
             } else {
                 rng.gen_range(0.06..0.13)
             },
+            localized: false,
+            along_pos: 0.5,
+            along_half_len: 1.0,
         }
+    }
+
+    pub(crate) fn sample_with_localized(
+        rng: &mut ChaCha8Rng,
+        file_seed: u64,
+        s: f32,
+        enabled: bool,
+        thermal: bool,
+        localized_prob: f32,
+    ) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        if localized_prob > 0.0 {
+            if s <= 0.15 {
+                return Self::default();
+            }
+            let mut l_rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_LOCALIZED_GLARE);
+            if l_rng.gen::<f32>() >= localized_prob.clamp(0.0, 1.0) {
+                return Self::default();
+            }
+            let deg = if l_rng.gen::<f32>() < 0.5 {
+                l_rng.gen_range(18.0..68.0f32)
+            } else {
+                l_rng.gen_range(112.0..162.0f32)
+            };
+            return Self {
+                strength: (s * l_rng.gen_range(0.50..0.95)).clamp(0.24, 0.58),
+                angle_rad: deg.to_radians(),
+                pos: l_rng.gen_range(0.22..0.78),
+                width_frac: l_rng.gen_range(0.035..0.095),
+                localized: true,
+                along_pos: l_rng.gen_range(0.24..0.76),
+                along_half_len: l_rng.gen_range(0.16..0.34),
+            };
+        }
+        Self::sample(rng, s, enabled, thermal)
     }
 
     #[inline]
@@ -1630,6 +1734,9 @@ impl SheenParams {
             off: (self.pos - 0.5) * min_d,
             inv_min_d: 1.0 / min_d,
             inv_band_w: 1.0 / (self.width_frac * min_d).max(4.0),
+            localized: self.localized,
+            along_off: self.along_pos - 0.5,
+            inv_along_len: 1.0 / self.along_half_len.max(0.08),
         }
     }
 
@@ -1654,6 +1761,9 @@ pub(crate) struct SheenEval {
     off: f32,
     inv_min_d: f32,
     inv_band_w: f32,
+    localized: bool,
+    along_off: f32,
+    inv_along_len: f32,
 }
 
 impl SheenEval {
@@ -1668,9 +1778,18 @@ impl SheenEval {
         if d_norm.abs() > 3.5 {
             return 0.0;
         }
-        let gauss = (-(d_norm * d_norm)).exp();
         let along = (cx * self.tx + cy * self.ty) * self.inv_min_d;
-        let mod_along = 0.72 + 0.28 * (along * 3.5).cos();
+        let mod_along = if self.localized {
+            let a_norm = (along - self.along_off) * self.inv_along_len;
+            if a_norm.abs() > 3.2 {
+                return 0.0;
+            }
+            let gauss_along = (-(a_norm * a_norm)).exp();
+            gauss_along * (0.86 + 0.14 * (along * 7.0).cos())
+        } else {
+            0.72 + 0.28 * (along * 3.5).cos()
+        };
+        let gauss = (-(d_norm * d_norm)).exp();
         self.strength * gauss * mod_along
     }
 }
@@ -1852,9 +1971,15 @@ pub(crate) fn apply_desk_and_sheen(
                 let s_val = sheen_ev.eval(x as f32, y as f32);
                 if s_val > 1e-4 {
                     let add = s_val * 255.0;
-                    buf[idx] = (buf[idx] + add).clamp(0.0, 255.0);
-                    buf[idx + 1] = (buf[idx + 1] + add).clamp(0.0, 255.0);
-                    buf[idx + 2] = (buf[idx + 2] + add).clamp(0.0, 255.0);
+                    if sheen.localized {
+                        buf[idx] = soft_highlight_rolloff(buf[idx] + add);
+                        buf[idx + 1] = soft_highlight_rolloff(buf[idx + 1] + add);
+                        buf[idx + 2] = soft_highlight_rolloff(buf[idx + 2] + add);
+                    } else {
+                        buf[idx] = (buf[idx] + add).clamp(0.0, 255.0);
+                        buf[idx + 1] = (buf[idx + 1] + add).clamp(0.0, 255.0);
+                        buf[idx + 2] = (buf[idx + 2] + add).clamp(0.0, 255.0);
+                    }
                 }
             }
         };
@@ -1896,9 +2021,15 @@ pub(crate) fn apply_desk_and_sheen(
                     if s_val > 1e-4 {
                         let add = s_val * 255.0;
                         let idx = row_base + (x as usize) * 3;
-                        buf[idx] = (buf[idx] + add).clamp(0.0, 255.0);
-                        buf[idx + 1] = (buf[idx + 1] + add).clamp(0.0, 255.0);
-                        buf[idx + 2] = (buf[idx + 2] + add).clamp(0.0, 255.0);
+                        if sheen.localized {
+                            buf[idx] = soft_highlight_rolloff(buf[idx] + add);
+                            buf[idx + 1] = soft_highlight_rolloff(buf[idx + 1] + add);
+                            buf[idx + 2] = soft_highlight_rolloff(buf[idx + 2] + add);
+                        } else {
+                            buf[idx] = (buf[idx] + add).clamp(0.0, 255.0);
+                            buf[idx + 1] = (buf[idx + 1] + add).clamp(0.0, 255.0);
+                            buf[idx + 2] = (buf[idx + 2] + add).clamp(0.0, 255.0);
+                        }
                     }
                 }
             }
