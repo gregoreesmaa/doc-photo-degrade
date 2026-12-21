@@ -1720,6 +1720,7 @@ impl SheenParams {
         if !enabled {
             return Self::default();
         }
+        let fallback = Self::sample(rng, s, enabled, thermal);
         if localized_prob > 0.0 && s > 0.15 {
             let mut l_rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_LOCALIZED_GLARE);
             if l_rng.gen::<f32>() < localized_prob.clamp(0.0, 1.0) {
@@ -1739,7 +1740,7 @@ impl SheenParams {
                 };
             }
         }
-        Self::sample(rng, s, enabled, thermal)
+        fallback
     }
 
     #[inline]
@@ -2949,5 +2950,18 @@ mod tests {
             regular_hits > 0,
             "expected regular sheet-protector sheen fallback on localized roll misses"
         );
+    }
+
+    #[test]
+    fn sheen_sample_with_localized_consumes_rng_deterministically() {
+        for seed in 0..32u64 {
+            let mut r_off = ChaCha8Rng::seed_from_u64(seed ^ 0x9911_2233);
+            let mut r_on = ChaCha8Rng::seed_from_u64(seed ^ 0x9911_2233);
+            let sh_off = SheenParams::sample_with_localized(&mut r_off, seed, 0.85, true, false, 0.0);
+            let sh_on = SheenParams::sample_with_localized(&mut r_on, seed, 0.85, true, false, 1.0);
+            assert!(!sh_off.localized);
+            assert!(sh_on.localized);
+            assert_eq!(r_off.gen::<u64>(), r_on.gen::<u64>());
+        }
     }
 }

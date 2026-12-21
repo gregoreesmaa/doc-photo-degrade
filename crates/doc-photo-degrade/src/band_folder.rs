@@ -264,7 +264,7 @@ pub fn apply_band_folder_distractors(
 
     // 5. Photocopier-lid black margin border along 1–2 quiet edges.
     if !ctx.has_existing_scanner_border && cfg.copier_border_prob > 0.0 {
-        apply_copier_lid_border(
+        let _ = apply_copier_lid_border(
             buf,
             w,
             h,
@@ -786,7 +786,7 @@ pub fn apply_ditto_copy_tint(
 /// 5. Photocopier-lid black margin border along 1–2 quiet edges of a scan.
 ///
 /// Strictly clamped to `avail_margins` (`[left, top, right, bottom]`) so notation
-/// is never occluded.
+/// is never occluded. Returns applied per-edge border widths `[left, top, right, bottom]`.
 pub fn apply_copier_lid_border(
     buf: &mut [f32],
     w: u32,
@@ -795,14 +795,14 @@ pub fn apply_copier_lid_border(
     prob: f32,
     avail_margins: [u32; 4],
     out: &mut BandFolderParams,
-) {
+) -> [u32; 4] {
     let prob = prob.clamp(0.0, 1.0);
     if prob <= 0.0 || w < 24 || h < 24 || buf.len() < (w as usize) * (h as usize) * 3 {
-        return;
+        return [0; 4];
     }
     let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_COPIER_BORDER);
     if rng.gen::<f32>() >= prob {
-        return;
+        return [0; 4];
     }
 
     let (wsz, hsz) = (w as usize, h as usize);
@@ -840,12 +840,14 @@ pub fn apply_copier_lid_border(
 
     let mut applied_mask = 0u8;
     let mut max_applied_w = 0usize;
+    let mut edge_widths = [0u32; 4];
 
     if (edge_mask & 1) != 0 {
         let bw = bar_w.min(wsz).min(avail_margins[0] as usize);
         if bw >= 2 {
             applied_mask |= 1;
             max_applied_w = max_applied_w.max(bw);
+            edge_widths[0] = bw as u32;
             for y in 0..hsz {
                 for x in 0..bw {
                     blend_edge(buf, x, y, x, bw);
@@ -858,6 +860,7 @@ pub fn apply_copier_lid_border(
         if bw >= 2 {
             applied_mask |= 2;
             max_applied_w = max_applied_w.max(bw);
+            edge_widths[2] = bw as u32;
             for y in 0..hsz {
                 for d in 0..bw {
                     blend_edge(buf, wsz - 1 - d, y, d, bw);
@@ -870,6 +873,7 @@ pub fn apply_copier_lid_border(
         if bw >= 2 {
             applied_mask |= 4;
             max_applied_w = max_applied_w.max(bw);
+            edge_widths[1] = bw as u32;
             for y in 0..bw {
                 for x in 0..wsz {
                     blend_edge(buf, x, y, y, bw);
@@ -882,6 +886,7 @@ pub fn apply_copier_lid_border(
         if bw >= 2 {
             applied_mask |= 8;
             max_applied_w = max_applied_w.max(bw);
+            edge_widths[3] = bw as u32;
             for d in 0..bw {
                 let y = hsz - 1 - d;
                 for x in 0..wsz {
@@ -893,6 +898,7 @@ pub fn apply_copier_lid_border(
 
     out.copier_border_edges = applied_mask;
     out.copier_border_width_px = max_applied_w as u32;
+    edge_widths
 }
 
 #[cfg(test)]
@@ -1259,5 +1265,25 @@ mod tests {
             }
         }
         assert!(found_horiz, "expected at least one horizontal booklet fold in 40 seeds");
+    }
+
+    #[test]
+    fn copier_lid_border_returns_per_edge_widths_clamped_by_avail_margins() {
+        let (w, h) = (180u32, 180u32);
+        let orig = synthetic_sheet_buf(w, h);
+        let mut found_asymmetric = false;
+        for seed in 0..40u64 {
+            let mut buf = orig.clone();
+            let mut out = BandFolderParams::default();
+            let avail = [3u32, 20, 20, 20];
+            let widths = apply_copier_lid_border(&mut buf, w, h, seed, 1.0, avail, &mut out);
+            assert_eq!(out.copier_border_width_px, *widths.iter().max().unwrap());
+            if (out.copier_border_edges & 1) != 0 && widths[0] == 3 && out.copier_border_width_px > 3 {
+                found_asymmetric = true;
+                assert!(widths[1] <= avail[1] && widths[2] <= avail[2] && widths[3] <= avail[3]);
+                break;
+            }
+        }
+        assert!(found_asymmetric, "expected asymmetric per-edge copier border width");
     }
 }

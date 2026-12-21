@@ -1295,6 +1295,7 @@ fn degrade_image_inner(
     // Apply photocopier-lid black margin border pre-framing on the page sheet itself
     // (skipping when scanner bars are enabled) so lid borders never draw over desk surfaces.
     let mut early_copier_border = BandFolderParams::default();
+    let mut early_copier_border_widths = [0u32; 4];
     if cfg.realism.band_folder.enabled
         && cfg.realism.band_folder.copier_border_prob > 0.0
         && !cfg.realism.enable_scanner_bar
@@ -1307,7 +1308,7 @@ fn degrade_image_inner(
             pre_quiet[2].saturating_sub(safe_px),
             pre_quiet[3].saturating_sub(safe_px),
         ];
-        band_folder::apply_copier_lid_border(
+        early_copier_border_widths = band_folder::apply_copier_lid_border(
             &mut buf,
             w,
             h,
@@ -2820,7 +2821,7 @@ fn degrade_image_inner(
             }
         }
         // Occasional subtle handheld directional micro-shake (5-tap bilinear 1D motion kernel).
-        if micro_shake_len_px > 0.4 && w > 8 && h > 8 {
+        if !defocus_tail_active && micro_shake_len_px > 0.4 && w > 8 && h > 8 {
             let rad = micro_shake_angle_deg.to_radians();
             let (dx, dy) = (rad.cos() * micro_shake_len_px, rad.sin() * micro_shake_len_px);
             const TAPS: [(f32, f32); 5] = [
@@ -3659,7 +3660,7 @@ fn degrade_image_inner(
         );
         let cb_edges = mask_cropped_copier_border_edges(
             early_copier_border.copier_border_edges,
-            early_copier_border.copier_border_width_px,
+            early_copier_border_widths,
             frame_mode,
             frame_cut_px,
         );
@@ -3667,7 +3668,12 @@ fn degrade_image_inner(
         params.band_folder.copier_border_width_px = if cb_edges == 0 {
             0
         } else {
-            early_copier_border.copier_border_width_px
+            [(0usize, 1u8), (1, 4), (2, 2), (3, 8)]
+                .into_iter()
+                .filter(|&(_, bit)| (cb_edges & bit) != 0)
+                .map(|(e, _)| early_copier_border_widths[e])
+                .max()
+                .unwrap_or(0)
         };
     }
     params.binding_mode = if params.spiral_binding.enabled {
@@ -3861,25 +3867,18 @@ fn clamp_buf(buf: &mut [f32]) {
 /// Clear `copier_border_edges` bits whose edge was completely cropped off by `tight` framing.
 fn mask_cropped_copier_border_edges(
     edges: u8,
-    border_width_px: u32,
+    edge_widths: [u32; 4],
     frame_mode: &str,
     frame_cut_px: [u32; 4],
 ) -> u8 {
-    if frame_mode != "tight" || edges == 0 || border_width_px == 0 {
+    if frame_mode != "tight" || edges == 0 {
         return edges;
     }
     let mut out = edges;
-    if frame_cut_px[0] >= border_width_px {
-        out &= !1;
-    }
-    if frame_cut_px[2] >= border_width_px {
-        out &= !2;
-    }
-    if frame_cut_px[1] >= border_width_px {
-        out &= !4;
-    }
-    if frame_cut_px[3] >= border_width_px {
-        out &= !8;
+    for (e, bit) in [(0usize, 1u8), (1, 4), (2, 2), (3, 8)] {
+        if (out & bit) != 0 && edge_widths[e] > 0 && frame_cut_px[e] >= edge_widths[e] {
+            out &= !bit;
+        }
     }
     out
 }
@@ -3919,7 +3918,7 @@ fn apply_chromatic_aberration_cpu(
         let src_off = ry * row_stride;
         ring[dst_off..dst_off + row_stride].copy_from_slice(&buf[src_off..src_off + row_stride]);
     }
-    let sample_ring = |ring_buf: &[f32], sx: f32, sy: f32| -> [f32; 3] {
+    let sample_ring = |ring_buf: &[f32], sx: f32, sy: f32, c: usize| -> f32 {
         let x0 = sx.floor() as i64;
         let y0 = sy.floor() as i64;
         let fx = sx - x0 as f32;
@@ -3927,28 +3926,22 @@ fn apply_chromatic_aberration_cpu(
         if x0 >= 0 && y0 >= 0 && x0 + 1 < w as i64 && y0 + 1 < h as i64 {
             let row0 = &ring_buf[(y0 as usize % ring_rows) * row_stride..];
             let row1 = &ring_buf[((y0 as usize + 1) % ring_rows) * row_stride..];
-            let ix = (x0 as usize) * 3;
-            let t00 = [row0[ix], row0[ix + 1], row0[ix + 2]];
-            let t10 = [row0[ix + 3], row0[ix + 4], row0[ix + 5]];
-            let t01 = [row1[ix], row1[ix + 1], row1[ix + 2]];
-            let t11 = [row1[ix + 3], row1[ix + 4], row1[ix + 5]];
-            return geometry::blend4(t00, t10, t01, t11, fx, fy);
+            let ix = (x0 as usize) * 3 + c;
+            let top = row0[ix] * (1.0 - fx) + row0[ix + 3] * fx;
+            let bot = row1[ix] * (1.0 - fx) + row1[ix + 3] * fx;
+            return top * (1.0 - fy) + bot * fy;
         }
-        let mut out = [0.0f32; 3];
-        for c in 0..3 {
-            let at = |xx: i64, yy: i64| -> f32 {
-                if xx < 0 || yy < 0 || xx >= w as i64 || yy >= h as i64 {
-                    geometry::PAPER_BG[c]
-                } else {
-                    let row = &ring_buf[(yy as usize % ring_rows) * row_stride..];
-                    row[(xx as usize) * 3 + c]
-                }
-            };
-            let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
-            let bot = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
-            out[c] = top * (1.0 - fy) + bot * fy;
-        }
-        out
+        let at = |xx: i64, yy: i64| -> f32 {
+            if xx < 0 || yy < 0 || xx >= w as i64 || yy >= h as i64 {
+                geometry::PAPER_BG[c]
+            } else {
+                let row = &ring_buf[(yy as usize % ring_rows) * row_stride..];
+                row[(xx as usize) * 3 + c]
+            }
+        };
+        let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
+        let bot = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
+        top * (1.0 - fy) + bot * fy
     };
     if ca_cubic_weight > 0.0 {
         let ocx = wf * ca_optical_center[0];
@@ -3971,11 +3964,11 @@ fn apply_chromatic_aberration_cpu(
                 let gain = ((1.0 - ca_cubic_weight) + ca_cubic_weight * r2) * ca_px;
                 let sx = nx * gain;
                 let sy = ny * gain;
-                let r = sample_ring(&ring, x as f32 - 0.90 * sx, y as f32 - 0.90 * sy);
-                let b = sample_ring(&ring, x as f32 + 1.15 * sx, y as f32 + 1.15 * sy);
+                let r = sample_ring(&ring, x as f32 - 0.90 * sx, y as f32 - 0.90 * sy, 0);
+                let b = sample_ring(&ring, x as f32 + 1.15 * sx, y as f32 + 1.15 * sy, 2);
                 let i = ((y * w + x) * 3) as usize;
-                buf[i] = r[0].clamp(0.0, 255.0);
-                buf[i + 2] = b[2].clamp(0.0, 255.0);
+                buf[i] = r.clamp(0.0, 255.0);
+                buf[i + 2] = b.clamp(0.0, 255.0);
             }
         }
     } else {
@@ -3994,11 +3987,11 @@ fn apply_chromatic_aberration_cpu(
             let dy = (y as f32 - hf / 2.0) / h_den;
             for x in 0..w {
                 let dx = (x as f32 - wf / 2.0) / w_den;
-                let r = sample_ring(&ring, x as f32 - dx * ca_px, y as f32 - dy * ca_px);
-                let b = sample_ring(&ring, x as f32 + dx * ca_px, y as f32 + dy * ca_px);
+                let r = sample_ring(&ring, x as f32 - dx * ca_px, y as f32 - dy * ca_px, 0);
+                let b = sample_ring(&ring, x as f32 + dx * ca_px, y as f32 + dy * ca_px, 2);
                 let i = ((y * w + x) * 3) as usize;
-                buf[i] = r[0].clamp(0.0, 255.0);
-                buf[i + 2] = b[2].clamp(0.0, 255.0);
+                buf[i] = r.clamp(0.0, 255.0);
+                buf[i + 2] = b.clamp(0.0, 255.0);
             }
         }
     }
@@ -4966,16 +4959,21 @@ mod tests {
     fn tight_crop_clears_cropped_copier_border_edge_bits() {
         // 1=left(cut[0]), 2=right(cut[2]), 4=top(cut[1]), 8=bottom(cut[3])
         assert_eq!(
-            mask_cropped_copier_border_edges(1 | 2 | 4 | 8, 10, "tight", [10, 4, 12, 9]),
+            mask_cropped_copier_border_edges(1 | 2 | 4 | 8, [10, 10, 10, 10], "tight", [10, 4, 12, 9]),
             4 | 8
         );
         assert_eq!(
-            mask_cropped_copier_border_edges(1 | 4, 8, "inset", [20, 20, 20, 20]),
+            mask_cropped_copier_border_edges(1 | 4, [8, 8, 0, 0], "inset", [20, 20, 20, 20]),
             1 | 4
         );
         assert_eq!(
-            mask_cropped_copier_border_edges(2 | 8, 8, "tight", [0, 0, 8, 8]),
+            mask_cropped_copier_border_edges(2 | 8, [0, 0, 8, 8], "tight", [0, 0, 8, 8]),
             0
+        );
+        // Asymmetric per-edge widths: left (4px) cropped by 6px cut even though bottom is 12px.
+        assert_eq!(
+            mask_cropped_copier_border_edges(1 | 8, [4, 0, 0, 12], "tight", [6, 0, 0, 3]),
+            8
         );
 
         let mut page = RgbImage::from_pixel(220, 280, image::Rgb([248, 246, 240]));
@@ -5046,6 +5044,37 @@ mod tests {
         assert!(
             min_faint < 230.0,
             "expected faint ink line to remain legible under defocus_tail, min_faint={min_faint}"
+        );
+    }
+
+    #[test]
+    fn defocus_tail_skips_micro_shake_for_cpu_gpu_parity() {
+        let (w, h) = (180u32, 180u32);
+        let mut page = RgbImage::from_pixel(w, h, image::Rgb([245, 245, 245]));
+        // High-contrast interior rectangle so interior_ink_contrast >= 70.0
+        for y in 60..120 {
+            for x in 60..120 {
+                page.put_pixel(x, y, image::Rgb([15, 15, 15]));
+            }
+        }
+        // Find a seed where micro_shake_len_px > 0.4 while defocus_tail_prob = 1.0
+        let mut saw_shake_seed_under_tail = false;
+        for seed in 0..32u64 {
+            let mut cfg = cfg_base(seed, 0.85);
+            cfg.realism.defocus_tail_prob = 1.0;
+            cfg.realism.skip_ink_degrade = true;
+            cfg.realism.enable_scanner_bar = false;
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            if res.params.micro_shake_len_px > 0.4 {
+                saw_shake_seed_under_tail = true;
+                assert_eq!(res.params.focus_mode, "uniform");
+                assert_eq!(res.params.tilt_sigma, 0.0);
+                break;
+            }
+        }
+        assert!(
+            saw_shake_seed_under_tail,
+            "expected at least one seed with micro_shake_len_px > 0.4 under defocus_tail"
         );
     }
 }
