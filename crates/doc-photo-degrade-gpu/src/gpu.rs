@@ -39,6 +39,13 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let fx = f32(x);
     let fy = f32(y);
     let ww = prm.row2.x * fx + prm.row2.y * fy + prm.row2.z;
+    if (abs(ww) < 1e-6) {
+        let i = (y * dims.dst_w + x) * 3u;
+        dst[i] = prm.fill[0];
+        dst[i + 1u] = prm.fill[1];
+        dst[i + 2u] = prm.fill[2];
+        return;
+    }
     let sx = (prm.row0.x * fx + prm.row0.y * fy + prm.row0.z) / ww;
     let sy = (prm.row1.x * fx + prm.row1.y * fy + prm.row1.z) / ww;
     let x0 = i32(floor(sx));
@@ -165,6 +172,13 @@ pub fn try_run_pointwise(
     if bytes > max_binding || bytes > max_buf {
         return Err(format!(
             "GPU storage buffer size {bytes} B exceeds device limit (max_storage_buffer_binding_size={max_binding} B, max_buffer_size={max_buf} B) for {tag} {w}x{h}"
+        ));
+    }
+    let max_wg = limits.max_compute_workgroups_per_dimension;
+    let (wg_x, wg_y) = (w.div_ceil(16), h.div_ceil(16));
+    if wg_x > max_wg || wg_y > max_wg {
+        return Err(format!(
+            "GPU compute dispatch {wg_x}x{wg_y} workgroups exceeds device limit max_compute_workgroups_per_dimension={max_wg} for {tag} {w}x{h}"
         ));
     }
     if src_host.len() != elems {
@@ -584,7 +598,11 @@ impl GpuContext {
         fill: [f32; 3],
     ) -> Vec<f32> {
         use wgpu::util::DeviceExt;
-        let n2 = (w2 * h2 * 3) as usize;
+        let (src_elems, _) =
+            Self::checked_rgb_f32_bytes(w, h).expect("invalid resample source dims");
+        assert_eq!(src_host.len(), src_elems, "resample input size mismatch");
+        let (_n2, dst_bytes) =
+            Self::checked_rgb_f32_bytes(w2, h2).expect("invalid resample dest dims");
         let src = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -594,7 +612,7 @@ impl GpuContext {
             });
         let dst = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rs-dst"),
-            size: (n2 * std::mem::size_of::<f32>()) as u64,
+            size: dst_bytes,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -644,7 +662,7 @@ impl GpuContext {
         });
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rs-staging"),
-            size: (n2 * std::mem::size_of::<f32>()) as u64,
+            size: dst_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -657,13 +675,7 @@ impl GpuContext {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(w2.div_ceil(16), h2.div_ceil(16), 1);
         }
-        enc.copy_buffer_to_buffer(
-            &dst,
-            0,
-            &staging,
-            0,
-            (n2 * std::mem::size_of::<f32>()) as u64,
-        );
+        enc.copy_buffer_to_buffer(&dst, 0, &staging, 0, dst_bytes);
         self.queue.submit(Some(enc.finish()));
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -701,7 +713,10 @@ impl GpuContext {
         fill: [f32; 3],
     ) -> Vec<f32> {
         use wgpu::util::DeviceExt;
-        let n2 = (nw * nh * 3) as usize;
+        let (src_elems, _) = Self::checked_rgb_f32_bytes(w, h).expect("invalid affine source dims");
+        assert_eq!(src_host.len(), src_elems, "affine input size mismatch");
+        let (_n2, dst_bytes) =
+            Self::checked_rgb_f32_bytes(nw, nh).expect("invalid affine dest dims");
         let src = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -711,7 +726,7 @@ impl GpuContext {
             });
         let dst = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aff-dst"),
-            size: (n2 * std::mem::size_of::<f32>()) as u64,
+            size: dst_bytes,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -757,7 +772,7 @@ impl GpuContext {
         });
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aff-staging"),
-            size: (n2 * std::mem::size_of::<f32>()) as u64,
+            size: dst_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -770,13 +785,7 @@ impl GpuContext {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(nw.div_ceil(16), nh.div_ceil(16), 1);
         }
-        enc.copy_buffer_to_buffer(
-            &dst,
-            0,
-            &staging,
-            0,
-            (n2 * std::mem::size_of::<f32>()) as u64,
-        );
+        enc.copy_buffer_to_buffer(&dst, 0, &staging, 0, dst_bytes);
         self.queue.submit(Some(enc.finish()));
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -969,6 +978,9 @@ impl GpuContext {
     /// (one compute pass per RUNNING stage), and ONE download. Returns
     /// `(pixels, out_w, out_h)`; rotation expands the canvas when enabled.
     fn checked_rgb_f32_bytes(w: u32, h: u32) -> Result<(usize, u64), String> {
+        if w == 0 || h == 0 {
+            return Err(format!("GPU buffer dimensions must be non-zero: {w}x{h}"));
+        }
         let pixels = (w as u64)
             .checked_mul(h as u64)
             .ok_or_else(|| format!("GPU buffer dimensions overflow u64: {w}x{h}"))?;
@@ -1018,6 +1030,11 @@ impl GpuContext {
         cfg: &ChainConfig,
     ) -> Result<(Vec<f32>, u32, u32), String> {
         use wgpu::util::DeviceExt;
+        if cfg.run_rot && cfg.run_affine {
+            return Err(
+                "ChainConfig cannot enable both run_rot and run_affine simultaneously".to_string(),
+            );
+        }
         let (src_elems, src_bytes) = Self::checked_rgb_f32_bytes(w, h)?;
         if src_host.len() != src_elems {
             return Err(format!(
@@ -1046,6 +1063,15 @@ impl GpuContext {
             return Err(format!(
                 "GPU storage buffer size {bytes} B exceeds device limit (max_storage_buffer_binding_size={max_binding} B, max_buffer_size={max_buf} B) for {w}x{h} -> {out_w}x{out_h}"
             ));
+        }
+        let max_wg = limits.max_compute_workgroups_per_dimension;
+        for (dw, dh) in [(w, h), (w2, h2), (out_w, out_h)] {
+            let (wg_x, wg_y) = (dw.div_ceil(16), dh.div_ceil(16));
+            if wg_x > max_wg || wg_y > max_wg {
+                return Err(format!(
+                    "GPU compute dispatch {wg_x}x{wg_y} workgroups exceeds device limit max_compute_workgroups_per_dimension={max_wg} for {dw}x{dh}"
+                ));
+            }
         }
 
         let mut pool = self
@@ -1098,7 +1124,6 @@ impl GpuContext {
         let ping = &pool.ping.as_ref().unwrap().0;
         let pong = &pool.pong.as_ref().unwrap().0;
         let sharp_opt = pool.sharp.as_ref().map(|(b, _)| b);
-        let staging = &pool.staging.as_ref().unwrap().0;
 
         self.queue
             .write_buffer(up, 0, bytemuck::cast_slice(src_host));
@@ -1263,8 +1288,22 @@ impl GpuContext {
             if cfg.run_rot {
                 let rinv = rotation_inv(cfg.rot_deg, w, h, w2, h2);
                 let prm = [
-                    rinv[0], rinv[1], rinv[2], 0.0, rinv[3], rinv[4], rinv[5], 0.0, rinv[6],
-                    rinv[7], rinv[8], 0.0, 25.0, 25.0, 30.0, 0.0,
+                    rinv[0],
+                    rinv[1],
+                    rinv[2],
+                    0.0,
+                    rinv[3],
+                    rinv[4],
+                    rinv[5],
+                    0.0,
+                    rinv[6],
+                    rinv[7],
+                    rinv[8],
+                    0.0,
+                    cfg.affine_fill[0],
+                    cfg.affine_fill[1],
+                    cfg.affine_fill[2],
+                    0.0,
                 ];
                 let dst_id = if cur == 1 { 2 } else { 1 };
                 dispatch(
@@ -1511,7 +1550,7 @@ impl GpuContext {
             }
             // 9. terminal fused rotate+downscale affine pass (desk-tone fill).
             if cfg.run_affine {
-                let prm = rotscale_prm(cfg.affine_rows, cfg.affine_meta, [25.0, 25.0, 30.0]);
+                let prm = rotscale_prm(cfg.affine_rows, cfg.affine_meta, cfg.affine_fill);
                 let dst_id = if cur == 1 { 2 } else { 1 };
                 dispatch(
                     &mut enc,
@@ -1529,55 +1568,45 @@ impl GpuContext {
         // Single download of the final resident buffer (`up` is still
         // current when every stage was skipped).
         let done = buf_for(cur);
-        enc.copy_buffer_to_buffer(done, 0, staging, 0, final_bytes);
+        enc.copy_buffer_to_buffer(done, 0, &pool.staging.as_ref().unwrap().0, 0, final_bytes);
         self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(0..final_bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| format!("GPU device poll failed: {e:?}"))?;
-        rx.recv()
-            .map_err(|_| "GPU map_async callback dropped".to_string())?
-            .map_err(|e| format!("GPU buffer map_async failed: {e:?}"))?;
-        let view = slice
-            .get_mapped_range()
-            .map_err(|e| format!("GPU get_mapped_range failed: {e:?}"))?;
-        let out: &[f32] = bytemuck::cast_slice(&view);
-        let result = out.to_vec();
-        drop(view);
-        staging.unmap();
-        Ok((result, out_w, out_h))
+        let readback = {
+            let staging = &pool.staging.as_ref().unwrap().0;
+            let slice = staging.slice(0..final_bytes);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| format!("GPU device poll failed: {e:?}"))
+                .and_then(|_| {
+                    rx.recv()
+                        .map_err(|_| "GPU map_async callback dropped".to_string())?
+                        .map_err(|e| format!("GPU buffer map_async failed: {e:?}"))
+                })
+                .and_then(|_| {
+                    let view = slice
+                        .get_mapped_range()
+                        .map_err(|e| format!("GPU get_mapped_range failed: {e:?}"))?;
+                    let out: &[f32] = bytemuck::cast_slice(&view);
+                    let res = out.to_vec();
+                    drop(view);
+                    staging.unmap();
+                    Ok(res)
+                })
+        };
+        match readback {
+            Ok(result) => Ok((result, out_w, out_h)),
+            Err(e) => {
+                // Drop mapped/pending staging buffer so subsequent calls reallocate cleanly.
+                pool.staging = None;
+                Err(e)
+            }
+        }
     }
 
     pub fn noise(&self, src_host: &[f32], w: u32, h: u32, sigma: f32, seed: u32) -> Vec<f32> {
-        use wgpu::util::DeviceExt;
-        let n = (w * h * 3) as usize;
-        let src = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("noise-src"),
-                contents: bytemuck::cast_slice(src_host),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            });
-        let dst = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("noise-dst"),
-            size: (n * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dims: [u32; 4] = [w, h, w, h];
-        let dims_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("noise-dims"),
-                contents: bytemuck::cast_slice(&dims),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
         // Nse struct is 4x vec4 (64 B); shader reads only a=(sigma, seed_bits).
         let prm = [
             sigma,
@@ -1597,69 +1626,16 @@ impl GpuContext {
             0.0,
             0.0,
         ];
-        let prm_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("noise-prm"),
-                contents: bytemuck::cast_slice(&prm),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("noise-bind"),
-            layout: &self.noise_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: dst.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: dims_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: prm_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("noise-staging"),
-            size: (n * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.noise_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(
-            &dst,
-            0,
-            &staging,
-            0,
-            (n * std::mem::size_of::<f32>()) as u64,
-        );
-        self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll failed");
-        let view = slice.get_mapped_range().expect("map failed");
-        let out: &[f32] = bytemuck::cast_slice(&view);
-        let result = out.to_vec();
-        drop(view);
-        staging.unmap();
-        result
+        run_pointwise(
+            &self.device,
+            &self.queue,
+            &self.noise_pipeline,
+            "noise",
+            src_host,
+            w,
+            h,
+            &prm,
+        )
     }
 }
 
@@ -3113,6 +3089,8 @@ mod tests {
 
     #[test]
     fn checked_rgb_f32_bytes_guards_overflow_and_limits() {
+        assert!(GpuContext::checked_rgb_f32_bytes(0, 16).is_err());
+        assert!(GpuContext::checked_rgb_f32_bytes(16, 0).is_err());
         assert!(GpuContext::checked_rgb_f32_bytes(u32::MAX, u32::MAX).is_err());
         let (elems, bytes) = GpuContext::checked_rgb_f32_bytes(16, 16).unwrap();
         assert_eq!(elems, 16 * 16 * 3);
@@ -3124,6 +3102,12 @@ mod tests {
         };
         assert!(ctx.max_storage_buffer_binding_size() >= 128 * 1024 * 1024);
         let src = vec![0.0f32; 4 * 4 * 3];
+        let bad_rot_affine = ChainConfig {
+            run_rot: true,
+            run_affine: true,
+            ..ChainConfig::default()
+        };
+        assert!(ctx.try_chain_full(&src, 4, 4, &bad_rot_affine).is_err());
         let cfg = ChainConfig {
             run_affine: true,
             // Pick an output size whose f32 RGB buffer exceeds any storage buffer limit.
@@ -3184,5 +3168,90 @@ mod tests {
             pw_len.contains("input size mismatch"),
             "unexpected err: {pw_len}"
         );
+
+        // Workgroup limit check (small buffer that still exceeds max_compute_workgroups_per_dimension).
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let wg_over_w = max_wg.saturating_mul(16).saturating_add(16);
+        let wg_pw = try_run_pointwise(
+            &ctx.device,
+            &ctx.queue,
+            &ctx.grain_pipeline,
+            "grain",
+            &src,
+            wg_over_w,
+            1,
+            &prm,
+        )
+        .expect_err("pointwise workgroup overflow must return Err");
+        assert!(
+            wg_pw.contains("max_compute_workgroups_per_dimension"),
+            "unexpected err: {wg_pw}"
+        );
+        let wg_cfg = ChainConfig {
+            run_affine: true,
+            affine_nw: wg_over_w,
+            affine_nh: 1,
+            ..ChainConfig::default()
+        };
+        let wg_chain = ctx
+            .try_chain_full(&src, 4, 4, &wg_cfg)
+            .expect_err("chain workgroup overflow must return Err");
+        assert!(
+            wg_chain.contains("max_compute_workgroups_per_dimension"),
+            "unexpected err: {wg_chain}"
+        );
+
+        // RESAMPLE_SHADER zero-w guard returns fill color cleanly without NaN.
+        let fill = [11.0f32, 22.0, 33.0];
+        let zero_w_out = ctx.resample(
+            &src,
+            4,
+            4,
+            4,
+            4,
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            fill,
+        );
+        assert_eq!(zero_w_out.len(), 4 * 4 * 3);
+        for px in zero_w_out.as_chunks::<3>().0 {
+            assert_eq!(px, &fill);
+        }
+    }
+
+    #[test]
+    fn chain_affine_fill_applies_to_run_rot_and_run_affine() {
+        let ctx = match try_ctx() {
+            Some(c) => c,
+            None => return,
+        };
+        let (w, h) = (32u32, 32u32);
+        let src = vec![240.0f32; (w * h * 3) as usize];
+        let custom_fill = [180.0f32, 165.0, 140.0];
+
+        let rot_cfg = ChainConfig {
+            rot_deg: 25.0,
+            run_rot: true,
+            affine_fill: custom_fill,
+            ..ChainConfig::default()
+        };
+        let (rot_out, rw, rh) = ctx.try_chain_full(&src, w, h, &rot_cfg).unwrap();
+        assert_eq!(&rot_out[0..3], &custom_fill);
+        let br = ((rh - 1) * rw + (rw - 1)) as usize * 3;
+        assert_eq!(&rot_out[br..br + 3], &custom_fill);
+
+        let (rows, meta, _, _, nw, nh) = rotscale_frame(25.0, w, h, 0.8, 0.8);
+        let aff_cfg = ChainConfig {
+            run_affine: true,
+            affine_rows: rows,
+            affine_meta: meta,
+            affine_nw: nw.max(1),
+            affine_nh: nh.max(1),
+            affine_fill: custom_fill,
+            ..ChainConfig::default()
+        };
+        let (aff_out, aw, ah) = ctx.try_chain_full(&src, w, h, &aff_cfg).unwrap();
+        assert_eq!(&aff_out[0..3], &custom_fill);
+        let abr = ((ah - 1) * aw + (aw - 1)) as usize * 3;
+        assert_eq!(&aff_out[abr..abr + 3], &custom_fill);
     }
 }

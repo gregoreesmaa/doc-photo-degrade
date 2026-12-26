@@ -1243,6 +1243,11 @@ impl DegraderBuilder {
                 });
             }
         }
+        cfg.validate()
+            .map_err(|detail| DegradeError::InvalidConfig {
+                field: "config",
+                detail,
+            })?;
 
         #[cfg(feature = "gpu")]
         let gpu = match self.backend {

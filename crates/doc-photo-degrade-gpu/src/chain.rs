@@ -180,6 +180,8 @@ pub struct ChainConfig {
     pub affine_meta: [f32; 4],
     pub affine_nw: u32,
     pub affine_nh: u32,
+    /// Out-of-bounds fill RGB for rotation (`run_rot`) and fused affine (`run_affine`) passes.
+    pub affine_fill: [f32; 3],
 }
 
 impl Default for ChainConfig {
@@ -220,6 +222,7 @@ impl Default for ChainConfig {
             affine_meta: [0.0; 4],
             affine_nw: 0,
             affine_nh: 0,
+            affine_fill: [25.0, 25.0, 30.0],
         }
     }
 }

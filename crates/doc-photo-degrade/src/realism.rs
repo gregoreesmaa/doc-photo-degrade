@@ -1939,6 +1939,9 @@ pub(crate) fn apply_desk_and_sheen(
     }
     let w = params.width;
     let h = params.height;
+    if w == 0 || h == 0 {
+        return;
+    }
     let wf = w as f32;
     let hf = h as f32;
     let ctx = ReprojectContext::new(params);
@@ -2066,9 +2069,23 @@ pub(crate) fn apply_desk_and_sheen(
     // Depth-shadowed desk-through binder punch hole (ROI bbox only).
     if let Some(ref dl) = lut {
         if run_desk && params.capture.enabled && params.capture.hole_radius > 0 {
-            let (lw, lh) = ctx.lighting_dims();
-            let scale_x = w as f64 / lw.max(1) as f64;
-            let scale_y = h as f64 / lh.max(1) as f64;
+            let (scale_x, scale_y) = if params.rot_scale_fused {
+                (
+                    if params.scale_x > 0.0 {
+                        params.scale_x as f64
+                    } else {
+                        1.0
+                    },
+                    if params.scale_y > 0.0 {
+                        params.scale_y as f64
+                    } else {
+                        1.0
+                    },
+                )
+            } else {
+                let (lw, lh) = ctx.lighting_dims();
+                (w as f64 / lw.max(1) as f64, h as f64 / lh.max(1) as f64)
+            };
             let (hx, hy) = if params.rot_scale_fused && ctx.rot_active {
                 let (cx0, cy0) = (ctx.fw as f64 / 2.0, ctx.fh as f64 / 2.0);
                 let (cx1, cy1) = (ctx.w_rot as f64 / 2.0, ctx.h_rot as f64 / 2.0);
@@ -2076,7 +2093,7 @@ pub(crate) fn apply_desk_and_sheen(
                 let v = params.capture.hole_y as f64 - cy0;
                 let rx = cx1 + u * ctx.cst - v * ctx.snt;
                 let ry = cy1 + u * ctx.snt + v * ctx.cst;
-                (rx * params.scale_x as f64, ry * params.scale_y as f64)
+                (rx * scale_x, ry * scale_y)
             } else {
                 (
                     params.capture.hole_x as f64 * scale_x,
@@ -2085,44 +2102,54 @@ pub(crate) fn apply_desk_and_sheen(
             };
             let r_out = (params.capture.hole_radius as f64 * 0.5 * (scale_x + scale_y)).max(2.0);
             let pad = (r_out + 3.0).ceil() as i32;
-            let x0 = (hx as i32 - pad).max(0) as u32;
-            let x1 = (hx as i32 + pad).min(w as i32 - 1) as u32;
-            let y0 = (hy as i32 - pad).max(0) as u32;
-            let y1 = (hy as i32 + pad).min(h as i32 - 1) as u32;
-            let sh_off = 0.28 * r_out;
-            for y in y0..=y1 {
-                let dy = y as f64 - hy;
-                for x in x0..=x1 {
-                    let dx = x as f64 - hx;
-                    let d = dx.hypot(dy);
-                    let idx = ((y * w + x) * 3) as usize;
-                    if d <= r_out + 1.2 {
-                        let mut tex =
-                            desk_pixel_fast(dl, desk_surface, x as f32, y as f32, wa_cos, wa_sin);
-                        // Inner paper-thickness crescent shadow offset along shadow direction.
-                        let ds = (dx - sh_dx * sh_off).hypot(dy - sh_dy * sh_off);
-                        let inner_sh = if ds > r_out * 0.78 {
-                            0.46
-                        } else {
-                            0.64 + 0.22 * (1.0 - ds / r_out).clamp(0.0, 1.0)
-                        };
-                        tex[0] *= inner_sh as f32;
-                        tex[1] *= inner_sh as f32;
-                        tex[2] *= inner_sh as f32;
-                        let aa = ((r_out + 0.6 - d) / 1.2).clamp(0.0, 1.0) as f32;
-                        buf[idx] = buf[idx] * (1.0 - aa) + tex[0] * aa;
-                        buf[idx + 1] = buf[idx + 1] * (1.0 - aa) + tex[1] * aa;
-                        buf[idx + 2] = buf[idx + 2] * (1.0 - aa) + tex[2] * aa;
-                    } else if d <= r_out + 2.5 {
-                        let inv_d = 1.0 / d.max(1e-4);
-                        let align = -(dx * inv_d * sh_dx + dy * inv_d * sh_dy);
-                        let rim_delta = if align > 0.0 {
-                            20.0 * align as f32
-                        } else {
-                            -14.0 * (-align) as f32
-                        };
-                        for c in 0..3 {
-                            buf[idx + c] = (buf[idx + c] + rim_delta).clamp(0.0, 255.0);
+            let x0_i = (hx as i32 - pad).max(0);
+            let x1_i = (hx as i32 + pad).min(w as i32 - 1);
+            let y0_i = (hy as i32 - pad).max(0);
+            let y1_i = (hy as i32 + pad).min(h as i32 - 1);
+            if x0_i <= x1_i && y0_i <= y1_i {
+                let (x0, x1) = (x0_i as u32, x1_i as u32);
+                let (y0, y1) = (y0_i as u32, y1_i as u32);
+                let sh_off = 0.28 * r_out;
+                for y in y0..=y1 {
+                    let dy = y as f64 - hy;
+                    for x in x0..=x1 {
+                        let dx = x as f64 - hx;
+                        let d = dx.hypot(dy);
+                        let idx = ((y * w + x) * 3) as usize;
+                        if d <= r_out + 1.2 {
+                            let mut tex = desk_pixel_fast(
+                                dl,
+                                desk_surface,
+                                x as f32,
+                                y as f32,
+                                wa_cos,
+                                wa_sin,
+                            );
+                            // Inner paper-thickness crescent shadow offset along shadow direction.
+                            let ds = (dx - sh_dx * sh_off).hypot(dy - sh_dy * sh_off);
+                            let inner_sh = if ds > r_out * 0.78 {
+                                0.46
+                            } else {
+                                0.64 + 0.22 * (1.0 - ds / r_out).clamp(0.0, 1.0)
+                            };
+                            tex[0] *= inner_sh as f32;
+                            tex[1] *= inner_sh as f32;
+                            tex[2] *= inner_sh as f32;
+                            let aa = ((r_out + 0.6 - d) / 1.2).clamp(0.0, 1.0) as f32;
+                            buf[idx] = buf[idx] * (1.0 - aa) + tex[0] * aa;
+                            buf[idx + 1] = buf[idx + 1] * (1.0 - aa) + tex[1] * aa;
+                            buf[idx + 2] = buf[idx + 2] * (1.0 - aa) + tex[2] * aa;
+                        } else if d <= r_out + 2.5 {
+                            let inv_d = 1.0 / d.max(1e-4);
+                            let align = -(dx * inv_d * sh_dx + dy * inv_d * sh_dy);
+                            let rim_delta = if align > 0.0 {
+                                20.0 * align as f32
+                            } else {
+                                -14.0 * (-align) as f32
+                            };
+                            for c in 0..3 {
+                                buf[idx + c] = (buf[idx + c] + rim_delta).clamp(0.0, 255.0);
+                            }
                         }
                     }
                 }
@@ -2211,12 +2238,22 @@ fn render_edge_occluder(
     let outer_ext = len_out * 1.4 + 24.0;
     let pad = (outer_ext.max(hw * 2.0) + 16.0).ceil() as i32;
 
+    if w == 0 || h == 0 {
+        return;
+    }
     let cx = ox0 as f32;
     let cy = oy0 as f32;
-    let x0 = (cx as i32 - pad).max(0) as u32;
-    let x1 = (cx as i32 + pad).min(w as i32 - 1) as u32;
-    let y0 = (cy as i32 - pad).max(0) as u32;
-    let y1 = (cy as i32 + pad).min(h as i32 - 1) as u32;
+    let x0_i = (cx as i32 - pad).max(0);
+    let x1_i = (cx as i32 + pad).min(w as i32 - 1);
+    let y0_i = (cy as i32 - pad).max(0);
+    let y1_i = (cy as i32 + pad).min(h as i32 - 1);
+    if x0_i > x1_i || y0_i > y1_i {
+        return;
+    }
+    let x0 = x0_i as u32;
+    let x1 = x1_i.max(0) as u32;
+    let y0 = y0_i as u32;
+    let y1 = y1_i.max(0) as u32;
 
     const SKINS: [[f32; 3]; 6] = [
         [224.0, 182.0, 152.0],
@@ -2322,6 +2359,9 @@ pub(crate) fn stamp_realism_masks(
 ) {
     let w = params.width;
     let h = params.height;
+    if w == 0 || h == 0 {
+        return;
+    }
     if art.len() < (w as usize) * (h as usize) {
         return;
     }
@@ -3018,5 +3058,136 @@ mod tests {
             assert!(sh_on.localized);
             assert_eq!(r_off.gen::<u64>(), r_on.gen::<u64>());
         }
+    }
+
+    #[test]
+    fn render_edge_occluder_negative_and_oob_coords_do_not_panic() {
+        let mut params = crate::DegradeParams {
+            width: 80,
+            height: 80,
+            orig_width: 80,
+            orig_height: 80,
+            src_width: 80,
+            src_height: 80,
+            rot_scale_fused: true,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            frame_mode: "tight".to_string(),
+            // Shift edge 0 far negative (-500 px) in output coordinates.
+            frame_cut_px: [500, 500, 0, 0],
+            ..Default::default()
+        };
+        let ctx = ReprojectContext::new(&params);
+        let mut buf = vec![240.0f32; 80 * 80 * 3];
+        let mut art = vec![0u16; 80 * 80];
+        let occ = EdgeOccluder {
+            kind: "finger",
+            edge: 0,
+            along_frac: 0.5,
+            pen_px: 12.0,
+            half_w_px: 8.0,
+            tilt_rad: 0.0,
+            skin_idx: 0,
+        };
+        render_edge_occluder(&mut buf, 80, 80, &ctx, &occ, 0.0, 0.0, Some(&mut art));
+        assert!(art.iter().all(|&v| v == 0));
+
+        // Also verify edge 2 far beyond right/bottom boundary (> w, h) does not panic.
+        params.frame_cut_px = [0, 0, 0, 0];
+        params.frame_mode = "inset".to_string();
+        params.frame_pad_px = [500, 500, 0, 0];
+        let ctx2 = ReprojectContext::new(&params);
+        let occ2 = EdgeOccluder { edge: 2, ..occ };
+        render_edge_occluder(&mut buf, 80, 80, &ctx2, &occ2, 0.0, 0.0, Some(&mut art));
+        assert!(art.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn apply_desk_and_sheen_guards_zero_dims_and_offscreen_binder_hole() {
+        let mut params = crate::DegradeParams {
+            width: 0,
+            height: 0,
+            ..Default::default()
+        };
+        let sheen = SheenParams::default();
+        let occ = EdgeOccluder::default();
+        let mut empty = Vec::new();
+        apply_desk_and_sheen(&mut empty, &params, "walnut", &sheen, 0, &occ, 7);
+
+        // Offscreen binder hole (rotated far negative) must not wrap i32 -> u32 and panic.
+        params.width = 64;
+        params.height = 64;
+        params.orig_width = 64;
+        params.orig_height = 64;
+        params.src_width = 64;
+        params.src_height = 64;
+        params.rot_scale_fused = true;
+        params.rotation_deg = 25.0;
+        params.scale_x = 0.5;
+        params.scale_y = 0.5;
+        params.frame_mode = "tight".to_string();
+        params.frame_cut_px = [100, 100, 0, 0];
+        params.capture.enabled = true;
+        params.capture.hole_radius = 4;
+        params.capture.hole_x = 0;
+        params.capture.hole_y = 0;
+        let mut buf = vec![240.0f32; 64 * 64 * 3];
+        apply_desk_and_sheen(&mut buf, &params, "walnut", &sheen, 0, &occ, 7);
+        assert!(buf.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn fused_binder_hole_radius_uses_output_scale_not_rotated_width_ratio() {
+        // Tall page rotated 45 deg: w_rot / fw is ~2.83x, while actual output scale is 0.5x.
+        // r_out must be hole_radius * 0.5 = 5.0 px, NOT inflated by w_rot / fw (~14 px).
+        let (fw, fh) = (100u32, 300u32);
+        let mut params = crate::DegradeParams {
+            orig_width: fw,
+            orig_height: fh,
+            src_width: fw,
+            src_height: fh,
+            rot_scale_fused: true,
+            rotation_deg: 45.0,
+            scale_x: 0.5,
+            scale_y: 0.5,
+            frame_mode: "tight".to_string(),
+            ..Default::default()
+        };
+        let (w_rot, h_rot) = {
+            let ctx = ReprojectContext::new(&params);
+            (ctx.w_rot, ctx.h_rot)
+        };
+        let out_w = ((w_rot as f32) * params.scale_x).round() as u32;
+        let out_h = ((h_rot as f32) * params.scale_y).round() as u32;
+        params.width = out_w;
+        params.height = out_h;
+        params.capture.enabled = true;
+        params.capture.hole_radius = 10;
+        params.capture.hole_x = fw / 2;
+        params.capture.hole_y = fh / 2;
+
+        let mut buf = vec![245.0f32; (out_w * out_h * 3) as usize];
+        let sheen = SheenParams::default();
+        let occ = EdgeOccluder::default();
+        apply_desk_and_sheen(&mut buf, &params, "walnut", &sheen, 0, &occ, 11);
+
+        // Center of rotated page maps to center of output canvas.
+        let cx = (w_rot as f64 * 0.5 * params.scale_x as f64).round() as u32;
+        let cy = (h_rot as f64 * 0.5 * params.scale_y as f64).round() as u32;
+        let center_px =
+            &buf[((cy * out_w + cx) * 3) as usize..((cy * out_w + cx) * 3) as usize + 3];
+        assert!(
+            center_px[0] < 200.0,
+            "hole center should be filled with dark walnut desk, got {center_px:?}"
+        );
+        // At dx = 10 px from center (> r_out=5 + 2.5, < old inflated r_out=~14), paper must remain untouched.
+        let far_x = cx + 10;
+        let far_px =
+            &buf[((cy * out_w + far_x) * 3) as usize..((cy * out_w + far_x) * 3) as usize + 3];
+        assert_eq!(
+            far_px,
+            &[245.0, 245.0, 245.0],
+            "pixel at dx=10 must stay untouched paper when r_out=5.0"
+        );
     }
 }

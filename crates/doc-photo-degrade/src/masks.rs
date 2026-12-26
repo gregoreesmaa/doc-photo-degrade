@@ -494,6 +494,9 @@ pub(crate) fn downsample_artifacts_or(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u16> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }
@@ -569,17 +572,61 @@ pub(crate) fn build_masks(
     // Prepare artifact mask at final output resolution.
     let mut artifacts = if req.artifacts {
         if let Some((src, sw, sh)) = art_src {
-            if params.rot_scale_fused && ctx.rot_active {
+            if params.rot_scale_fused {
                 // On fused GPU, artifacts were stamped on the pre-rotation (fw, fh)
-                // canvas; pull them into final output space via inverse transform.
+                // canvas. When downscaling, forward OR-scatter non-zero source pixels
+                // through the fused affine map so thin 1-px artifacts are never dropped
+                // and unrotated GPU downscale matches `AFFINE_SHADER`.
+                let sx = if params.scale_x > 0.0 {
+                    params.scale_x as f64
+                } else {
+                    1.0
+                };
+                let sy = if params.scale_y > 0.0 {
+                    params.scale_y as f64
+                } else {
+                    1.0
+                };
                 let mut out = vec![0u16; n];
-                for y in 0..h {
-                    for x in 0..w {
-                        let (lx, ly) = ctx.to_lighting_coords(x as f64, y as f64);
-                        let ix = lx.round() as i64;
-                        let iy = ly.round() as i64;
-                        if ix >= 0 && iy >= 0 && ix < sw as i64 && iy < sh as i64 {
-                            out[(y * w + x) as usize] = src[(iy as u32 * sw + ix as u32) as usize];
+                if sx < 1.0 || sy < 1.0 {
+                    let (cst, snt) = if ctx.rot_active {
+                        (ctx.cst, ctx.snt)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let (cx0, cy0) = (ctx.fw as f64 / 2.0, ctx.fh as f64 / 2.0);
+                    let (cx1, cy1) = if ctx.rot_active {
+                        (ctx.w_rot as f64 / 2.0, ctx.h_rot as f64 / 2.0)
+                    } else {
+                        (cx0, cy0)
+                    };
+                    for y in 0..sh {
+                        let srow = (y * sw) as usize;
+                        let v = y as f64 - cy0;
+                        for x in 0..sw {
+                            let bits = src[srow + x as usize];
+                            if bits != 0 {
+                                let u = x as f64 - cx0;
+                                let rx = cx1 + u * cst - v * snt;
+                                let ry = cy1 + u * snt + v * cst;
+                                let ox = (rx * sx).round() as i64;
+                                let oy = (ry * sy).round() as i64;
+                                if ox >= 0 && oy >= 0 && ox < w as i64 && oy < h as i64 {
+                                    out[(oy as u32 * w + ox as u32) as usize] |= bits;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (lx, ly) = ctx.to_lighting_coords(x as f64, y as f64);
+                            let ix = lx.round() as i64;
+                            let iy = ly.round() as i64;
+                            if ix >= 0 && iy >= 0 && ix < sw as i64 && iy < sh as i64 {
+                                out[(y * w + x) as usize] =
+                                    src[(iy as u32 * sw + ix as u32) as usize];
+                            }
                         }
                     }
                 }
@@ -810,5 +857,90 @@ mod tests {
         assert!(dir.join("sample_npy_uv.npy").exists());
         assert!(dir.join("sample_npy_illum.npy").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn downsample_artifacts_or_returns_empty_on_zero_dims() {
+        let src = vec![1u16; 16];
+        assert!(downsample_artifacts_or(&src, 0, 4, 2, 2).is_empty());
+        assert!(downsample_artifacts_or(&src, 4, 0, 2, 2).is_empty());
+        assert!(downsample_artifacts_or(&src, 4, 4, 0, 2).is_empty());
+        assert!(downsample_artifacts_or(&src, 4, 4, 2, 0).is_empty());
+        assert!(downsample_artifacts_or(&[], 0, 0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn fused_rot_scale_downscale_preserves_thin_1px_artifacts() {
+        let (sw, sh) = (120u32, 120u32);
+        let mut base_params = DegradeParams {
+            src_width: sw,
+            src_height: sh,
+            orig_width: sw,
+            orig_height: sh,
+            rotation_deg: 12.0,
+            rot_scale_fused: true,
+            frame_mode: "inset".to_string(),
+            ..Default::default()
+        };
+        let (w_rot, h_rot) = {
+            let ctx_pre = ReprojectContext::new(&base_params);
+            (ctx_pre.w_rot, ctx_pre.h_rot)
+        };
+        let (sx, sy) = (0.25f32, 0.25f32);
+        base_params.scale_x = sx;
+        base_params.scale_y = sy;
+        base_params.width = (w_rot as f32 * sx).round() as u32;
+        base_params.height = (h_rot as f32 * sy).round() as u32;
+
+        // Single 1-px vertical line on the pre-rotation canvas.
+        let mut art_src = vec![0u16; (sw * sh) as usize];
+        for y in 20..100u32 {
+            art_src[(y * sw + 60) as usize] = artifact_bits::PENCIL;
+        }
+        let req = MaskRequest {
+            artifacts: true,
+            ..MaskRequest::none()
+        };
+        let masks = build_masks(&req, &base_params, None, Some((&art_src, sw, sh)));
+        let art = masks.artifacts.expect("artifacts");
+        let pencil_count = art
+            .iter()
+            .filter(|&&b| (b & artifact_bits::PENCIL) != 0)
+            .count();
+        assert!(
+            pencil_count >= 15,
+            "expected OR-scattered 1-px line across downscaled output, got {pencil_count}"
+        );
+    }
+
+    #[test]
+    fn unrotated_fused_gpu_downscale_matches_affine_shader_origin_mapping() {
+        let (sw, sh) = (100u32, 100u32);
+        let params = DegradeParams {
+            src_width: sw,
+            src_height: sh,
+            orig_width: sw,
+            orig_height: sh,
+            rotation_deg: 0.0,
+            rot_scale_fused: true,
+            scale_x: 0.5,
+            scale_y: 0.5,
+            width: 50,
+            height: 50,
+            frame_mode: "inset".to_string(),
+            ..Default::default()
+        };
+        let mut art_src = vec![0u16; (sw * sh) as usize];
+        // Pixel (1, 1): under AFFINE_SHADER origin mapping (x * 0.5).round(), maps to (1, 1);
+        // under pixel-center downsample_artifacts_or ((1.5 * 0.5 - 0.5).round()), would map to (0, 0).
+        art_src[(sw + 1) as usize] = artifact_bits::PENCIL;
+        let req = MaskRequest {
+            artifacts: true,
+            ..MaskRequest::none()
+        };
+        let masks = build_masks(&req, &params, None, Some((&art_src, sw, sh)));
+        let art = masks.artifacts.expect("artifacts");
+        assert_ne!(art[50 + 1] & artifact_bits::PENCIL, 0);
+        assert_eq!(art[0] & artifact_bits::PENCIL, 0);
     }
 }

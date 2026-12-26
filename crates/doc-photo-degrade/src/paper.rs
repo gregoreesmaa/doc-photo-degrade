@@ -56,6 +56,11 @@ pub fn apply_with(
     px: f32,
 ) -> PaperParams {
     let strength = strength.clamp(0.0, 1.0);
+    let px = if px.is_finite() && px > 0.0 {
+        px.max(1e-3)
+    } else {
+        1.0
+    };
     // Fixed draw order: every knob is sampled on every call.
     let yellowing = rng.gen::<f32>();
     let mottle = rng.gen::<f32>();
@@ -250,7 +255,10 @@ pub fn apply_with(
         let dark = rng.gen_bool(0.5);
         let amp = p.fiber_amount * strength * (5.0 + rng.gen::<f32>() * 9.0);
         for k in 0..len {
-            let i = ((y0 * w + (x0 + k).min(w - 1)) * 3) as usize;
+            if x0 + k >= w {
+                break;
+            }
+            let i = ((y0 * w + x0 + k) * 3) as usize;
             if i + 2 >= buf.len() {
                 continue;
             }
@@ -469,7 +477,13 @@ pub fn apply_surface_brdf_base(
     file_seed: u64,
     brdf: &SurfaceBrdfParams,
 ) {
-    if matches!(brdf.stock, PaperStock::None) || w == 0 || h == 0 {
+    let Some(need) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(3))
+    else {
+        return;
+    };
+    if matches!(brdf.stock, PaperStock::None) || w == 0 || h == 0 || buf.len() < need {
         return;
     }
     let mut rng = ChaCha8Rng::seed_from_u64(
@@ -2008,5 +2022,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paper_apply_with_clamps_nonpositive_nonfinite_px_and_brdf_checks_buf_len() {
+        let (w, h) = (32u32, 32u32);
+        for bad_px in [0.0f32, -2.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut buf = vec![240.0f32; (w * h * 3) as usize];
+            let mut rng = ChaCha8Rng::seed_from_u64(99);
+            let p = apply_with(&mut buf, w, h, &mut rng, 0.8, false, bad_px);
+            assert!(p.enabled);
+            assert!(buf
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=255.0).contains(v)));
+        }
+
+        // Undersized buffer must be a clean no-op in apply_surface_brdf_base (no slice panic).
+        let brdf = SurfaceBrdfParams::sample(PaperStock::PorousNewsprint, 7, 0.8, true);
+        let mut short = vec![240.0f32; 12];
+        apply_surface_brdf_base(&mut short, 32, 32, 7, &brdf);
+        assert_eq!(short, vec![240.0f32; 12]);
     }
 }

@@ -528,13 +528,17 @@ impl<'a> ReprojectContext<'a> {
             let dy = y_rot - cy1;
             let fx = cx0 + dx * self.cst + dy * self.snt;
             let fy = cy0 - dx * self.snt + dy * self.cst;
-            if fx < -EPS || fy < -EPS || fx > self.fw as f64 + EPS || fy > self.fh as f64 + EPS {
-                return None;
-            }
             (fx, fy)
         } else {
             (x_rot, y_rot)
         };
+        if x_frame < -EPS
+            || y_frame < -EPS
+            || x_frame > self.fw as f64 + EPS
+            || y_frame > self.fh as f64 + EPS
+        {
+            return None;
+        }
 
         // 3. Undo framing -> (x_persp, y_persp).
         let (x_persp, y_persp) = if self.params.frame_mode == "inset" {
@@ -705,36 +709,48 @@ pub fn transform_point_linear(x: f64, y: f64, params: &DegradeParams) -> (f64, f
     }
 
     // 3. Page rotation (canvas-expanding, forward inverse of the bilinear sampler).
-    if params.rotation_deg.abs() > 0.05 && w0 > 4 && h0 > 4 {
-        let th = (params.rotation_deg as f64).to_radians();
-        let (sn_abs, cs_abs) = (th.sin().abs(), th.cos().abs());
-        let w2 = ((fw as f64) * cs_abs + (fh as f64) * sn_abs)
-            .ceil()
-            .max(1.0);
-        let h2 = ((fw as f64) * sn_abs + (fh as f64) * cs_abs)
-            .ceil()
-            .max(1.0);
+    let rot_active = params.rotation_deg.abs() > 0.05 && w0 > 4 && h0 > 4;
+    let (w_rot, h_rot) = if rot_active {
+        let th32 = params.rotation_deg.to_radians();
+        let (sn32, cs32) = (th32.sin().abs(), th32.cos().abs());
+        let w2 = ((fw as f32) * cs32 + (fh as f32) * sn32).ceil().max(1.0) as u32;
+        let h2 = ((fw as f32) * sn32 + (fh as f32) * cs32).ceil().max(1.0) as u32;
         let (cx0, cy0) = (fw as f64 / 2.0, fh as f64 / 2.0);
-        let (cx1, cy1) = (w2 / 2.0, h2 / 2.0);
+        let (cx1, cy1) = (w2 as f64 / 2.0, h2 as f64 / 2.0);
+        let th = (params.rotation_deg as f64).to_radians();
         let (snt, cst) = (th.sin(), th.cos());
         let u = px - cx0;
         let v = py - cy0;
         px = cx1 + u * cst - v * snt;
         py = cy1 + u * snt + v * cst;
-    }
+        (w2, h2)
+    } else {
+        (fw, fh)
+    };
 
-    // 4. Output capture downscale.
-    let sx = if params.scale_x > 0.0 {
-        params.scale_x as f64
+    // 4. Output capture downscale (matching ReprojectContext::forward step 5).
+    if params.rot_scale_fused {
+        let sx = if params.scale_x > 0.0 {
+            params.scale_x as f64
+        } else {
+            1.0
+        };
+        let sy = if params.scale_y > 0.0 {
+            params.scale_y as f64
+        } else {
+            1.0
+        };
+        (px * sx, py * sy)
+    } else if params.width > 0
+        && params.height > 0
+        && (params.width != w_rot || params.height != h_rot)
+    {
+        let rx = params.width as f64 / w_rot as f64;
+        let ry = params.height as f64 / h_rot as f64;
+        ((px + 0.5) * rx - 0.5, (py + 0.5) * ry - 0.5)
     } else {
-        1.0
-    };
-    let sy = if params.scale_y > 0.0 {
-        params.scale_y as f64
-    } else {
-        1.0
-    };
-    (px * sx, py * sy)
+        (px, py)
+    }
 }
 
 /// Transform an axis-aligned bounding box `[x0, y0, x1, y1]` by sampling
@@ -846,6 +862,7 @@ mod tests {
         p.frame_mode = "inset".to_string();
         p.frame_pad_px = [10, 20, 15, 25];
         p.rotation_deg = 8.0;
+        p.rot_scale_fused = true;
         p.scale_x = 0.5;
         p.scale_y = 0.75;
 
@@ -875,11 +892,24 @@ mod tests {
         let mut p_tight = identity_params(200, 100);
         p_tight.frame_mode = "tight".to_string();
         p_tight.frame_cut_px = [12, 8, 10, 6];
+        p_tight.rot_scale_fused = true;
         p_tight.scale_x = 0.5;
         p_tight.scale_y = 0.5;
         let (tx, ty) = transform_point_linear(52.0, 28.0, &p_tight);
         assert!((tx - 20.0).abs() < 1e-9);
         assert!((ty - 10.0).abs() < 1e-9);
+
+        // Non-fused CPU downscale uses pixel-center alignment matching ReprojectContext::forward.
+        let mut p_cpu = identity_params(200, 100);
+        p_cpu.width = 100;
+        p_cpu.height = 50;
+        p_cpu.rot_scale_fused = false;
+        let (cx_lin, cy_lin) = transform_point_linear(40.0, 30.0, &p_cpu);
+        let (cx_ex, cy_ex) = transform_point_exact(40.0, 30.0, &p_cpu);
+        assert!((cx_lin - cx_ex).abs() < 1e-12);
+        assert!((cy_lin - cy_ex).abs() < 1e-12);
+        assert!((cx_lin - ((40.0 + 0.5) * 0.5 - 0.5)).abs() < 1e-12);
+        assert!((cy_lin - ((30.0 + 0.5) * 0.5 - 0.5)).abs() < 1e-12);
     }
 
     #[test]
@@ -1181,5 +1211,28 @@ mod tests {
             global_max_err < 0.25,
             "global max centroid err={global_max_err:.4} px >= 0.25 px"
         );
+    }
+
+    #[test]
+    fn unproject_rejects_out_of_frame_coords_even_without_rotation() {
+        let params = DegradeParams {
+            width: 80,
+            height: 80,
+            orig_width: 100,
+            orig_height: 100,
+            src_width: 100,
+            src_height: 100,
+            frame_mode: "tight".to_string(),
+            frame_cut_px: [10, 10, 10, 10],
+            rotation_deg: 0.0,
+            ..Default::default()
+        };
+        let ctx = ReprojectContext::new(&params);
+        assert!(!ctx.rot_active);
+        assert!(ctx.unproject(-5.0, 40.0).is_none());
+        assert!(ctx.unproject(85.0, 40.0).is_none());
+        assert!(ctx.unproject(40.0, -5.0).is_none());
+        assert!(ctx.unproject(40.0, 85.0).is_none());
+        assert!(ctx.unproject(0.0, 0.0).is_some());
     }
 }

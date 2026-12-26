@@ -212,7 +212,7 @@ fn box_blur_flipped(snap: &[f32], w: usize, h: usize, r: i32) -> Vec<f32> {
 /// Full-strength entry point (kept for the unit tests + API stability).
 #[allow(dead_code)]
 pub fn apply(buf: &mut [f32], w: u32, h: u32, rng: &mut ChaCha8Rng, strength: f32) -> InkParams {
-    apply_with(buf, w, h, rng, strength, false, 1.0)
+    apply_with(buf, w, h, rng, strength, false, 1.0, false)
 }
 
 /// Full ink pass when `coarse` is false; when true, only the topology
@@ -221,10 +221,16 @@ pub fn apply(buf: &mut [f32], w: u32, h: u32, rng: &mut ChaCha8Rng, strength: f3
 /// header is identical either way (stream-preserving coarsen); the skipped
 /// pixel loop consumes no RNG draws.
 ///
+/// When `skip_self_mirror_verso` is true, the self-mirror verso bleed-through
+/// blur and pixel darkening are skipped (and `params.ghost_alpha` is cleared
+/// to `0.0`) without altering the RNG stream, allowing `cross_page_synthetic`
+/// verso bleed to run exclusively.
+///
 /// `px` is the pixel-scale factor (`train_width / native_width`, 1.0 =
 /// native): absolute-pixel radii are multiplied by it so a physically
 /// fixed-size defect covers the same fraction of a stroke at any
 /// resolution. `px = 1.0` reproduces the legacy sampling exactly.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_with(
     buf: &mut [f32],
     w: u32,
@@ -233,6 +239,7 @@ pub fn apply_with(
     strength: f32,
     coarse: bool,
     px: f32,
+    skip_self_mirror_verso: bool,
 ) -> InkParams {
     let (wsz, hsz) = (w as usize, h as usize);
     let s = strength.clamp(0.0, 1.0);
@@ -313,7 +320,7 @@ pub fn apply_with(
     // registration phase shift derived from `toner_phase` (no extra RNG draws,
     // preserving the stream for coarse vs full parity).
     let verso_dy_shift = (((toner_phase / tau) - 0.5) * 16.0 * px).round() as i32;
-    let ghost_blur: Vec<f32> = if !coarse {
+    let ghost_blur: Vec<f32> = if !coarse && !skip_self_mirror_verso {
         box_blur_verso(&snap, wsz, hsz, gr, true, verso_dy_shift)
     } else {
         Vec::new()
@@ -350,15 +357,17 @@ pub fn apply_with(
                 px[1] = (px[1] + 6.0 * age).clamp(0.0, 255.0);
                 px[2] = (px[2] - 18.0 * age).clamp(0.0, 255.0);
             }
-            // Verso bleed-through: horizontally-mirrored blurred ghost with
-            // warm-sepia Beer-Lambert absorption tint (`I_out = I_in * exp(-tau * k_rgb)`),
-            // visible mainly on paper areas.
-            let g = ((PAPER_LUM - ghost_blur[i]) / PAPER_LUM).clamp(0.0, 1.0);
-            let tau_bleed = ghost_alpha * 1.35 * g * (1.0 - d);
-            if tau_bleed > 1e-4 {
-                px[0] = (px[0] * (-tau_bleed * 0.78).exp()).clamp(0.0, 255.0);
-                px[1] = (px[1] * (-tau_bleed * 1.00).exp()).clamp(0.0, 255.0);
-                px[2] = (px[2] * (-tau_bleed * 1.32).exp()).clamp(0.0, 255.0);
+            if !skip_self_mirror_verso {
+                // Verso bleed-through: horizontally-mirrored blurred ghost with
+                // warm-sepia Beer-Lambert absorption tint (`I_out = I_in * exp(-tau * k_rgb)`),
+                // visible mainly on paper areas.
+                let g = ((PAPER_LUM - ghost_blur[i]) / PAPER_LUM).clamp(0.0, 1.0);
+                let tau_bleed = ghost_alpha * 1.35 * g * (1.0 - d);
+                if tau_bleed > 1e-4 {
+                    px[0] = (px[0] * (-tau_bleed * 0.78).exp()).clamp(0.0, 255.0);
+                    px[1] = (px[1] * (-tau_bleed * 1.00).exp()).clamp(0.0, 255.0);
+                    px[2] = (px[2] * (-tau_bleed * 1.32).exp()).clamp(0.0, 255.0);
+                }
             }
         }
     } // --coarse: skip fade/toner/brown/ghost field
@@ -372,6 +381,8 @@ pub fn apply_with(
         params.toner_fy = 0.0;
         params.toner_phase = 0.0;
         params.brown_amount = 0.0;
+    } else if skip_self_mirror_verso {
+        params.ghost_alpha = 0.0;
     }
 
     // Dropout speckles: small clusters knocked out to paper color.
@@ -983,6 +994,252 @@ pub fn apply_inverted_polarity(buf: &mut [f32], rng: &mut ChaCha8Rng, strength: 
     }
 }
 
+/// Sample the deterministic Φ prefix decisions/RNG stream up through the
+/// `cross_page_verso` trigger decision without reading or mutating `buf`.
+/// Shared by [`will_trigger_cross_page_verso`] and [`apply_phi_ink_physics`]
+/// so the pre-check and execution can never drift.
+struct PhiPrefix {
+    rng: ChaCha8Rng,
+    clean_anchor: bool,
+    run_m_bi: bool,
+    m_bi_gains: (f32, f32),
+    run_smin: bool,
+    smin_params: (f32, f32),
+    run_chrom: bool,
+    chrom_idx: usize,
+    run_cross_page_verso: bool,
+}
+
+fn sample_phi_ink_prefix(
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    strength: f32,
+    cfg: &PhiInkConfig,
+    verso_active: bool,
+) -> PhiPrefix {
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_PHI_INK);
+    if !cfg.enabled || strength <= 0.05 || w < 8 || h < 8 {
+        return PhiPrefix {
+            rng,
+            clean_anchor: false,
+            run_m_bi: false,
+            m_bi_gains: (0.0, 0.0),
+            run_smin: false,
+            smin_params: (0.0, 0.0),
+            run_chrom: false,
+            chrom_idx: 0,
+            run_cross_page_verso: false,
+        };
+    }
+    if cfg.clean_anchor_prob > 0.0 && rng.gen::<f32>() < cfg.clean_anchor_prob.clamp(0.0, 1.0) {
+        return PhiPrefix {
+            rng,
+            clean_anchor: true,
+            run_m_bi: false,
+            m_bi_gains: (0.0, 0.0),
+            run_smin: false,
+            smin_params: (0.0, 0.0),
+            run_chrom: false,
+            chrom_idx: 0,
+            run_cross_page_verso: false,
+        };
+    }
+
+    let s = strength.clamp(0.0, 1.0);
+    let m_bi_p = cfg.m_bi_prob.clamp(0.0, CAP_PHI_M_BI);
+    let mut run_m_bi = false;
+    let mut m_bi_gains = (0.0f32, 0.0f32);
+    if m_bi_p > 0.0 && rng.gen::<f32>() < m_bi_p {
+        run_m_bi = true;
+        if s > 0.05 && w >= 3 && h >= 3 {
+            m_bi_gains = (s * rng.gen_range(0.18..0.40), s * rng.gen_range(0.12..0.28));
+        }
+    }
+
+    let smin_p = cfg.sdf_smin_prob.clamp(0.0, 1.0);
+    let mut run_smin = false;
+    let mut smin_params = (0.0f32, 0.0f32);
+    if smin_p > 0.0 && rng.gen::<f32>() < smin_p {
+        run_smin = true;
+        if s > 0.05 && w >= 3 && h >= 3 {
+            smin_params = (rng.gen_range(0.28..0.55), s * rng.gen_range(0.30..0.60));
+        }
+    }
+
+    let chrom_p = cfg.chromatic_prob.clamp(0.0, CAP_PHI_CHROMATIC);
+    let mut run_chrom = false;
+    let mut chrom_idx = 0usize;
+    if chrom_p > 0.0 && rng.gen::<f32>() < chrom_p {
+        run_chrom = true;
+        if s > 0.05 && w > 0 && h > 0 {
+            chrom_idx = rng.gen_range(0..4usize);
+        }
+    }
+
+    let mut run_cross_page_verso = false;
+    if verso_active {
+        let cp_p = cfg.cross_page_verso_prob.clamp(0.0, 1.0);
+        if cp_p > 0.0 && rng.gen::<f32>() < cp_p {
+            run_cross_page_verso = true;
+        }
+    }
+
+    PhiPrefix {
+        rng,
+        clean_anchor: false,
+        run_m_bi,
+        m_bi_gains,
+        run_smin,
+        smin_params,
+        run_chrom,
+        chrom_idx,
+        run_cross_page_verso,
+    }
+}
+
+/// Predict deterministically whether [`apply_phi_ink_physics`] will trigger
+/// `cross_page_synthetic` verso bleed for the given seed and configuration,
+/// so [`apply_with`] can skip `self_mirror` verso bleed cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn will_trigger_cross_page_verso(
+    file_seed: u64,
+    strength: f32,
+    w: u32,
+    h: u32,
+    skip_ink_degrade: bool,
+    cfg: &PhiInkConfig,
+    verso_active: bool,
+) -> bool {
+    if skip_ink_degrade || !cfg.enabled || strength <= 0.05 || w < 8 || h < 8 || !verso_active {
+        return false;
+    }
+    sample_phi_ink_prefix(w, h, file_seed, strength, cfg, verso_active).run_cross_page_verso
+}
+
+fn apply_m_bi_with_gains(buf: &mut [f32], w: u32, h: u32, drop_gain: f32, bloom_gain: f32) {
+    let (wsz, hsz) = (w as usize, h as usize);
+    if wsz < 3 || hsz < 3 || buf.len() < wsz * hsz * 3 || (drop_gain <= 0.0 && bloom_gain <= 0.0) {
+        return;
+    }
+    let n = wsz * hsz;
+    let mut density = vec![0.0f32; n];
+    for (d, px) in density.iter_mut().zip(buf.as_chunks::<3>().0) {
+        let l = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+        *d = ((PAPER_LUM - l) / PAPER_LUM).clamp(0.0, 1.0);
+    }
+    let mut delta = vec![0.0f32; n];
+    for y in 1..(hsz - 1) {
+        let row = y * wsz;
+        for x in 1..(wsz - 1) {
+            let p = row + x;
+            let d = density[p];
+            let sum_n = density[p - wsz - 1]
+                + density[p - wsz]
+                + density[p - wsz + 1]
+                + density[p - 1]
+                + density[p + 1]
+                + density[p + wsz - 1]
+                + density[p + wsz]
+                + density[p + wsz + 1];
+            let mean_n = sum_n * 0.125;
+            if d > 0.35 && mean_n < 0.42 {
+                delta[p] += drop_gain * d * (0.45 - mean_n).max(0.0) * 1.8;
+            } else if d < 0.25 && mean_n > 0.48 {
+                delta[p] -= bloom_gain * (mean_n - 0.35).max(0.0) * 1.4;
+            }
+        }
+    }
+    for (i, px) in buf.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let dv = delta[i];
+        if dv > 1e-4 {
+            let k = dv.clamp(0.0, 0.55);
+            for (ch, &paper_c) in px.iter_mut().zip(PAPER.iter()) {
+                *ch = (*ch * (1.0 - k) + paper_c * k).clamp(0.0, 255.0);
+            }
+        } else if dv < -1e-4 {
+            let k = (-dv).clamp(0.0, 0.45);
+            for ch in px.iter_mut() {
+                *ch = (*ch * (1.0 - k) + 22.0 * k).clamp(0.0, 255.0);
+            }
+        }
+    }
+}
+
+fn apply_sdf_smin_with_params(buf: &mut [f32], w: u32, h: u32, pool_k: f32, pool_gain: f32) {
+    let (wsz, hsz) = (w as usize, h as usize);
+    if wsz < 3 || hsz < 3 || buf.len() < wsz * hsz * 3 || pool_gain <= 0.0 {
+        return;
+    }
+    let n = wsz * hsz;
+    let mut dist = vec![1.0f32; n];
+    for (u, px) in dist.iter_mut().zip(buf.as_chunks::<3>().0) {
+        let l = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+        *u = (l / PAPER_LUM).clamp(0.0, 1.0);
+    }
+    let mut pooled = vec![0.0f32; n];
+    for y in 1..(hsz - 1) {
+        let row = y * wsz;
+        for x in 1..(wsz - 1) {
+            let p = row + x;
+            let u0 = dist[p];
+            if u0 < 0.25 {
+                continue;
+            }
+            let dh = dist[p - 1].min(dist[p + 1]);
+            let dv = dist[p - wsz].min(dist[p + wsz]);
+            if dh < 0.45 && dv < 0.45 {
+                let sm = poly_smin(dh, dv, pool_k);
+                let meniscus = ((u0 - sm) * pool_gain).clamp(0.0, 0.65);
+                pooled[p] = meniscus;
+            }
+        }
+    }
+    for (i, px) in buf.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let a = pooled[i];
+        if a > 1e-4 {
+            for ch in px.iter_mut() {
+                *ch = (*ch * (1.0 - a) + 26.0 * a).clamp(0.0, 255.0);
+            }
+        }
+    }
+}
+
+fn apply_beer_lambert_by_idx(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    idx: usize,
+    strength: f32,
+) -> &'static str {
+    let s = strength.clamp(0.0, 1.0);
+    let (wsz, hsz) = (w as usize, h as usize);
+    if s <= 0.05 || wsz == 0 || hsz == 0 || buf.len() < wsz * hsz * 3 {
+        return "none";
+    }
+    const PALETTE: [(&str, [f32; 3], f32); 4] = [
+        ("methyl_violet_ditto", [0.85, 2.15, 0.55], 1.15),
+        ("ozalid_blue", [2.10, 1.05, 0.42], 1.10),
+        ("sepia", [0.78, 1.32, 2.05], 1.20),
+        ("cobalt", [2.25, 1.45, 0.38], 1.15),
+    ];
+    let (name, k_rgb, tau_scale) = PALETTE[idx % PALETTE.len()];
+    let blend = (0.55 + 0.40 * s).clamp(0.45, 0.95);
+    for px in buf.as_chunks_mut::<3>().0 {
+        let l = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+        let d = ((PAPER_LUM - l) / PAPER_LUM).clamp(0.0, 1.0);
+        if d <= 0.04 {
+            continue;
+        }
+        let tau = d * tau_scale;
+        for c in 0..3 {
+            let bl = (PAPER[c] * (-tau * k_rgb[c]).exp()).clamp(0.0, 255.0);
+            px[c] = (px[c] * (1.0 - blend) + bl * blend).clamp(0.0, 255.0);
+        }
+    }
+    name
+}
+
 /// Orchestrate `VARIANCE.md v6.4` `G7` 6-axis ink physics `Φ` using an isolated deterministic RNG.
 ///
 /// **CRITICAL `[P0]` GUARD:** Strictly bypassed when `skip_ink_degrade == true`
@@ -999,62 +1256,121 @@ pub fn apply_phi_ink_physics(
     cfg: &PhiInkConfig,
     verso_active: bool,
 ) -> PhiInkOutcome {
+    let (out, _) = apply_phi_ink_physics_inner(
+        buf,
+        w,
+        h,
+        file_seed,
+        strength,
+        px,
+        skip_ink_degrade,
+        cfg,
+        verso_active,
+        false,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_phi_ink_physics_deferred(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    strength: f32,
+    px: f32,
+    skip_ink_degrade: bool,
+    cfg: &PhiInkConfig,
+    verso_active: bool,
+) -> (PhiInkOutcome, Option<(f32, f32)>) {
+    apply_phi_ink_physics_inner(
+        buf,
+        w,
+        h,
+        file_seed,
+        strength,
+        px,
+        skip_ink_degrade,
+        cfg,
+        verso_active,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_phi_ink_physics_inner(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    strength: f32,
+    px: f32,
+    skip_ink_degrade: bool,
+    cfg: &PhiInkConfig,
+    verso_active: bool,
+    defer_invert: bool,
+) -> (PhiInkOutcome, Option<(f32, f32)>) {
     let default_verso = if verso_active && !skip_ink_degrade {
         "self_mirror"
     } else {
         "none"
     };
-    if skip_ink_degrade || !cfg.enabled || strength <= 0.01 || w < 8 || h < 8 {
-        return PhiInkOutcome::neutral(default_verso);
+    if skip_ink_degrade || !cfg.enabled || strength <= 0.05 || w < 8 || h < 8 {
+        return (PhiInkOutcome::neutral(default_verso), None);
     }
 
-    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_PHI_INK);
+    let mut prefix = sample_phi_ink_prefix(w, h, file_seed, strength, cfg, verso_active);
     let mut out = PhiInkOutcome::neutral(default_verso);
 
     // Clean-ink anchor preserves an untouched ink reference inside the Φ mix.
-    if cfg.clean_anchor_prob > 0.0 && rng.gen::<f32>() < cfg.clean_anchor_prob.clamp(0.0, 1.0) {
+    if prefix.clean_anchor {
         out.phi_clean_anchor = true;
-        return out;
+        return (out, None);
     }
 
     // 1. M_bi bimodal ink transfer (clamped <= 18%).
-    let m_bi_p = cfg.m_bi_prob.clamp(0.0, CAP_PHI_M_BI);
-    if m_bi_p > 0.0 && rng.gen::<f32>() < m_bi_p {
-        apply_m_bi_bimodal_transfer(buf, w, h, &mut rng, strength);
+    if prefix.run_m_bi {
+        if strength.clamp(0.0, 1.0) > 0.05 && buf.len() >= (w as usize) * (h as usize) * 3 {
+            apply_m_bi_with_gains(buf, w, h, prefix.m_bi_gains.0, prefix.m_bi_gains.1);
+        }
         out.m_bi = true;
     }
 
     // 2. SDF smin capillary pooling at stroke junctions.
-    let smin_p = cfg.sdf_smin_prob.clamp(0.0, 1.0);
-    if smin_p > 0.0 && rng.gen::<f32>() < smin_p {
-        apply_sdf_smin_capillary_pooling(buf, w, h, &mut rng, strength);
+    if prefix.run_smin {
+        if strength.clamp(0.0, 1.0) > 0.05 && buf.len() >= (w as usize) * (h as usize) * 3 {
+            apply_sdf_smin_with_params(buf, w, h, prefix.smin_params.0, prefix.smin_params.1);
+        }
         out.sdf_smin = true;
     }
 
     // 3. Beer-Lambert chromatic ink (clamped <= 25%).
-    let chrom_p = cfg.chromatic_prob.clamp(0.0, CAP_PHI_CHROMATIC);
-    if chrom_p > 0.0 && rng.gen::<f32>() < chrom_p {
+    if prefix.run_chrom {
         out.chromatic_ink =
-            apply_beer_lambert_chromatic_ink(buf, w, h, &mut rng, strength).to_string();
+            apply_beer_lambert_by_idx(buf, w, h, prefix.chrom_idx, strength).to_string();
     }
 
     // 4. Cross-page verso bleed (>= 40% of verso hits use distinct synthetic non-self-mirror staves).
-    if verso_active {
-        let cp_p = cfg.cross_page_verso_prob.clamp(0.0, 1.0);
-        if cp_p > 0.0 && rng.gen::<f32>() < cp_p {
-            apply_cross_page_verso_bleed(buf, w, h, &mut rng, strength, px);
-            out.verso_mode = "cross_page_synthetic".to_string();
-        }
+    if prefix.run_cross_page_verso {
+        apply_cross_page_verso_bleed(buf, w, h, &mut prefix.rng, strength, px);
+        out.verso_mode = "cross_page_synthetic".to_string();
     }
 
     // 5. Inverted polarity (negative microfilm / dark-mode, clamped <= 3.5%).
     let inv_p = cfg.invert_polarity_prob.clamp(0.0, CAP_PHI_INVERT_POLARITY);
-    if inv_p > 0.0 && rng.gen::<f32>() < inv_p {
-        apply_inverted_polarity(buf, &mut rng, strength);
+    let mut deferred_invert = None;
+    if inv_p > 0.0 && prefix.rng.gen::<f32>() < inv_p {
+        if defer_invert {
+            let floor = prefix.rng.gen_range(10.0..28.0f32);
+            let ceil = prefix.rng.gen_range(215.0..244.0f32);
+            deferred_invert = Some((floor, ceil));
+        } else {
+            apply_inverted_polarity(buf, &mut prefix.rng, strength);
+        }
         out.polarity = -1;
     }
 
-    out
+    (out, deferred_invert)
 }
 
 #[cfg(test)]
@@ -1233,6 +1549,7 @@ mod tests {
             0.9,
             false,
             1.0,
+            false,
         );
         let mut found_warm_verso = false;
         for y in 12..36 {
@@ -1248,6 +1565,40 @@ mod tests {
             found_warm_verso,
             "expected warm-sepia Beer-Lambert verso bleed-through on horizontally mirrored right half"
         );
+
+        // When skip_self_mirror_verso is true, ghost_alpha is 0.0 and mirrored right half has no ghost.
+        let mut paper_buf = vec![0.0f32; w * h * 3];
+        for p in paper_buf.as_chunks_mut::<3>().0 {
+            *p = PAPER;
+        }
+        for y in 16..32 {
+            for x in 6..18 {
+                let j = (y * w + x) * 3;
+                paper_buf[j..j + 3].copy_from_slice(&[15.0, 15.0, 15.0]);
+            }
+        }
+        let mut skipped = paper_buf.clone();
+        let p_skip = apply_with(
+            &mut skipped,
+            w as u32,
+            h as u32,
+            &mut ChaCha8Rng::seed_from_u64(19),
+            0.9,
+            false,
+            1.0,
+            true,
+        );
+        assert_eq!(p_skip.ghost_alpha, 0.0);
+        for y in 12..36 {
+            for x in 46..58 {
+                let j = (y * w + x) * 3;
+                assert_eq!(
+                    &skipped[j..j + 3],
+                    &PAPER,
+                    "skip_self_mirror_verso leaked verso ghost at ({x},{y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1511,5 +1862,40 @@ mod tests {
             "cross-page verso rate {cp_rate:.3} below 40% floor"
         );
         assert!(anchor_n > 30, "expected clean anchor hits, got {anchor_n}");
+    }
+
+    #[test]
+    fn phi_ink_strength_le_005_is_aligned_noop_across_prefix_precheck_and_apply() {
+        let (w, h) = (32u32, 32u32);
+        let orig = synth(w as usize, h as usize);
+        let cfg = PhiInkConfig {
+            enabled: true,
+            m_bi_prob: 1.0,
+            sdf_smin_prob: 1.0,
+            chromatic_prob: 1.0,
+            invert_polarity_prob: 1.0,
+            cross_page_verso_prob: 1.0,
+            clean_anchor_prob: 0.0,
+        };
+        for seed in 0..32u64 {
+            assert!(!will_trigger_cross_page_verso(
+                seed, 0.03, w, h, false, &cfg, true
+            ));
+            let pfx = sample_phi_ink_prefix(w, h, seed, 0.03, &cfg, true);
+            assert!(!pfx.clean_anchor);
+            assert!(!pfx.run_m_bi);
+            assert!(!pfx.run_smin);
+            assert!(!pfx.run_chrom);
+            assert!(!pfx.run_cross_page_verso);
+
+            let mut buf = orig.clone();
+            let out = apply_phi_ink_physics(&mut buf, w, h, seed, 0.03, 1.0, false, &cfg, true);
+            assert_eq!(buf, orig);
+            assert_eq!(out.polarity, 1);
+            assert!(!out.m_bi);
+            assert!(!out.sdf_smin);
+            assert_eq!(out.chromatic_ink, "none");
+            assert_eq!(out.verso_mode, "self_mirror");
+        }
     }
 }

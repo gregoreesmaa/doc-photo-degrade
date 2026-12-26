@@ -229,8 +229,8 @@ pub(crate) fn compute_detached_corners(
         let (qx_i, qy_i) = QUIET_IDX[i];
         let tight_x = (asym_edge_mask & (1u8 << qx_i)) != 0;
         let tight_y = (asym_edge_mask & (1u8 << qy_i)) != 0;
-        let max_ox_budget = quiet[qx_i].saturating_sub(safe_px) as f64;
-        let max_oy_budget = quiet[qy_i].saturating_sub(safe_px) as f64;
+        let max_ox_budget = (quiet[qx_i].saturating_sub(safe_px) as f64).min(wf * 0.5);
+        let max_oy_budget = (quiet[qy_i].saturating_sub(safe_px) as f64).min(hf * 0.5);
         let max_ox = if tight_x {
             max_ox_budget
         } else {
@@ -461,10 +461,6 @@ pub(crate) struct BBoxAcc {
 }
 
 impl BBoxAcc {
-    pub(crate) fn reset(&mut self) {
-        *self = BBoxAcc::default();
-    }
-
     pub(crate) fn fold(&mut self, sum3: f32, x: u32, y: u32, thresh3: f32) {
         if sum3 < thresh3 {
             if !self.found {
@@ -547,14 +543,23 @@ pub fn margin_safe_crop(desired: [u32; 4], quiet: [u32; 4], safe: u32) -> [u32; 
 /// Crop `cut = [left, top, right, bottom]` px off the frame (tight variant).
 /// Content at `(x, y)` moves to `(x - cut_left, y - cut_top)`.
 pub(crate) fn apply_frame_cut(buf: &[f32], w: u32, h: u32, cut: [u32; 4]) -> (Vec<f32>, u32, u32) {
-    let nw = w.saturating_sub(cut[0].saturating_add(cut[2])).max(1);
-    let nh = h.saturating_sub(cut[1].saturating_add(cut[3])).max(1);
-    let nw = nw.min(w.saturating_sub(cut[0]).max(1));
-    let nh = nh.min(h.saturating_sub(cut[1]).max(1));
+    if w == 0 || h == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let c0 = cut[0].min(w - 1);
+    let c1 = cut[1].min(h - 1);
+    let nw = w
+        .saturating_sub(c0.saturating_add(cut[2]))
+        .max(1)
+        .min(w - c0);
+    let nh = h
+        .saturating_sub(c1.saturating_add(cut[3]))
+        .max(1)
+        .min(h - c1);
     let mut out = vec![0.0f32; (nw * nh * 3) as usize];
     for y in 0..nh {
         for x in 0..nw {
-            let si = (((y + cut[1]) * w + (x + cut[0])) * 3) as usize;
+            let si = (((y + c1) * w + (x + c0)) * 3) as usize;
             let di = ((y * nw + x) * 3) as usize;
             out[di..di + 3].copy_from_slice(&buf[si..si + 3]);
         }
@@ -1282,5 +1287,36 @@ mod tests {
             "tight fused must agree on >80% of values, got {same}/{}",
             got.len()
         );
+    }
+
+    #[test]
+    fn blank_page_detached_corners_and_oversized_frame_cut_stay_bounded() {
+        let mut rng = ChaCha8Rng::seed_from_u64(77);
+        let cfg = CornerDetachConfig {
+            enabled: true,
+            ..CornerDetachConfig::default()
+        };
+        let persp_raw = [[5.0, -5.0]; 4];
+        let (dst, base, detach, _modes) = compute_detached_corners(
+            120,
+            160,
+            1.0,
+            &cfg,
+            persp_raw,
+            None,
+            [u32::MAX; 4],
+            4,
+            &mut rng,
+        );
+        for i in 0..4 {
+            assert!(dst[i].0.is_finite() && dst[i].1.is_finite());
+            assert!(base[i][0].abs() <= 60.0 && base[i][1].abs() <= 80.0);
+            assert!(detach[i][0].abs() <= 60.0 && detach[i][1].abs() <= 80.0);
+        }
+
+        let buf = vec![128.0f32; 16 * 12 * 3];
+        let (cropped, nw, nh) = apply_frame_cut(&buf, 16, 12, [u32::MAX, u32::MAX, 4, 4]);
+        assert_eq!((nw, nh), (1, 1));
+        assert_eq!(cropped.len(), 3);
     }
 }

@@ -300,6 +300,27 @@ impl DegradeConfig {
                 self.corner_detach.inset_prob
             ));
         }
+        for (name, range) in [
+            (
+                "corner_detach.inset_frac_range",
+                self.corner_detach.inset_frac_range,
+            ),
+            (
+                "corner_detach.offset_frac_range",
+                self.corner_detach.offset_frac_range,
+            ),
+        ] {
+            if !range[0].is_finite()
+                || !range[1].is_finite()
+                || !(0.0..=1.0).contains(&range[0])
+                || !(0.0..=1.0).contains(&range[1])
+                || range[0] > range[1]
+            {
+                return Err(format!(
+                    "{name} must have finite values in [0.0, 1.0] with min <= max, got {range:?}"
+                ));
+            }
+        }
         if let Some(q) = self.jpeg_quality {
             if !(1..=100).contains(&q) {
                 return Err(format!("jpeg_quality must be 1..=100, got {q}"));
@@ -965,6 +986,9 @@ fn degrade_image_inner(
     // Pre-degrade sizing: cap to `max_width`, then optionally rescale to
     // `train_width` in one bilinear pass.
     let (orig_width, orig_height) = (img.width(), img.height());
+    if orig_width == 0 || orig_height == 0 {
+        return Err("empty image".to_string());
+    }
     let (mut tw, mut th) = (orig_width, orig_height);
     if max_width > 0 && tw > max_width {
         th = (orig_height as u64 * max_width as u64 / orig_width as u64).max(1) as u32;
@@ -1200,10 +1224,31 @@ fn degrade_image_inner(
     tick!("paper-aging");
 
     // --- 1c. ink & print degradation (fading, dropout, bleed-through) ---
+    let verso_eligible =
+        !cfg.realism.skip_ink_degrade && !toggles.coarsen_ink && s > 0.0 && w > 0 && h > 0;
+    let cross_page_verso_planned = cfg.realism.phi_ink.enabled
+        && ink::will_trigger_cross_page_verso(
+            file_seed,
+            s,
+            w,
+            h,
+            cfg.realism.skip_ink_degrade,
+            &cfg.realism.phi_ink,
+            verso_eligible,
+        );
     let ink_p = if cfg.realism.skip_ink_degrade {
         ink::InkParams::default()
     } else {
-        ink::apply_with(&mut buf, w, h, &mut rng, s, toggles.coarsen_ink, rescale_k)
+        ink::apply_with(
+            &mut buf,
+            w,
+            h,
+            &mut rng,
+            s,
+            toggles.coarsen_ink,
+            rescale_k,
+            cross_page_verso_planned,
+        )
     };
 
     // --- 1c2. thermal receipt physics + ink micro-texture + porous ink spread + iron-gall ---
@@ -1255,27 +1300,32 @@ fn degrade_image_inner(
         };
 
     // --- 1c3. G7 6-axis ink physics Φ (CRITICAL [P0] guard: strictly bypassed when skip_ink_degrade == true) ---
-    let phi_out = if !cfg.realism.skip_ink_degrade && cfg.realism.phi_ink.enabled {
-        ink::apply_phi_ink_physics(
-            &mut buf,
-            w,
-            h,
-            file_seed,
-            s,
-            rescale_k,
-            cfg.realism.skip_ink_degrade,
-            &cfg.realism.phi_ink,
-            ink_p.ghost_alpha > 0.0,
-        )
-    } else {
-        ink::PhiInkOutcome::neutral(
-            if !cfg.realism.skip_ink_degrade && ink_p.ghost_alpha > 0.0 {
-                "self_mirror"
-            } else {
-                "none"
-            },
-        )
-    };
+    let verso_active = ink_p.ghost_alpha > 0.0 || cross_page_verso_planned;
+    let (phi_out, deferred_invert_polarity) =
+        if !cfg.realism.skip_ink_degrade && cfg.realism.phi_ink.enabled {
+            ink::apply_phi_ink_physics_deferred(
+                &mut buf,
+                w,
+                h,
+                file_seed,
+                s,
+                rescale_k,
+                cfg.realism.skip_ink_degrade,
+                &cfg.realism.phi_ink,
+                verso_active,
+            )
+        } else {
+            (
+                ink::PhiInkOutcome::neutral(
+                    if !cfg.realism.skip_ink_degrade && ink_p.ghost_alpha > 0.0 {
+                        "self_mirror"
+                    } else {
+                        "none"
+                    },
+                ),
+                None,
+            )
+        };
 
     // --- 1d. archival chemical aging (edge oxidation LUT, ferric foxing, grease, watermark) ---
     let archival_p = if cfg.realism.skip_paper_aging {
@@ -1394,7 +1444,6 @@ fn degrade_image_inner(
         } else {
             (0.0, 0.0, 0.8, 0.0)
         };
-    let mut warp_acc = BBoxAcc::default();
     #[cfg(feature = "gpu")]
     let (bend_mode_id, bend_edge_id) = if bend_mode == "spine" {
         (0u32, 0u32)
@@ -1546,7 +1595,6 @@ fn degrade_image_inner(
                     buf[i] = q0;
                     buf[i + 1] = q1;
                     buf[i + 2] = q2;
-                    warp_acc.fold(q0 + q1 + q2, x, y, warp_thresh3);
                 }
             }
         }
@@ -1732,7 +1780,6 @@ fn degrade_image_inner(
                     persp_hinv = Some(hinv);
                 }
                 if !use_gpu {
-                    warp_acc.reset();
                     let src = buf.clone();
                     for y in 0..h {
                         for x in 0..w {
@@ -1853,61 +1900,56 @@ fn degrade_image_inner(
         } else {
             let frame_roll: f32 = rng.gen();
             let fm: &str = if frame_roll < 0.70 { "inset" } else { "tight" };
-            let fb = pre_bend_bbox
-                .map(|[x0, y0, x1, y1]| {
-                    let mut min_x = f64::INFINITY;
-                    let mut min_y = f64::INFINITY;
-                    let mut max_x = f64::NEG_INFINITY;
-                    let mut max_y = f64::NEG_INFINITY;
-                    let mut visit = |sx: f64, sy: f64| {
-                        let (bx, by) = if bend_active {
-                            reproject::bend_forward_exact_raw(
-                                sx,
-                                sy,
-                                w,
-                                h,
-                                &curl_side,
-                                curl_px,
-                                bend_spine_cx,
-                                bend_spine_w,
-                                bend_spine_arc_px,
-                                bend_ripple_fx,
-                                bend_ripple_fy,
-                                bend_ripple_ph,
-                            )
-                        } else {
-                            (sx, sy)
-                        };
-                        let (px, py) = if let Some(hfwd) = persp_hfwd {
-                            apply_h(&hfwd, bx, by)
-                        } else {
-                            (bx, by)
-                        };
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px);
-                        max_y = max_y.max(py);
+            let fb = pre_bend_bbox.map(|[x0, y0, x1, y1]| {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut visit = |sx: f64, sy: f64| {
+                    let (bx, by) = if bend_active {
+                        reproject::bend_forward_exact_raw(
+                            sx,
+                            sy,
+                            w,
+                            h,
+                            &curl_side,
+                            curl_px,
+                            bend_spine_cx,
+                            bend_spine_w,
+                            bend_spine_arc_px,
+                            bend_ripple_fx,
+                            bend_ripple_fy,
+                            bend_ripple_ph,
+                        )
+                    } else {
+                        (sx, sy)
                     };
-                    for k in 0..=16 {
-                        let t = k as f64 / 16.0;
-                        let lx = x0 as f64 + (x1 - x0) as f64 * t;
-                        let ly = y0 as f64 + (y1 - y0) as f64 * t;
-                        visit(lx, y0 as f64);
-                        visit(lx, y1 as f64);
-                        visit(x0 as f64, ly);
-                        visit(x1 as f64, ly);
-                    }
-                    [
-                        (min_x.floor().max(0.0) as u32).min(w.saturating_sub(1)),
-                        (min_y.floor().max(0.0) as u32).min(h.saturating_sub(1)),
-                        (max_x.ceil().max(0.0) as u32).min(w.saturating_sub(1)),
-                        (max_y.ceil().max(0.0) as u32).min(h.saturating_sub(1)),
-                    ]
-                })
-                .or_else(|| {
-                    let _ = &warp_acc;
-                    None
-                });
+                    let (px, py) = if let Some(hfwd) = persp_hfwd {
+                        apply_h(&hfwd, bx, by)
+                    } else {
+                        (bx, by)
+                    };
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                };
+                for k in 0..=16 {
+                    let t = k as f64 / 16.0;
+                    let lx = x0 as f64 + (x1 - x0) as f64 * t;
+                    let ly = y0 as f64 + (y1 - y0) as f64 * t;
+                    visit(lx, y0 as f64);
+                    visit(lx, y1 as f64);
+                    visit(x0 as f64, ly);
+                    visit(x1 as f64, ly);
+                }
+                [
+                    (min_x.floor().max(0.0) as u32).min(w.saturating_sub(1)),
+                    (min_y.floor().max(0.0) as u32).min(h.saturating_sub(1)),
+                    (max_x.ceil().max(0.0) as u32).min(w.saturating_sub(1)),
+                    (max_y.ceil().max(0.0) as u32).min(h.saturating_sub(1)),
+                ]
+            });
             let fq = quiet_margins(w, h, fb);
             let (mut fp, mut fc) = ([0u32; 4], [0u32; 4]);
             if fm == "inset" {
@@ -1927,7 +1969,8 @@ fn degrade_image_inner(
                     };
                     for (idx, d) in desired.iter_mut().enumerate() {
                         if idx == e0 || e1 == Some(idx) {
-                            let avail = fq[idx].saturating_sub(frame_safe_px) as f32;
+                            let edge_cap = if idx == 0 || idx == 2 { w / 2 } else { h / 2 };
+                            let avail = fq[idx].saturating_sub(frame_safe_px).min(edge_cap) as f32;
                             *d = (avail * rng.gen_range(0.72..0.95)).round() as u32;
                         } else {
                             *d = (rng.gen_range(0.0..0.008) * frame_min_dim).round() as u32;
@@ -3156,11 +3199,16 @@ fn degrade_image_inner(
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu {
             use doc_photo_degrade_gpu::chain::ChainConfig;
-            let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
-            let sx =
-                (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
-            let sy =
-                (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+            let (sx, sy) = if scale_min >= 1.0 {
+                (1.0f32, 1.0f32)
+            } else {
+                let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
+                let sx = (base_scale * (1.0 + rng.gen_range(-0.025..0.025)))
+                    .clamp(scale_min * 0.97, 1.0);
+                let sy = (base_scale * (1.0 + rng.gen_range(-0.025..0.025)))
+                    .clamp(scale_min * 0.97, 1.0);
+                (sx, sy)
+            };
             let ds_active = sx < 1.0 || sy < 1.0;
             let run_affine = rot_stash.is_some() || ds_active;
             let (affine_rows, affine_meta, affine_nw, affine_nh) = if run_affine {
@@ -3183,6 +3231,7 @@ fn degrade_image_inner(
                     affine_meta,
                     affine_nw,
                     affine_nh,
+                    affine_fill: desk_fill_rgb,
                     ..ChainConfig::default()
                 };
                 let (chained, nw, nh) = g.try_chain(&buf, w, h, &post_cfg)?;
@@ -3504,6 +3553,37 @@ fn degrade_image_inner(
     params.edge_occluder_kind = occluder.kind.to_string();
     params.edge_occluder_edge = occluder.edge;
     params.edge_occluder_pen_px = occluder.pen_px;
+
+    // Apply deferred G7 polarity inversion strictly to on-page pixels post-optics/downscale
+    // so bend/framing paper fills, ink_grid, fold_creases, wear, and defocus_tail never
+    // treat dark background as ink, while out-of-page desk fill stays uninverted.
+    if let Some((floor, ceil)) = deferred_invert_polarity {
+        let scale = (ceil - floor) / 255.0;
+        let rctx = reproject::ReprojectContext::new(&params);
+        let (q_out, r_out) = rctx.visible_page_quads_out();
+        let sdf_q = geometry::QuadSdf2D::from_cw_quad(q_out);
+        let sdf_r = geometry::QuadSdf2D::from_cw_quad(r_out);
+        for y in 0..h {
+            let fy = y as f64;
+            if let (Some((ql, qr)), Some((rl, rr))) =
+                (sdf_q.scanline_x_interval(fy), sdf_r.scanline_x_interval(fy))
+            {
+                let lo_f = ql.max(rl);
+                let hi_f = qr.min(rr);
+                if lo_f <= hi_f {
+                    let lo = (lo_f.ceil() as i64).clamp(0, w as i64) as u32;
+                    let hi = (hi_f.floor() as i64 + 1).clamp(0, w as i64) as u32;
+                    let row_base = (y as usize) * (w as usize) * 3;
+                    for x in lo..hi {
+                        let i = row_base + (x as usize) * 3;
+                        for c in 0..3 {
+                            buf[i + c] = (floor + (255.0 - buf[i + c]) * scale).clamp(0.0, 255.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     realism::apply_desk_and_sheen(
         &mut buf,
@@ -3880,9 +3960,14 @@ fn run_cpu_noise_and_downscale(
         }
         clamp_buf(buf);
     }
-    let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
-    let sx = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
-    let sy = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+    let (sx, sy) = if scale_min >= 1.0 {
+        (1.0f32, 1.0f32)
+    } else {
+        let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
+        let sx = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+        let sy = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+        (sx, sy)
+    };
     if sx < 1.0 || sy < 1.0 {
         let nw = ((*w as f32 * sx) as u32).max(1);
         let nh = ((*h as f32 * sy) as u32).max(1);
@@ -5269,5 +5354,178 @@ mod tests {
             saw_inverted,
             "expected at least one seed with inverted polarity from phi_ink"
         );
+    }
+
+    #[test]
+    fn blank_page_tight_framing_does_not_panic_and_produces_nonempty_output() {
+        let blank = RgbImage::from_pixel(120, 160, image::Rgb([255, 255, 255]));
+        for seed in 0..40u64 {
+            let mut cfg = cfg_base(seed, 0.85);
+            cfg.corner_detach.enabled = seed % 2 == 0;
+            let res = degrade_image(blank.clone(), &cfg).expect("blank page degrade must succeed");
+            assert!(res.image.width() >= 1 && res.image.height() >= 1);
+            assert_eq!(res.image.width(), res.params.width);
+            assert_eq!(res.image.height(), res.params.height);
+        }
+    }
+
+    #[test]
+    fn scale_min_one_forces_exact_unit_scale() {
+        let mut page = RgbImage::from_pixel(128, 160, image::Rgb([250, 248, 242]));
+        for y in 40..120 {
+            for x in 32..96 {
+                page.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        for seed in 0..24u64 {
+            let mut cfg = cfg_base(seed, 0.7);
+            cfg.scale_min = 1.0;
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            assert_eq!(res.params.scale_x, 1.0, "seed={seed}: scale_x must be 1.0");
+            assert_eq!(res.params.scale_y, 1.0, "seed={seed}: scale_y must be 1.0");
+        }
+    }
+
+    #[test]
+    fn self_mirror_and_cross_page_verso_are_mutually_exclusive() {
+        let mut page = RgbImage::from_pixel(96, 96, image::Rgb([244, 242, 238]));
+        for y in 20..76 {
+            for x in 12..36 {
+                page.put_pixel(x, y, image::Rgb([15, 15, 15]));
+            }
+        }
+        let mut cfg_cp = cfg_base(7, 0.7);
+        cfg_cp.realism.phi_ink = PhiInkConfig {
+            enabled: true,
+            clean_anchor_prob: 0.0,
+            cross_page_verso_prob: 1.0,
+            ..PhiInkConfig::disabled()
+        };
+        let res_cp = degrade_image(page.clone(), &cfg_cp).unwrap();
+        assert_eq!(res_cp.params.verso_mode, "cross_page_synthetic");
+        assert_eq!(res_cp.params.ink.ghost_alpha, 0.0);
+
+        let mut cfg_sm = cfg_base(7, 0.7);
+        cfg_sm.realism.phi_ink = PhiInkConfig {
+            enabled: true,
+            clean_anchor_prob: 0.0,
+            cross_page_verso_prob: 0.0,
+            ..PhiInkConfig::disabled()
+        };
+        let res_sm = degrade_image(page, &cfg_sm).unwrap();
+        assert_eq!(res_sm.params.verso_mode, "self_mirror");
+        assert!(res_sm.params.ink.ghost_alpha > 0.0);
+    }
+
+    #[test]
+    fn empty_image_fails_before_resize_and_validate_checks_corner_detach_ranges() {
+        let empty = RgbImage::new(0, 10);
+        let cfg = DegradeConfig {
+            max_width: 100,
+            ..Default::default()
+        };
+        let err = degrade_image(empty, &cfg).expect_err("0x10 image must fail");
+        assert!(err.contains("empty image"), "unexpected err: {err}");
+
+        let mut bad_inset = DegradeConfig::default();
+        bad_inset.corner_detach.inset_frac_range = [0.1, 0.05];
+        assert!(bad_inset.validate().is_err());
+
+        let mut bad_offset = DegradeConfig::default();
+        bad_offset.corner_detach.offset_frac_range = [-0.1, 0.2];
+        assert!(bad_offset.validate().is_err());
+
+        let mut nan_range = DegradeConfig::default();
+        nan_range.corner_detach.inset_frac_range = [f32::NAN, 0.1];
+        assert!(nan_range.validate().is_err());
+    }
+
+    #[test]
+    fn inverted_polarity_keeps_dark_background_clean_across_bend_creases_and_defocus_tail() {
+        let (w, h) = (180u32, 220u32);
+        let mut page = RgbImage::from_pixel(w, h, image::Rgb([246, 244, 240]));
+        // Solid 8-px ink block + staff lines so interior_ink_contrast >= 70.0 and defocus_tail fires
+        // while the center of the block stays clearly above blurred background.
+        for y in 48..56 {
+            for x in 45..135 {
+                page.put_pixel(x, y, image::Rgb([15, 15, 15]));
+            }
+        }
+        for y in (70..160).step_by(14) {
+            for x in 45..135 {
+                for dy in 0..2 {
+                    page.put_pixel(x, y + dy, image::Rgb([15, 15, 15]));
+                }
+            }
+        }
+        let mut tested = 0usize;
+        for seed in 0..256u64 {
+            let mut cfg = cfg_base(seed, 0.85);
+            cfg.scale_min = 1.0;
+            cfg.jpeg_quality = Some(100);
+            cfg.realism.enable_desk_surface = false;
+            cfg.realism.enable_dihedral_creases = true;
+            cfg.realism.defocus_tail_prob = 1.0;
+            cfg.realism.phi_ink = PhiInkConfig {
+                enabled: true,
+                invert_polarity_prob: 0.035,
+                clean_anchor_prob: 0.0,
+                ..PhiInkConfig::disabled()
+            };
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            if res.params.polarity == -1 && res.params.viewer_ui_theme != "dark" {
+                tested += 1;
+                // Sample a quiet interior margin band -> median background must stay dark
+                // (never smeared bright by bend PAPER_BG fill, fold_creases fiber, or defocus_tail).
+                let rctx = reproject::ReprojectContext::new(&res.params);
+                let mut bg_lumas = Vec::new();
+                for sy in [24.0f64, 30.0, 36.0] {
+                    for sx in [50.0f64, 70.0, 90.0, 110.0, 130.0] {
+                        let (px, py) = rctx.forward(sx, sy);
+                        let ix = (px.round() as u32).min(res.image.width() - 1);
+                        let iy = (py.round() as u32).min(res.image.height() - 1);
+                        let p = res.image.get_pixel(ix, iy);
+                        bg_lumas
+                            .push(0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32);
+                    }
+                }
+                bg_lumas.sort_by(|a, b| a.total_cmp(b));
+                let median_bg = bg_lumas[bg_lumas.len() / 2];
+                assert!(
+                    median_bg < 130.0,
+                    "seed {seed}: inverted background median got bright luma={median_bg:.1} (samples={bg_lumas:?})"
+                );
+                // Center of 8-px ink block (x=90, y=52) must be bright after inversion and well above bg.
+                let (sx, sy) = rctx.forward(90.0, 52.0);
+                let jx = (sx.round() as u32).min(res.image.width() - 1);
+                let jy = (sy.round() as u32).min(res.image.height() - 1);
+                let mut max_ink = 0.0f32;
+                for dy in -1..=1i32 {
+                    let yy = (jy as i32 + dy).clamp(0, res.image.height() as i32 - 1) as u32;
+                    let q = res.image.get_pixel(jx, yy);
+                    let ql = 0.299 * q[0] as f32 + 0.587 * q[1] as f32 + 0.114 * q[2] as f32;
+                    max_ink = max_ink.max(ql);
+                }
+                assert!(
+                    max_ink > 135.0 && max_ink > median_bg + 45.0,
+                    "seed {seed}: inverted ink block near ({jx},{jy}) too dark or low contrast: max_ink={max_ink:.1}, median_bg={median_bg:.1}"
+                );
+                // Out-of-page desk corner (inset/rotated) must stay dark DESK_BG, not inverted bright.
+                if res.params.frame_mode == "inset" {
+                    let corner = res.image.get_pixel(0, 0);
+                    let cl = 0.299 * corner[0] as f32
+                        + 0.587 * corner[1] as f32
+                        + 0.114 * corner[2] as f32;
+                    assert!(
+                        cl < 80.0,
+                        "seed {seed}: out-of-page desk corner (0,0) was inverted bright: {cl:.1}"
+                    );
+                }
+                if tested >= 3 {
+                    break;
+                }
+            }
+        }
+        assert!(tested >= 1, "expected at least one inverted-polarity seed");
     }
 }
