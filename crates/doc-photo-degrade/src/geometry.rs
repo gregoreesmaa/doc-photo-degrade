@@ -214,7 +214,8 @@ pub(crate) fn compute_detached_corners(
         let primary = 1u8 << rng.gen_range(0..4);
         if rng.gen::<f32>() < 0.45 {
             // Add an adjacent edge (never opposite) so the other side stays wide.
-            let adj = 1u8 << ((primary.trailing_zeros() + if rng.gen_bool(0.5) { 1 } else { 3 }) % 4);
+            let adj =
+                1u8 << ((primary.trailing_zeros() + if rng.gen_bool(0.5) { 1 } else { 3 }) % 4);
             primary | adj
         } else {
             primary
@@ -938,7 +939,8 @@ mod tests {
         for x in (0..1000).step_by(25) {
             for y in (0..1000).step_by(50) {
                 let (sx1, sh1) = spine_map(x as f32, cx, sw, depth, shade_amt);
-                let (sx2, sy2, sh2) = spine_map_2d(x as f32, y as f32, hf, cx, sw, depth, 0.0, shade_amt);
+                let (sx2, sy2, sh2) =
+                    spine_map_2d(x as f32, y as f32, hf, cx, sw, depth, 0.0, shade_amt);
                 assert_eq!(sx1, sx2);
                 assert_eq!(sy2, y as f32);
                 assert_eq!(sh1, sh2);

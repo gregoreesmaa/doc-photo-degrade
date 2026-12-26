@@ -651,6 +651,7 @@ impl StationeryStock {
 /// strictly under foreground ink via `paper_substrate_weight` (dark ink pixels
 /// remain un-washed while paper pixels receive tint and ruling/grid lines).
 /// Returns the applied stock name (`"none"` if inactive).
+#[allow(clippy::too_many_arguments)]
 pub fn apply_stationery_overlay(
     buf: &mut [f32],
     w: u32,
@@ -896,7 +897,7 @@ pub fn apply_stationery_overlay(
                         continue;
                     }
                     let fx = x as f32 * inv_w;
-                    let wash = 0.88 + 0.12 * (fx * 6.28 + ph2).cos() * wy;
+                    let wash = 0.88 + 0.12 * (fx * std::f32::consts::TAU + ph2).cos() * wy;
                     let a = (tint_a * wash * w_sub).clamp(0.0, 0.88);
                     p[0] = p[0] * (1.0 - a) + OZALID_RGB[0] * a;
                     p[1] = p[1] * (1.0 - a) + OZALID_RGB[1] * a;
@@ -1907,8 +1908,8 @@ mod tests {
         // Symmetric 3x3 dark ink dot at center (15, 15).
         for dy in -1i32..=1 {
             for dx in -1i32..=1 {
-                let i = (((cy as i32 + dy) as usize) * (w as usize) + ((cx as i32 + dx) as usize))
-                    * 3;
+                let i =
+                    (((cy as i32 + dy) as usize) * (w as usize) + ((cx as i32 + dx) as usize)) * 3;
                 buf[i] = 20.0;
                 buf[i + 1] = 20.0;
                 buf[i + 2] = 20.0;
@@ -1919,7 +1920,10 @@ mod tests {
 
         // Strictly darkened-only (never lightens ink core or paper).
         for (a, b) in buf.iter().zip(orig.iter()) {
-            assert!(*a <= *b + 1e-5, "capillary spread lightened pixel: {a} > {b}");
+            assert!(
+                *a <= *b + 1e-5,
+                "capillary spread lightened pixel: {a} > {b}"
+            );
         }
         // Zero centroid shift of darkness (245 - r).
         let (mut sum_w, mut sum_x, mut sum_y) = (0.0f64, 0.0f64, 0.0f64);
@@ -1931,8 +1935,14 @@ mod tests {
                 sum_y += dark * y as f64;
             }
         }
-        assert!((sum_x / sum_w - cx as f64).abs() < 1e-4, "horizontal centroid shifted");
-        assert!((sum_y / sum_w - cy as f64).abs() < 1e-4, "vertical centroid shifted");
+        assert!(
+            (sum_x / sum_w - cx as f64).abs() < 1e-4,
+            "horizontal centroid shifted"
+        );
+        assert!(
+            (sum_y / sum_w - cy as f64).abs() < 1e-4,
+            "vertical centroid shifted"
+        );
 
         // Horizontal wick at (cx + 2, cy) must darken more than vertical wick at (cx, cy + 2).
         let h_rim = 245.0 - buf[(cy * w as usize + (cx + 2)) * 3];

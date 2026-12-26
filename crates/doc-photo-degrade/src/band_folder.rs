@@ -218,7 +218,15 @@ pub fn apply_band_folder_distractors(
     // 1. Faded purple ditto / spirit-duplicator copy tint (ink + subtle paper cast).
     // Applied before edge borders & rubber stamps so the stamp & dark lid border keep their own hue.
     if !ctx.skip_ditto_tint && cfg.ditto_copy_prob > 0.0 {
-        apply_ditto_copy_tint(buf, w, h, file_seed, cfg.ditto_copy_prob, ctx.strength, &mut out);
+        apply_ditto_copy_tint(
+            buf,
+            w,
+            h,
+            file_seed,
+            cfg.ditto_copy_prob,
+            ctx.strength,
+            &mut out,
+        );
     }
 
     // 2. 2-up booklet center-gutter fold crease shadow (vertical or horizontal).
@@ -392,9 +400,9 @@ pub fn apply_comb_punch_holes(
                     // Subtle inner crescent shadow from paper thickness.
                     let sh_u = ((du + rx * 0.32) / rx).clamp(-1.0, 1.0);
                     let sh_v = ((dv + ry * 0.24) / ry).clamp(-1.0, 1.0);
-                    let inner_sh =
-                        (0.48 + 0.36 * (1.0 - (sh_u * sh_u + sh_v * sh_v).sqrt().min(1.0)))
-                            .clamp(0.42, 0.86);
+                    let inner_sh = (0.48
+                        + 0.36 * (1.0 - (sh_u * sh_u + sh_v * sh_v).sqrt().min(1.0)))
+                    .clamp(0.42, 0.86);
                     for c in 0..3 {
                         let col = (hole_base[c] * inner_sh).clamp(0.0, 255.0);
                         buf[idx + c] = (buf[idx + c] * (1.0 - aa) + col * aa).clamp(0.0, 255.0);
@@ -509,18 +517,29 @@ pub fn apply_rubber_band_stamp(
                 by1 as f32 - eff_half_v * rng.gen_range(0.15..0.55)
             };
             let cx_lo = (bx0 as f32 + eff_half_h).min(w as f32 * 0.45);
-            let cx_hi = (bx1 as f32 - eff_half_h).max(cx_lo + 1.0).min(w as f32 - eff_half_h - 2.0);
+            let cx_hi = (bx1 as f32 - eff_half_h)
+                .max(cx_lo + 1.0)
+                .min(w as f32 - eff_half_h - 2.0);
             let cx_val = if cx_hi > cx_lo {
                 rng.gen_range(cx_lo..cx_hi)
             } else {
                 w as f32 * 0.5
             };
             (
-                cx_val.clamp(eff_half_h + 1.0, (w as f32 - eff_half_h - 1.0).max(eff_half_h + 1.0)),
-                cy_raw.clamp(eff_half_v + 1.0, (h as f32 - eff_half_v - 1.0).max(eff_half_v + 1.0)),
+                cx_val.clamp(
+                    eff_half_h + 1.0,
+                    (w as f32 - eff_half_h - 1.0).max(eff_half_h + 1.0),
+                ),
+                cy_raw.clamp(
+                    eff_half_v + 1.0,
+                    (h as f32 - eff_half_v - 1.0).max(eff_half_v + 1.0),
+                ),
             )
         } else {
-            (w as f32 * rng.gen_range(0.2..0.8), h as f32 * rng.gen_range(0.12..0.22))
+            (
+                w as f32 * rng.gen_range(0.2..0.8),
+                h as f32 * rng.gen_range(0.12..0.22),
+            )
         }
     } else {
         let cy_val = if place_top {
@@ -584,8 +603,8 @@ pub fn apply_rubber_band_stamp(
                 let in_outer = ax <= 1.0 && ay <= 1.0;
                 let outer_box = in_outer && (ax > 0.90 || ay > 0.84);
                 let inner_box = ax <= 0.82 && ay <= 0.74 && (ax > 0.76 || ay > 0.66);
-                let rule_bars = ax < 0.68
-                    && ((ay - 0.24).abs() < 0.075 || (ay + 0.24).abs() < 0.075);
+                let rule_bars =
+                    ax < 0.68 && ((ay - 0.24).abs() < 0.075 || (ay + 0.24).abs() < 0.075);
                 outer_box || inner_box || rule_bars
             };
 
@@ -652,8 +671,8 @@ pub fn apply_booklet_fold_crease(
         let x1 = ((cx + lim + 2.0).ceil() as u32).min(w.saturating_sub(1));
         for y in 0..h {
             let fy = y as f32;
-            let wobble = (0.65 * (fy * 0.022 + phase).sin() + 0.35 * (fy * 0.071 + phase).sin())
-                * 0.85;
+            let wobble =
+                (0.65 * (fy * 0.022 + phase).sin() + 0.35 * (fy * 0.071 + phase).sin()) * 0.85;
             for x in x0..=x1 {
                 let d = (x as f32 - cx + wobble) * sign;
                 let av = d.abs();
@@ -713,7 +732,12 @@ pub fn apply_booklet_fold_crease(
         }
     }
 
-    out.booklet_fold_axis = if is_vertical { "vertical" } else { "horizontal" }.to_string();
+    out.booklet_fold_axis = if is_vertical {
+        "vertical"
+    } else {
+        "horizontal"
+    }
+    .to_string();
     out.booklet_fold_pos = pos;
     out.booklet_fold_strength = fold_str;
 }
@@ -828,9 +852,8 @@ pub fn apply_copier_lid_border(
         let falloff = (bw / 3).max(2) as f32;
         let t = ((bw.saturating_sub(dist)) as f32 / falloff).clamp(0.0, 1.0);
         let a = t * t * (3.0 - 2.0 * t);
-        let grain = (((x.wrapping_mul(37) ^ y.wrapping_mul(17) ^ seed32 as usize) & 15) as f32
-            - 7.5)
-            * 0.8;
+        let grain =
+            (((x.wrapping_mul(37) ^ y.wrapping_mul(17) ^ seed32 as usize) & 15) as f32 - 7.5) * 0.8;
         let target = (dark_lvl + grain).clamp(4.0, 44.0);
         let idx = (y * wsz + x) * 3;
         for c in 0..3 {
@@ -1063,7 +1086,10 @@ mod tests {
                     }
                 }
             }
-            assert!(changed > 0, "stamp must visibly modify pixels (seed={seed})");
+            assert!(
+                changed > 0,
+                "stamp must visibly modify pixels (seed={seed})"
+            );
         }
         assert!(seen_circle && seen_rect);
         assert!(seen_red && seen_blue && seen_purple);
@@ -1260,11 +1286,17 @@ mod tests {
                     let i_top = (x * 3) as usize;
                     assert_eq!(&buf[i_top..i_top + 3], &orig[i_top..i_top + 3]);
                 }
-                assert!(any_changed, "expected horizontal booklet fold to darken fold band");
+                assert!(
+                    any_changed,
+                    "expected horizontal booklet fold to darken fold band"
+                );
                 break;
             }
         }
-        assert!(found_horiz, "expected at least one horizontal booklet fold in 40 seeds");
+        assert!(
+            found_horiz,
+            "expected at least one horizontal booklet fold in 40 seeds"
+        );
     }
 
     #[test]
@@ -1278,12 +1310,18 @@ mod tests {
             let avail = [3u32, 20, 20, 20];
             let widths = apply_copier_lid_border(&mut buf, w, h, seed, 1.0, avail, &mut out);
             assert_eq!(out.copier_border_width_px, *widths.iter().max().unwrap());
-            if (out.copier_border_edges & 1) != 0 && widths[0] == 3 && out.copier_border_width_px > 3 {
+            if (out.copier_border_edges & 1) != 0
+                && widths[0] == 3
+                && out.copier_border_width_px > 3
+            {
                 found_asymmetric = true;
                 assert!(widths[1] <= avail[1] && widths[2] <= avail[2] && widths[3] <= avail[3]);
                 break;
             }
         }
-        assert!(found_asymmetric, "expected asymmetric per-edge copier border width");
+        assert!(
+            found_asymmetric,
+            "expected asymmetric per-edge copier border width"
+        );
     }
 }

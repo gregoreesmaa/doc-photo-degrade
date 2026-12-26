@@ -71,9 +71,7 @@ pub use geometry::{
 pub use gpu_backend::Gpu;
 pub use ink::{InkParams, PhiInkConfig, PhiInkOutcome};
 pub use masks::{artifact_bits, DegradeMasks, MaskFormat, MaskRequest};
-pub use paper::{
-    PaperParams, PaperStock, PulpInclusionConfig, StationeryStock, SurfaceBrdfParams,
-};
+pub use paper::{PaperParams, PaperStock, PulpInclusionConfig, StationeryStock, SurfaceBrdfParams};
 pub use realism::{RealismConfig, ScannerMtfProfile};
 pub use reproject::{
     bend_backward, bend_forward_exact, transform_bbox, transform_bbox_exact, transform_point_exact,
@@ -336,7 +334,10 @@ impl DegradeConfig {
             ("stationery_prob", self.realism.stationery_prob),
             ("phi_ink.m_bi_prob", self.realism.phi_ink.m_bi_prob),
             ("phi_ink.sdf_smin_prob", self.realism.phi_ink.sdf_smin_prob),
-            ("phi_ink.chromatic_prob", self.realism.phi_ink.chromatic_prob),
+            (
+                "phi_ink.chromatic_prob",
+                self.realism.phi_ink.chromatic_prob,
+            ),
             (
                 "phi_ink.invert_polarity_prob",
                 self.realism.phi_ink.invert_polarity_prob,
@@ -350,10 +351,19 @@ impl DegradeConfig {
                 self.realism.phi_ink.clean_anchor_prob,
             ),
             ("stamp_graze_prob", self.realism.stamp_graze_prob),
-            ("pencil_cross_staff_prob", self.realism.pencil_cross_staff_prob),
+            (
+                "pencil_cross_staff_prob",
+                self.realism.pencil_cross_staff_prob,
+            ),
             ("wire_stand_arms_prob", self.realism.wire_stand_arms_prob),
-            ("diagonal_watermark_prob", self.realism.diagonal_watermark_prob),
-            ("structured_shadow_prob", self.realism.structured_shadow_prob),
+            (
+                "diagonal_watermark_prob",
+                self.realism.diagonal_watermark_prob,
+            ),
+            (
+                "structured_shadow_prob",
+                self.realism.structured_shadow_prob,
+            ),
             ("dual_cct_split_prob", self.realism.dual_cct_split_prob),
             (
                 "band_folder.comb_punch_prob",
@@ -1003,7 +1013,11 @@ fn degrade_image_inner(
     // measured before paper/BRDF/ink/bend/archival darkening or fading.
     let warp_thresh3 = if rescale_k < 1.0 { 600.0 } else { 384.0 };
     let mut clean_bbox_acc = BBoxAcc::default();
-    let mut buf: Vec<f32> = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    let buf_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "image buffer size overflow".to_string())?;
+    let mut buf: Vec<f32> = Vec::with_capacity(buf_len);
     for (x, y, p) in img.enumerate_pixels() {
         let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
         buf.push(r);
@@ -1254,11 +1268,13 @@ fn degrade_image_inner(
             ink_p.ghost_alpha > 0.0,
         )
     } else {
-        ink::PhiInkOutcome::neutral(if !cfg.realism.skip_ink_degrade && ink_p.ghost_alpha > 0.0 {
-            "self_mirror"
-        } else {
-            "none"
-        })
+        ink::PhiInkOutcome::neutral(
+            if !cfg.realism.skip_ink_degrade && ink_p.ghost_alpha > 0.0 {
+                "self_mirror"
+            } else {
+                "none"
+            },
+        )
     };
 
     // --- 1d. archival chemical aging (edge oxidation LUT, ferric foxing, grease, watermark) ---
@@ -1422,7 +1438,11 @@ fn degrade_image_inner(
                 hf * 0.026
             };
             let mag = raw_arc.min(max_arc_y);
-            let sign = if arc_rng.gen_bool(0.5) { 1.0f32 } else { -1.0f32 };
+            let sign = if arc_rng.gen_bool(0.5) {
+                1.0f32
+            } else {
+                -1.0f32
+            };
             bend_spine_arc_px = if mag > 0.25 { sign * mag } else { 0.0 };
         }
         let ripple_fx = bend_ripple_fx;
@@ -1519,7 +1539,7 @@ fn degrade_image_inner(
                         shade = (ao * lit).clamp(0.35, 1.18);
                     }
                     let p = sample_bilinear(&src, w, h, sx, sy);
-                    let i = ((y * w + x) * 3) as usize;
+                    let i = ((y as usize) * (w as usize) + (x as usize)) * 3;
                     let q0 = (p[0] * shade).clamp(0.0, 255.0);
                     let q1 = (p[1] * shade).clamp(0.0, 255.0);
                     let q2 = (p[2] * shade).clamp(0.0, 255.0);
@@ -1719,7 +1739,7 @@ fn degrade_image_inner(
                             let (sx, sy) = apply_h(&hinv, x as f64, y as f64);
                             let p =
                                 sample_bilinear_fill(&src, w, h, sx as f32, sy as f32, persp_fill);
-                            let i = ((y * w + x) * 3) as usize;
+                            let i = ((y as usize) * (w as usize) + (x as usize)) * 3;
                             buf[i] = p[0].clamp(0.0, 255.0);
                             buf[i + 1] = p[1].clamp(0.0, 255.0);
                             buf[i + 2] = p[2].clamp(0.0, 255.0);
@@ -1973,7 +1993,11 @@ fn degrade_image_inner(
             let (cx0, cy0) = (fwf / 2.0, fhf / 2.0);
             let (cx1, cy1) = (w2 as f32 / 2.0, h2 as f32 / 2.0);
             let (snt, cst) = (th.sin(), th.cos());
-            let mut rot = vec![0.0f32; (w2 * h2 * 3) as usize];
+            let rot_len = (w2 as usize)
+                .checked_mul(h2 as usize)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| "rotated buffer size overflow".to_string())?;
+            let mut rot = vec![0.0f32; rot_len];
             if frame_mode == "inset" {
                 let (pl, pt) = (frame_pad_px[0] as i64, frame_pad_px[1] as i64);
                 for y in 0..h2 {
@@ -1989,10 +2013,10 @@ fn degrade_image_inner(
                             let jx0 = x0f - pl;
                             let jy0 = y0f - pt;
                             if jx0 >= 0 && jy0 >= 0 && jx0 + 1 < w as i64 && jy0 + 1 < h as i64 {
-                                let j00 = ((jy0 as u32 * w + jx0 as u32) * 3) as usize;
+                                let j00 = ((jy0 as usize) * (w as usize) + (jx0 as usize)) * 3;
                                 let t00 = [src[j00], src[j00 + 1], src[j00 + 2]];
                                 let t10 = [src[j00 + 3], src[j00 + 4], src[j00 + 5]];
-                                let j01 = j00 + w as usize * 3;
+                                let j01 = j00 + (w as usize) * 3;
                                 let t01 = [src[j01], src[j01 + 1], src[j01 + 2]];
                                 let t11 = [src[j01 + 3], src[j01 + 4], src[j01 + 5]];
                                 geometry::blend4(t00, t10, t01, t11, tx, ty)
@@ -2006,7 +2030,8 @@ fn degrade_image_inner(
                                         if jx < 0 || jy < 0 || jx >= w as i64 || jy >= h as i64 {
                                             desk_rgb
                                         } else {
-                                            let j = ((jy as u32 * w + jx as u32) * 3) as usize;
+                                            let j =
+                                                ((jy as usize) * (w as usize) + (jx as usize)) * 3;
                                             [src[j], src[j + 1], src[j + 2]]
                                         }
                                     }
@@ -2015,7 +2040,7 @@ fn degrade_image_inner(
                         } else {
                             desk_rgb
                         };
-                        let i = ((y * w2 + x) * 3) as usize;
+                        let i = ((y as usize) * (w2 as usize) + (x as usize)) * 3;
                         rot[i] = p[0];
                         rot[i + 1] = p[1];
                         rot[i + 2] = p[2];
@@ -2041,10 +2066,10 @@ fn degrade_image_inner(
                             if x0f >= 0 && y0f >= 0 && x0f + 1 < fw as i64 && y0f + 1 < fh as i64 {
                                 let jx0 = x0f + cl;
                                 let jy0 = y0f + ct;
-                                let j00 = ((jy0 as u32 * w + jx0 as u32) * 3) as usize;
+                                let j00 = ((jy0 as usize) * (w as usize) + (jx0 as usize)) * 3;
                                 let t00 = [src[j00], src[j00 + 1], src[j00 + 2]];
                                 let t10 = [src[j00 + 3], src[j00 + 4], src[j00 + 5]];
-                                let j01 = j00 + w as usize * 3;
+                                let j01 = j00 + (w as usize) * 3;
                                 let t01 = [src[j01], src[j01 + 1], src[j01 + 2]];
                                 let t11 = [src[j01 + 3], src[j01 + 4], src[j01 + 5]];
                                 geometry::blend4(t00, t10, t01, t11, tx, ty)
@@ -2055,7 +2080,7 @@ fn degrade_image_inner(
                                     if jx < 0 || jy < 0 || jx >= w as i64 || jy >= h as i64 {
                                         oob_rim
                                     } else {
-                                        let j = ((jy as u32 * w + jx as u32) * 3) as usize;
+                                        let j = ((jy as usize) * (w as usize) + (jx as usize)) * 3;
                                         [src[j], src[j + 1], src[j + 2]]
                                     }
                                 })
@@ -2063,7 +2088,7 @@ fn degrade_image_inner(
                         } else {
                             desk_rgb
                         };
-                        let i = ((y * w2 + x) * 3) as usize;
+                        let i = ((y as usize) * (w2 as usize) + (x as usize)) * 3;
                         rot[i] = p[0];
                         rot[i + 1] = p[1];
                         rot[i + 2] = p[2];
@@ -2211,7 +2236,8 @@ fn degrade_image_inner(
                                 _ => (d as i64, v),
                             };
                             if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                                am[(py as u32 * w + px as u32) as usize] |= artifact_bits::TEAR;
+                                am[(py as usize) * (w as usize) + (px as usize)] |=
+                                    artifact_bits::TEAR;
                             }
                         }
                     }
@@ -2255,7 +2281,8 @@ fn degrade_image_inner(
                     for &(dx, dy, _) in &stamp.cells {
                         let (px, py) = (cx as i64 + dx as i64, cy as i64 + dy as i64);
                         if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                            am[(py as u32 * w + px as u32) as usize] |= artifact_bits::STAIN;
+                            am[(py as usize) * (w as usize) + (px as usize)] |=
+                                artifact_bits::STAIN;
                         }
                     }
                 }
@@ -2273,7 +2300,7 @@ fn degrade_image_inner(
                             blend_px(&mut buf, w, h, sx, sy, COFFEE, 0.30);
                             if let Some(ref mut am) = art_mask {
                                 if sx >= 0 && sy >= 0 && (sx as u32) < w && (sy as u32) < h {
-                                    am[(sy as u32 * w + sx as u32) as usize] |=
+                                    am[(sy as usize) * (w as usize) + (sx as usize)] |=
                                         artifact_bits::STAIN;
                                 }
                             }
@@ -2303,9 +2330,9 @@ fn degrade_image_inner(
         None
     };
     for _ in 0..n_pencil {
-        let do_cross = pencil_cross_rng
-            .as_mut()
-            .is_some_and(|cr| cr.gen::<f32>() < cfg.realism.pencil_cross_staff_prob.clamp(0.0, 1.0));
+        let do_cross = pencil_cross_rng.as_mut().is_some_and(|cr| {
+            cr.gen::<f32>() < cfg.realism.pencil_cross_staff_prob.clamp(0.0, 1.0)
+        });
         if do_cross {
             let cr = pencil_cross_rng.as_mut().unwrap();
             // Pick a staff/ink cell (density >= 0.04) or fallback to central content area.
@@ -2342,9 +2369,10 @@ fn degrade_image_inner(
                             if dx * dx + dy * dy <= 1 {
                                 let (sx, sy) = (cx + dx, cy + dy);
                                 if sx >= 0 && sy >= 0 && (sx as u32) < w && (sy as u32) < h {
-                                    let pix = (sy as u32 * w + sx as u32) as usize;
+                                    let pix = (sy as usize) * (w as usize) + (sx as usize);
                                     let i = pix * 3;
-                                    let luma = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+                                    let luma =
+                                        0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
                                     // Preserve residual ink contrast >= 25% (cap blend <= 0.45 on dark ink).
                                     let a = if luma < 120.0 {
                                         alpha_base.min(0.45)
@@ -2389,7 +2417,7 @@ fn degrade_image_inner(
                                 if dx * dx + dy * dy <= 1 {
                                     let (sx, sy) = (cx + dx, cy + dy);
                                     if sx >= 0 && sy >= 0 && (sx as u32) < w && (sy as u32) < h {
-                                        am[(sy as u32 * w + sx as u32) as usize] |=
+                                        am[(sy as usize) * (w as usize) + (sx as usize)] |=
                                             artifact_bits::PENCIL;
                                     }
                                 }
@@ -2542,7 +2570,7 @@ fn degrade_image_inner(
                 if av > lim {
                     continue;
                 }
-                let pix = (y * w + x as u32) as usize;
+                let pix = (y as usize) * (w as usize) + (x as usize);
                 let i = pix * 3;
                 let facet = if d < 0.0 && av < shade_w {
                     let t = 1.0 - av / shade_w;
@@ -2722,40 +2750,35 @@ fn degrade_image_inner(
     if defocus_tail_active {
         field_curvature = 0.0;
     }
-    if defocus_tail_active {
-        if blur_sigma > 0.05 {
-            gaussian_blur_rgb_f32_apply(&mut buf, w, h, blur_sigma, |_y, dst_row, blur_row| {
-                for (dst_px, bl_px) in dst_row
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .zip(blur_row.as_chunks::<3>().0.iter())
-                {
-                    let (sr, sg, sb) = (dst_px[0], dst_px[1], dst_px[2]);
-                    let (br, bg, bb) = (bl_px[0], bl_px[1], bl_px[2]);
-                    let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
-                    let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
-                    if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
-                        let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
-                        if blur_luma > max_blur_luma {
-                            let alpha_orig = ((blur_luma - max_blur_luma)
-                                / (blur_luma - orig_luma).max(1e-4))
-                            .clamp(0.0, 1.0);
-                            dst_px[0] =
-                                (br * (1.0 - alpha_orig) + sr * alpha_orig).clamp(0.0, 255.0);
-                            dst_px[1] =
-                                (bg * (1.0 - alpha_orig) + sg * alpha_orig).clamp(0.0, 255.0);
-                            dst_px[2] =
-                                (bb * (1.0 - alpha_orig) + sb * alpha_orig).clamp(0.0, 255.0);
-                            continue;
-                        }
+    if defocus_tail_active && blur_sigma > 0.05 {
+        gaussian_blur_rgb_f32_apply(&mut buf, w, h, blur_sigma, |_y, dst_row, blur_row| {
+            for (dst_px, bl_px) in dst_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(blur_row.as_chunks::<3>().0.iter())
+            {
+                let (sr, sg, sb) = (dst_px[0], dst_px[1], dst_px[2]);
+                let (br, bg, bb) = (bl_px[0], bl_px[1], bl_px[2]);
+                let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+                let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
+                if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
+                    let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
+                    if blur_luma > max_blur_luma {
+                        let alpha_orig = ((blur_luma - max_blur_luma)
+                            / (blur_luma - orig_luma).max(1e-4))
+                        .clamp(0.0, 1.0);
+                        dst_px[0] = (br * (1.0 - alpha_orig) + sr * alpha_orig).clamp(0.0, 255.0);
+                        dst_px[1] = (bg * (1.0 - alpha_orig) + sg * alpha_orig).clamp(0.0, 255.0);
+                        dst_px[2] = (bb * (1.0 - alpha_orig) + sb * alpha_orig).clamp(0.0, 255.0);
+                        continue;
                     }
-                    dst_px[0] = br.clamp(0.0, 255.0);
-                    dst_px[1] = bg.clamp(0.0, 255.0);
-                    dst_px[2] = bb.clamp(0.0, 255.0);
                 }
-            });
-        }
+                dst_px[0] = br.clamp(0.0, 255.0);
+                dst_px[1] = bg.clamp(0.0, 255.0);
+                dst_px[2] = bb.clamp(0.0, 255.0);
+            }
+        });
     }
     if !use_gpu {
         let tilt_branch = focus_mode == "tilt" && tilt_sigma > 0.05;
@@ -2788,8 +2811,8 @@ fn degrade_image_inner(
                         }
                         let i = (x as usize) * 3;
                         for c in 0..3 {
-                            dst_row[i + c] =
-                                (dst_row[i + c] * (1.0 - m) + blur_row[i + c] * m).clamp(0.0, 255.0);
+                            dst_row[i + c] = (dst_row[i + c] * (1.0 - m) + blur_row[i + c] * m)
+                                .clamp(0.0, 255.0);
                         }
                     }
                 });
@@ -2807,8 +2830,8 @@ fn degrade_image_inner(
                         let m = (0.45 + 0.55 * m_fc).clamp(0.0, 1.0);
                         let i = (x as usize) * 3;
                         for c in 0..3 {
-                            dst_row[i + c] =
-                                (dst_row[i + c] * (1.0 - m) + blur_row[i + c] * m).clamp(0.0, 255.0);
+                            dst_row[i + c] = (dst_row[i + c] * (1.0 - m) + blur_row[i + c] * m)
+                                .clamp(0.0, 255.0);
                         }
                     }
                 });
@@ -2823,7 +2846,10 @@ fn degrade_image_inner(
         // Occasional subtle handheld directional micro-shake (5-tap bilinear 1D motion kernel).
         if !defocus_tail_active && micro_shake_len_px > 0.4 && w > 8 && h > 8 {
             let rad = micro_shake_angle_deg.to_radians();
-            let (dx, dy) = (rad.cos() * micro_shake_len_px, rad.sin() * micro_shake_len_px);
+            let (dx, dy) = (
+                rad.cos() * micro_shake_len_px,
+                rad.sin() * micro_shake_len_px,
+            );
             const TAPS: [(f32, f32); 5] = [
                 (-1.0, 0.12),
                 (-0.5, 0.23),
@@ -2831,8 +2857,7 @@ fn degrade_image_inner(
                 (0.5, 0.23),
                 (1.0, 0.12),
             ];
-            let offsets: [(f32, f32, f32); 5] =
-                TAPS.map(|(t, wt)| (dx * t, dy * t, wt));
+            let offsets: [(f32, f32, f32); 5] = TAPS.map(|(t, wt)| (dx * t, dy * t, wt));
             let src = buf.clone();
             let (wf_max, hf_max) = ((w - 1) as f32, (h - 1) as f32);
             let ws = w as usize;
@@ -2952,7 +2977,7 @@ fn degrade_image_inner(
             let fy = y as f32;
             let vn = fy * inv_hf;
             for x in 0..w {
-                let i = ((y * w + x) * 3) as usize;
+                let i = ((y as usize) * (w as usize) + (x as usize)) * 3;
                 let fx = x as f32;
                 let gd = ((fx - gx).powi(2) + (fy - gy).powi(2)).sqrt();
                 let g = (1.0 - gd / glare_radius).max(0.0);
@@ -3060,10 +3085,22 @@ fn degrade_image_inner(
     tick!("chromatic");
 
     // --- 5b2. V3 structured shadows & 2400K↔8000K dual-CCT spatial lighting split (zero-op when default-off) ---
-    let (structured_shadow_kind, structured_shadow_strength) =
-        realism::apply_structured_shadow(&mut buf, w, h, file_seed, s, cfg.realism.structured_shadow_prob);
-    let dual_cct_kelvin =
-        realism::apply_dual_cct_split(&mut buf, w, h, file_seed, s, cfg.realism.dual_cct_split_prob);
+    let (structured_shadow_kind, structured_shadow_strength) = realism::apply_structured_shadow(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        s,
+        cfg.realism.structured_shadow_prob,
+    );
+    let dual_cct_kelvin = realism::apply_dual_cct_split(
+        &mut buf,
+        w,
+        h,
+        file_seed,
+        s,
+        cfg.realism.dual_cct_split_prob,
+    );
 
     // --- 5c. capture optics & handling ---
     let mut capture_p = capture::apply_with_sticky_prob(
@@ -3306,10 +3343,10 @@ fn degrade_image_inner(
         focus_h,
         tilt_sigma,
         blur_sigma,
-        focus_x,
-        focus_angle_deg,
-        micro_shake_angle_deg,
-        micro_shake_len_px,
+        focus_x: if use_gpu { 0.5 } else { focus_x },
+        focus_angle_deg: if use_gpu { 0.0 } else { focus_angle_deg },
+        micro_shake_angle_deg: if use_gpu { 0.0 } else { micro_shake_angle_deg },
+        micro_shake_len_px: if use_gpu { 0.0 } else { micro_shake_len_px },
         glare_center: [gx, gy],
         glare_radius,
         glare_alpha,
@@ -3392,7 +3429,7 @@ fn degrade_image_inner(
         tone_contrast: tone_curve.contrast,
         tone_gamma_ev: tone_curve.gamma_ev,
         tone_wb_shift: tone_curve.wb_shift,
-        ambient_variation_strength: ambient_illum.strength,
+        ambient_variation_strength: if use_gpu { 0.0 } else { ambient_illum.strength },
         chroma_noise_sigma,
         hdr_shadow_boost,
         double_jpeg_q1,
@@ -3540,7 +3577,10 @@ fn degrade_image_inner(
                 );
             }
         }
-        ([avail_left, avail_top, avail_right, avail_bottom], projected_cbox)
+        (
+            [avail_left, avail_top, avail_right, avail_bottom],
+            projected_cbox,
+        )
     };
     if cfg.realism.spiral_prob > 0.0 && s > 0.05 {
         let desk_rgb = realism::desk_base_rgb(&desk_surface);
@@ -3587,26 +3627,28 @@ fn degrade_image_inner(
         variance_v3::apply_pwm_banding(&mut buf, w, h, file_seed, s, cfg.realism.pwm_banding_prob);
     params.pwm_banding_strength = pwm_str;
     params.pwm_banding_cycles = pwm_cyc;
-    let (ms_mode, ms_str) = variance_v3::apply_mobile_scanner_threshold(
-        &mut buf,
-        w,
-        h,
-        file_seed,
-        s,
-        cfg.realism.mobile_scanner_prob,
-    );
-    params.mobile_scanner_mode = ms_mode;
-    params.mobile_scanner_strength = ms_str;
-    let (pdf_mode, pdf_drop) = variance_v3::apply_archival_pdf_jbig2(
-        &mut buf,
-        w,
-        h,
-        file_seed,
-        s,
-        cfg.realism.archival_pdf_jbig2_prob,
-    );
-    params.archival_pdf_mode = pdf_mode;
-    params.archival_pdf_dropout = pdf_drop;
+    if params.polarity == 1 {
+        let (ms_mode, ms_str) = variance_v3::apply_mobile_scanner_threshold(
+            &mut buf,
+            w,
+            h,
+            file_seed,
+            s,
+            cfg.realism.mobile_scanner_prob,
+        );
+        params.mobile_scanner_mode = ms_mode;
+        params.mobile_scanner_strength = ms_str;
+        let (pdf_mode, pdf_drop) = variance_v3::apply_archival_pdf_jbig2(
+            &mut buf,
+            w,
+            h,
+            file_seed,
+            s,
+            cfg.realism.archival_pdf_jbig2_prob,
+        );
+        params.archival_pdf_mode = pdf_mode;
+        params.archival_pdf_dropout = pdf_drop;
+    }
     let bind_out = variance_v3::apply_binding_sliver_and_stamp_with_graze(
         &mut buf,
         &params,
@@ -3648,7 +3690,9 @@ fn degrade_image_inner(
                 || params.polarity != 1
                 || params.phi_clean_anchor
                 || (params.chromatic_ink != "none" && !params.chromatic_ink.is_empty()),
-            has_existing_scanner_border: true,
+            has_existing_scanner_border: early_copier_border.copier_border_edges != 0
+                || params.scanner_edge_mask != 0
+                || frame_mode != "tight",
         };
         params.band_folder = band_folder::apply_band_folder_distractors(
             &mut buf,
@@ -3658,23 +3702,23 @@ fn degrade_image_inner(
             &cfg.realism.band_folder,
             &bf_ctx,
         );
-        let cb_edges = mask_cropped_copier_border_edges(
-            early_copier_border.copier_border_edges,
-            early_copier_border_widths,
-            frame_mode,
-            frame_cut_px,
-        );
-        params.band_folder.copier_border_edges = cb_edges;
-        params.band_folder.copier_border_width_px = if cb_edges == 0 {
-            0
-        } else {
-            [(0usize, 1u8), (1, 4), (2, 2), (3, 8)]
-                .into_iter()
-                .filter(|&(_, bit)| (cb_edges & bit) != 0)
-                .map(|(e, _)| early_copier_border_widths[e])
-                .max()
-                .unwrap_or(0)
-        };
+        if early_copier_border.copier_border_edges != 0 {
+            let cb_edges = mask_cropped_copier_border_edges(
+                early_copier_border.copier_border_edges,
+                early_copier_border_widths,
+                frame_mode,
+                frame_cut_px,
+            );
+            params.band_folder.copier_border_edges = cb_edges;
+            params.band_folder.copier_border_width_px = effective_copier_border_width_px(
+                cb_edges,
+                early_copier_border_widths,
+                frame_mode,
+                frame_cut_px,
+                scale_x,
+                scale_y,
+            );
+        }
     }
     params.binding_mode = if params.spiral_binding.enabled {
         if params.spiral_binding.style == capture::SPIRAL_STYLE_PLASTIC_COMB {
@@ -3720,6 +3764,9 @@ fn degrade_image_inner(
     params.viewer_ui_scrollbar_px = ui_out.scrollbar_px;
     params.viewer_ui_playhead = ui_out.playhead;
     params.viewer_ui_theme = ui_out.theme;
+    if params.viewer_ui_theme == "dark" {
+        params.polarity = -1;
+    }
     tick!("desk+sheen");
 
     let mut out_img = if tone_curve.enabled {
@@ -3883,6 +3930,38 @@ fn mask_cropped_copier_border_edges(
     out
 }
 
+/// Compute remaining max copier border width (scaled) after `tight` framing crops `frame_cut_px`.
+fn effective_copier_border_width_px(
+    cb_edges: u8,
+    edge_widths: [u32; 4],
+    frame_mode: &str,
+    frame_cut_px: [u32; 4],
+    scale_x: f32,
+    scale_y: f32,
+) -> u32 {
+    if cb_edges == 0 {
+        return 0;
+    }
+    [
+        (0usize, 1u8, scale_x),
+        (1, 4, scale_y),
+        (2, 2, scale_x),
+        (3, 8, scale_y),
+    ]
+    .into_iter()
+    .filter(|&(_, bit, _)| (cb_edges & bit) != 0)
+    .map(|(e, _, sc)| {
+        let rem_w = if frame_mode == "tight" {
+            edge_widths[e].saturating_sub(frame_cut_px[e])
+        } else {
+            edge_widths[e]
+        };
+        ((rem_w as f32) * sc).round().max(1.0) as u32
+    })
+    .max()
+    .unwrap_or(0)
+}
+
 /// Stage 5b chromatic aberration on CPU using a `(2 * max_dy + 1)`-row rolling ring buffer.
 fn apply_chromatic_aberration_cpu(
     buf: &mut [f32],
@@ -3966,7 +4045,7 @@ fn apply_chromatic_aberration_cpu(
                 let sy = ny * gain;
                 let r = sample_ring(&ring, x as f32 - 0.90 * sx, y as f32 - 0.90 * sy, 0);
                 let b = sample_ring(&ring, x as f32 + 1.15 * sx, y as f32 + 1.15 * sy, 2);
-                let i = ((y * w + x) * 3) as usize;
+                let i = ((y as usize) * (w as usize) + (x as usize)) * 3;
                 buf[i] = r.clamp(0.0, 255.0);
                 buf[i + 2] = b.clamp(0.0, 255.0);
             }
@@ -3989,7 +4068,7 @@ fn apply_chromatic_aberration_cpu(
                 let dx = (x as f32 - wf / 2.0) / w_den;
                 let r = sample_ring(&ring, x as f32 - dx * ca_px, y as f32 - dy * ca_px, 0);
                 let b = sample_ring(&ring, x as f32 + dx * ca_px, y as f32 + dy * ca_px, 2);
-                let i = ((y * w + x) * 3) as usize;
+                let i = ((y as usize) * (w as usize) + (x as usize)) * 3;
                 buf[i] = r.clamp(0.0, 255.0);
                 buf[i + 2] = b.clamp(0.0, 255.0);
             }
@@ -4001,13 +4080,8 @@ fn apply_chromatic_aberration_cpu(
 /// buffer via a `(2*r + 1)`-row ring scratch buffer (zero full-canvas allocation,
 /// zero `u8` quantization roundtrip), invoking `apply_row(y, dst_row, blur_row)`
 /// per row while `dst_row` still holds the unblurred input.
-fn gaussian_blur_rgb_f32_apply<F>(
-    buf: &mut [f32],
-    w: u32,
-    h: u32,
-    sigma: f32,
-    mut apply_row: F,
-) where
+fn gaussian_blur_rgb_f32_apply<F>(buf: &mut [f32], w: u32, h: u32, sigma: f32, mut apply_row: F)
+where
     F: FnMut(u32, &mut [f32], &[f32]),
 {
     let wu = w as usize;
@@ -4641,9 +4715,7 @@ mod tests {
         }
         let mut seen = std::collections::HashSet::new();
         for seed in 0..48u64 {
-            let cfg = DegradeConfig::default()
-                .with_seed(seed)
-                .with_strength(0.75);
+            let cfg = DegradeConfig::default().with_seed(seed).with_strength(0.75);
             let res = degrade_image(page.clone(), &cfg).unwrap();
             assert!(
                 realism::DESK_SURFACES.contains(&res.params.desk_surface.as_str()),
@@ -4694,9 +4766,7 @@ mod tests {
         let mut saw_wb_tint = false;
         let mut saw_ambient = false;
         for seed in 0..32u64 {
-            let cfg = DegradeConfig::default()
-                .with_seed(seed)
-                .with_strength(0.75);
+            let cfg = DegradeConfig::default().with_seed(seed).with_strength(0.75);
             let res = degrade_image(page.clone(), &cfg).unwrap();
             let p = &res.params;
             assert!((0.0..180.0).contains(&p.focus_angle_deg));
@@ -4725,8 +4795,14 @@ mod tests {
             }
         }
         assert!(saw_oblique, "expected oblique tilt-shift angle in 32 seeds");
-        assert!(saw_shake, "expected handheld directional micro-shake in 32 seeds");
-        assert!(saw_pos_gamma && saw_neg_gamma, "expected bidirectional gamma_ev variation");
+        assert!(
+            saw_shake,
+            "expected handheld directional micro-shake in 32 seeds"
+        );
+        assert!(
+            saw_pos_gamma && saw_neg_gamma,
+            "expected bidirectional gamma_ev variation"
+        );
         assert!(saw_wb_tint, "expected white-balance temperature/tint shift");
         assert!(saw_ambient, "expected uneven 2D ambient variation");
     }
@@ -4780,12 +4856,11 @@ mod tests {
             let (q_out, r_out) = rctx.visible_page_quads_out();
             let sdf_q = geometry::QuadSdf2D::from_cw_quad(q_out);
             let sdf_r = geometry::QuadSdf2D::from_cw_quad(r_out);
-            let rng_matched = (res_on.params.shadow_angle_deg - res_off.params.shadow_angle_deg)
-                .abs()
-                < 1e-4
-                && (res_on.params.tone_gamma_ev - res_off.params.tone_gamma_ev).abs() < 1e-4
-                && res_on.params.edge_occluder_kind == res_off.params.edge_occluder_kind
-                && res_on.params.edge_occluder_edge == res_off.params.edge_occluder_edge;
+            let rng_matched =
+                (res_on.params.shadow_angle_deg - res_off.params.shadow_angle_deg).abs() < 1e-4
+                    && (res_on.params.tone_gamma_ev - res_off.params.tone_gamma_ev).abs() < 1e-4
+                    && res_on.params.edge_occluder_kind == res_off.params.edge_occluder_kind
+                    && res_on.params.edge_occluder_edge == res_off.params.edge_occluder_edge;
             let is_light_desk = matches!(
                 res_on.params.desk_surface.as_str(),
                 "white_table" | "off_white_linen"
@@ -4813,7 +4888,8 @@ mod tests {
                         }
                         if is_light_desk && res_on.params.edge_occluder_kind == "none" {
                             let p = res_on.image.get_pixel(x, y);
-                            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                            let luma =
+                                0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
                             assert!(
                                 luma >= 60.0,
                                 "seed {seed}: dark copier_border pixel (luma={luma:.1}) leaked onto light desk at ({x},{y})"
@@ -4916,7 +4992,7 @@ mod tests {
                             x as f32 + 1.15 * sx,
                             y as f32 + 1.15 * sy,
                         );
-                        let i = ((y * w + x) * 3) as usize;
+                        let i = ((y as usize) * (w as usize) + (x as usize)) * 3;
                         ref_out[i] = r[0].clamp(0.0, 255.0);
                         ref_out[i + 2] = b[2].clamp(0.0, 255.0);
                     }
@@ -4940,7 +5016,7 @@ mod tests {
                             x as f32 + dx * ca_px,
                             y as f32 + dy * ca_px,
                         );
-                        let i = ((y * w + x) * 3) as usize;
+                        let i = ((y as usize) * (w as usize) + (x as usize)) * 3;
                         ref_out[i] = r[0].clamp(0.0, 255.0);
                         ref_out[i + 2] = b[2].clamp(0.0, 255.0);
                     }
@@ -4959,7 +5035,12 @@ mod tests {
     fn tight_crop_clears_cropped_copier_border_edge_bits() {
         // 1=left(cut[0]), 2=right(cut[2]), 4=top(cut[1]), 8=bottom(cut[3])
         assert_eq!(
-            mask_cropped_copier_border_edges(1 | 2 | 4 | 8, [10, 10, 10, 10], "tight", [10, 4, 12, 9]),
+            mask_cropped_copier_border_edges(
+                1 | 2 | 4 | 8,
+                [10, 10, 10, 10],
+                "tight",
+                [10, 4, 12, 9]
+            ),
             4 | 8
         );
         assert_eq!(
@@ -4974,6 +5055,19 @@ mod tests {
         assert_eq!(
             mask_cropped_copier_border_edges(1 | 8, [4, 0, 0, 12], "tight", [6, 0, 0, 3]),
             8
+        );
+        // Under tight mode, remaining border width subtracts frame_cut_px[e] before scaling.
+        assert_eq!(
+            effective_copier_border_width_px(8, [4, 0, 0, 12], "tight", [6, 0, 0, 3], 1.0, 0.5),
+            5
+        );
+        assert_eq!(
+            effective_copier_border_width_px(8, [4, 0, 0, 12], "inset", [6, 0, 0, 3], 1.0, 0.5),
+            6
+        );
+        assert_eq!(
+            effective_copier_border_width_px(0, [4, 0, 0, 12], "tight", [6, 0, 0, 12], 1.0, 1.0),
+            0
         );
 
         let mut page = RgbImage::from_pixel(220, 280, image::Rgb([248, 246, 240]));
@@ -4996,19 +5090,10 @@ mod tests {
                 saw_tight = true;
                 let cb_w = res.params.band_folder.copier_border_width_px;
                 let edges = res.params.band_folder.copier_border_edges;
-                if cb_w > 0 {
-                    if res.params.frame_cut_px[0] >= cb_w {
-                        assert_eq!(edges & 1, 0);
-                    }
-                    if res.params.frame_cut_px[2] >= cb_w {
-                        assert_eq!(edges & 2, 0);
-                    }
-                    if res.params.frame_cut_px[1] >= cb_w {
-                        assert_eq!(edges & 4, 0);
-                    }
-                    if res.params.frame_cut_px[3] >= cb_w {
-                        assert_eq!(edges & 8, 0);
-                    }
+                if edges == 0 {
+                    assert_eq!(cb_w, 0);
+                } else {
+                    assert!((1..=20).contains(&cb_w));
                 }
             }
         }
@@ -5075,6 +5160,114 @@ mod tests {
         assert!(
             saw_shake_seed_under_tail,
             "expected at least one seed with micro_shake_len_px > 0.4 under defocus_tail"
+        );
+    }
+
+    #[test]
+    fn dark_viewer_theme_sets_polarity_and_suppresses_double_inversion() {
+        let (w, h) = (160u32, 200u32);
+        let mut page = RgbImage::from_pixel(w, h, image::Rgb([244, 242, 238]));
+        for y in (40..160).step_by(12) {
+            for x in 32..128 {
+                page.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        let mut saw_dark = false;
+        for seed in 0..64u64 {
+            let mut cfg = cfg_base(seed, 0.3);
+            cfg.realism.viewer_ui_chrome_prob = 1.0;
+            cfg.realism.viewer_ui_enhanced_v10 = true;
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            if res.params.viewer_ui_theme == "dark" {
+                saw_dark = true;
+                assert_eq!(res.params.polarity, -1);
+                break;
+            }
+        }
+        assert!(
+            saw_dark,
+            "expected at least one seed with dark viewer theme"
+        );
+
+        // When polarity != 1, "dark" theme must be suppressed.
+        let mut buf = vec![30.0f32; (w * h * 3) as usize];
+        let mut params = DegradeParams {
+            width: w,
+            height: h,
+            src_width: w,
+            src_height: h,
+            orig_width: w,
+            orig_height: h,
+            frame_mode: "inset".to_string(),
+            frame_content_bbox: [24, 24, w - 25, h - 25],
+            polarity: -1,
+            ..Default::default()
+        };
+        params.scale_x = 1.0;
+        params.scale_y = 1.0;
+        for seed in 0..64u64 {
+            let out = variance_v3::apply_viewer_ui_chrome_v10(&mut buf, &params, seed, 1.0, true);
+            assert_ne!(out.theme, "dark");
+        }
+    }
+
+    #[test]
+    fn copier_border_scales_width_with_downscale_and_runs_on_scanner_fallback() {
+        let mut page = RgbImage::from_pixel(240, 300, image::Rgb([248, 246, 240]));
+        for y in (50..250).step_by(12) {
+            for x in 45..195 {
+                page.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        let mut saw_scaled = false;
+        for seed in 0..48u64 {
+            let mut cfg = cfg_base(seed, 0.7);
+            cfg.scale_min = 0.5;
+            cfg.realism.enable_scanner_bar = false;
+            cfg.realism.band_folder = BandFolderConfig {
+                enabled: true,
+                copier_border_prob: 1.0,
+                ..BandFolderConfig::disabled()
+            };
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            if res.params.band_folder.copier_border_edges != 0 && res.params.scale_x < 0.75 {
+                saw_scaled = true;
+                assert!(res.params.band_folder.copier_border_width_px >= 1);
+                break;
+            }
+        }
+        assert!(saw_scaled, "expected scaled copier_border sample");
+    }
+
+    #[test]
+    fn stage_6d_threshold_and_jbig2_skipped_when_polarity_inverted() {
+        let (w, h) = (160u32, 200u32);
+        let mut page = RgbImage::from_pixel(w, h, image::Rgb([244, 242, 238]));
+        for y in (40..160).step_by(12) {
+            for x in 32..128 {
+                page.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        let mut saw_inverted = false;
+        for seed in 0..200u64 {
+            let mut cfg = cfg_base(seed, 0.5);
+            cfg.realism.phi_ink.enabled = true;
+            cfg.realism.phi_ink.invert_polarity_prob = 0.035;
+            cfg.realism.mobile_scanner_prob = 1.0;
+            cfg.realism.archival_pdf_jbig2_prob = 1.0;
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            if res.params.polarity == -1 && res.params.viewer_ui_theme != "dark" {
+                saw_inverted = true;
+                assert_eq!(res.params.mobile_scanner_mode, "none");
+                assert_eq!(res.params.mobile_scanner_strength, 0.0);
+                assert_eq!(res.params.archival_pdf_mode, "none");
+                assert_eq!(res.params.archival_pdf_dropout, 0.0);
+                break;
+            }
+        }
+        assert!(
+            saw_inverted,
+            "expected at least one seed with inverted polarity from phi_ink"
         );
     }
 }

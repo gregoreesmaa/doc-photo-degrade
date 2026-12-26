@@ -104,55 +104,56 @@ pub(crate) fn apply_stage3_geometry_v3(
     let wf = w as f64;
     let hf = h as f64;
 
-    // Helper to synthesize a content-safe 12.5–26.0 deg oblique stand keystone quad.
-    let sample_oblique_quad =
-        |rng: &mut ChaCha8Rng| -> Option<([(f64, f64); 4], f32, &'static str)> {
-            let axes = ["top", "bottom", "left", "right"];
-            let axis = axes[rng.gen_range(0..4)];
-            let tilt_deg = rng.gen_range(12.5..26.0f32);
-            let sin_t = tilt_deg.to_radians().sin() as f64;
-            // Foreshorten the far edge inward symmetrically + mild asymmetry,
-            // keeping all 4 corners strictly inside [0, wf] x [0, hf].
-            let pinch = (sin_t * rng.gen_range(0.30..0.46f64)).clamp(0.08, 0.26);
-            let pull = (sin_t * rng.gen_range(0.08..0.18f64)).clamp(0.03, 0.12);
-            let asym = rng.gen_range(-0.025..0.025f64);
-            let pad_x = wf * 0.015;
-            let pad_y = hf * 0.015;
+    type ObliqueQuad = ([(f64, f64); 4], f32, &'static str);
 
-            let cand = match axis {
-                "top" => [
-                    (wf * (pinch + asym).clamp(0.05, 0.30), hf * pull),
-                    (wf * (1.0 - (pinch - asym).clamp(0.05, 0.30)), hf * pull),
-                    (wf - pad_x, hf - pad_y),
-                    (pad_x, hf - pad_y),
-                ],
-                "bottom" => [
-                    (pad_x, pad_y),
-                    (wf - pad_x, pad_y),
-                    (
-                        wf * (1.0 - (pinch - asym).clamp(0.05, 0.30)),
-                        hf * (1.0 - pull),
-                    ),
-                    (wf * (pinch + asym).clamp(0.05, 0.30), hf * (1.0 - pull)),
-                ],
-                "left" => [
-                    (wf * pull, hf * (pinch + asym).clamp(0.05, 0.30)),
-                    (wf - pad_x, pad_y),
-                    (wf - pad_x, hf - pad_y),
-                    (wf * pull, hf * (1.0 - (pinch - asym).clamp(0.05, 0.30))),
-                ],
-                _ => [
-                    (pad_x, pad_y),
-                    (wf * (1.0 - pull), hf * (pinch + asym).clamp(0.05, 0.30)),
-                    (
-                        wf * (1.0 - pull),
-                        hf * (1.0 - (pinch - asym).clamp(0.05, 0.30)),
-                    ),
-                    (pad_x, hf - pad_y),
-                ],
-            };
-            is_strictly_convex_cw(cand, 1.0).then_some((cand, tilt_deg, axis))
+    // Helper to synthesize a content-safe 12.5–26.0 deg oblique stand keystone quad.
+    let sample_oblique_quad = |rng: &mut ChaCha8Rng| -> Option<ObliqueQuad> {
+        let axes = ["top", "bottom", "left", "right"];
+        let axis = axes[rng.gen_range(0..4)];
+        let tilt_deg = rng.gen_range(12.5..26.0f32);
+        let sin_t = tilt_deg.to_radians().sin() as f64;
+        // Foreshorten the far edge inward symmetrically + mild asymmetry,
+        // keeping all 4 corners strictly inside [0, wf] x [0, hf].
+        let pinch = (sin_t * rng.gen_range(0.30..0.46f64)).clamp(0.08, 0.26);
+        let pull = (sin_t * rng.gen_range(0.08..0.18f64)).clamp(0.03, 0.12);
+        let asym = rng.gen_range(-0.025..0.025f64);
+        let pad_x = wf * 0.015;
+        let pad_y = hf * 0.015;
+
+        let cand = match axis {
+            "top" => [
+                (wf * (pinch + asym).clamp(0.05, 0.30), hf * pull),
+                (wf * (1.0 - (pinch - asym).clamp(0.05, 0.30)), hf * pull),
+                (wf - pad_x, hf - pad_y),
+                (pad_x, hf - pad_y),
+            ],
+            "bottom" => [
+                (pad_x, pad_y),
+                (wf - pad_x, pad_y),
+                (
+                    wf * (1.0 - (pinch - asym).clamp(0.05, 0.30)),
+                    hf * (1.0 - pull),
+                ),
+                (wf * (pinch + asym).clamp(0.05, 0.30), hf * (1.0 - pull)),
+            ],
+            "left" => [
+                (wf * pull, hf * (pinch + asym).clamp(0.05, 0.30)),
+                (wf - pad_x, pad_y),
+                (wf - pad_x, hf - pad_y),
+                (wf * pull, hf * (1.0 - (pinch - asym).clamp(0.05, 0.30))),
+            ],
+            _ => [
+                (pad_x, pad_y),
+                (wf * (1.0 - pull), hf * (pinch + asym).clamp(0.05, 0.30)),
+                (
+                    wf * (1.0 - pull),
+                    hf * (1.0 - (pinch - asym).clamp(0.05, 0.30)),
+                ),
+                (pad_x, hf - pad_y),
+            ],
         };
+        is_strictly_convex_cw(cand, 1.0).then_some((cand, tilt_deg, axis))
+    };
 
     // 1a. Legacy coupled oblique stand keystone (>12°) + screen moiré roll.
     if !realism.flat_geometry && realism.oblique_keystone_moire_prob > 0.0 {
@@ -1339,17 +1340,22 @@ pub(crate) fn apply_viewer_ui_chrome_v10(
         let x_end = w.saturating_sub(out.scrollbar_px);
 
         // 1. >= 20% dark-mode / sepia viewport theme (15% dark, 15% sepia, 70% light).
+        // Suppress "dark" theme whenever params.polarity != 1 (already inverted).
         let theme_roll: f32 = v10_rng.gen();
         if theme_roll < 0.15 {
-            out.theme = "dark".to_string();
-            for y in y_start..y_end {
-                let row = (y * w) as usize * 3;
-                for x in 0..x_end as usize {
-                    let i = row + x * 3;
-                    buf[i] = (24.0 + (255.0 - buf[i]) * 0.80).clamp(0.0, 255.0);
-                    buf[i + 1] = (26.0 + (255.0 - buf[i + 1]) * 0.81).clamp(0.0, 255.0);
-                    buf[i + 2] = (32.0 + (255.0 - buf[i + 2]) * 0.82).clamp(0.0, 255.0);
+            if params.polarity == 1 {
+                out.theme = "dark".to_string();
+                for y in y_start..y_end {
+                    let row = (y * w) as usize * 3;
+                    for x in 0..x_end as usize {
+                        let i = row + x * 3;
+                        buf[i] = (24.0 + (255.0 - buf[i]) * 0.80).clamp(0.0, 255.0);
+                        buf[i + 1] = (26.0 + (255.0 - buf[i + 1]) * 0.81).clamp(0.0, 255.0);
+                        buf[i + 2] = (32.0 + (255.0 - buf[i + 2]) * 0.82).clamp(0.0, 255.0);
+                    }
                 }
+            } else {
+                out.theme = "light".to_string();
             }
         } else if theme_roll < 0.30 {
             out.theme = "sepia".to_string();
@@ -1387,8 +1393,8 @@ pub(crate) fn apply_viewer_ui_chrome_v10(
                     for x in bx0..bx1 {
                         let i = ((y * w + x) * 3) as usize;
                         for c in 0..3 {
-                            buf[i + c] = (buf[i + c] * (1.0 - alpha) + bar_col[c] * alpha)
-                                .clamp(0.0, 255.0);
+                            buf[i + c] =
+                                (buf[i + c] * (1.0 - alpha) + bar_col[c] * alpha).clamp(0.0, 255.0);
                         }
                     }
                 }
@@ -1401,8 +1407,8 @@ pub(crate) fn apply_viewer_ui_chrome_v10(
                     for x in bx0..bx1 {
                         let i = ((y * w + x) * 3) as usize;
                         for c in 0..3 {
-                            buf[i + c] = (buf[i + c] * (1.0 - alpha) + bar_col[c] * alpha)
-                                .clamp(0.0, 255.0);
+                            buf[i + c] =
+                                (buf[i + c] * (1.0 - alpha) + bar_col[c] * alpha).clamp(0.0, 255.0);
                         }
                     }
                 }
@@ -1419,13 +1425,7 @@ pub(crate) fn apply_viewer_ui_chrome_v10(
 /// contrast `>= 25%`, `0` OCR-leaking text tokens — uses parallel diagonal double-rules and
 /// repeating diamond/circle vector motifs only).
 /// Returns the applied watermark alpha (`0.0` when inactive).
-pub fn apply_diagonal_watermark(
-    buf: &mut [f32],
-    w: u32,
-    h: u32,
-    file_seed: u64,
-    prob: f32,
-) -> f32 {
+pub fn apply_diagonal_watermark(buf: &mut [f32], w: u32, h: u32, file_seed: u64, prob: f32) -> f32 {
     if prob <= 0.0 || w < 32 || h < 32 || buf.len() < (w as usize) * (h as usize) * 3 {
         return 0.0;
     }
@@ -1472,11 +1472,7 @@ pub fn apply_diagonal_watermark(
             let i = row + (x as usize) * 3;
             // Preserve residual ink contrast >= 25% (cap blend on dark ink <= 0.28).
             let luma = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
-            let a_eff = if luma < 120.0 {
-                alpha.min(0.28)
-            } else {
-                alpha
-            };
+            let a_eff = if luma < 120.0 { alpha.min(0.28) } else { alpha };
             for c in 0..3 {
                 buf[i + c] = (buf[i + c] * (1.0 - a_eff) + wm_col[c] * a_eff).clamp(0.0, 255.0);
             }
@@ -1718,7 +1714,11 @@ mod tests {
                     buf[p * 3 + 1] = 26.0;
                     buf[p * 3 + 2] = 24.0;
                     stroke_mask[p] = true;
-                    if (x as usize) >= x0 && (x as usize) < x1 && (yy as usize) >= y0 && (yy as usize) < y1 {
+                    if (x as usize) >= x0
+                        && (x as usize) < x1
+                        && (yy as usize) >= y0
+                        && (yy as usize) < y1
+                    {
                         pre_ink += 1;
                     }
                 }
@@ -1757,7 +1757,10 @@ mod tests {
                 "seed {seed} ({mode}): black-wall flood! interior_ink_frac={interior_ink_frac:.3} >= 0.25"
             );
         }
-        assert!(tested_active > 0, "expected JBIG2/MRC to run actively on vignette gradient");
+        assert!(
+            tested_active > 0,
+            "expected JBIG2/MRC to run actively on vignette gradient"
+        );
     }
 
     #[test]
@@ -1939,6 +1942,7 @@ mod tests {
             orig_height: h,
             frame_mode: "inset".to_string(),
             frame_content_bbox: [24, 24, w - 25, h - 25],
+            polarity: 1,
             ..Default::default()
         };
         params.scale_x = 1.0;
@@ -1978,7 +1982,10 @@ mod tests {
         let ab = apply_diagonal_watermark(&mut b, w, h, 42, 1.0);
         assert_eq!(aa, ab);
         assert_eq!(a, b);
-        assert!(aa > 0.0 && aa <= 0.32, "watermark alpha {aa} out of (0, 0.32]");
+        assert!(
+            aa > 0.0 && aa <= 0.32,
+            "watermark alpha {aa} out of (0, 0.32]"
+        );
         assert_ne!(a, base);
 
         let orig_contrast = 244.0 - 20.0;

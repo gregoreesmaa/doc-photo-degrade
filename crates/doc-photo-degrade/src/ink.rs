@@ -785,13 +785,13 @@ pub fn apply_m_bi_bimodal_transfer(
         let dv = delta[i];
         if dv > 1e-4 {
             let k = dv.clamp(0.0, 0.55);
-            for c in 0..3 {
-                px[c] = (px[c] * (1.0 - k) + PAPER[c] * k).clamp(0.0, 255.0);
+            for (ch, &paper_c) in px.iter_mut().zip(PAPER.iter()) {
+                *ch = (*ch * (1.0 - k) + paper_c * k).clamp(0.0, 255.0);
             }
         } else if dv < -1e-4 {
             let k = (-dv).clamp(0.0, 0.45);
-            for c in 0..3 {
-                px[c] = (px[c] * (1.0 - k) + 22.0 * k).clamp(0.0, 255.0);
+            for ch in px.iter_mut() {
+                *ch = (*ch * (1.0 - k) + 22.0 * k).clamp(0.0, 255.0);
             }
         }
     }
@@ -849,8 +849,8 @@ pub fn apply_sdf_smin_capillary_pooling(
     for (i, px) in buf.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let a = pooled[i];
         if a > 1e-4 {
-            for c in 0..3 {
-                px[c] = (px[c] * (1.0 - a) + 26.0 * a).clamp(0.0, 255.0);
+            for ch in px.iter_mut() {
+                *ch = (*ch * (1.0 - a) + 26.0 * a).clamp(0.0, 255.0);
             }
         }
     }
@@ -977,8 +977,8 @@ pub fn apply_inverted_polarity(buf: &mut [f32], rng: &mut ChaCha8Rng, strength: 
     let ceil = rng.gen_range(215.0..244.0f32);
     let scale = (ceil - floor) / 255.0;
     for px in buf.as_chunks_mut::<3>().0 {
-        for c in 0..3 {
-            px[c] = (floor + (255.0 - px[c]) * scale).clamp(0.0, 255.0);
+        for ch in px.iter_mut() {
+            *ch = (floor + (255.0 - *ch) * scale).clamp(0.0, 255.0);
         }
     }
 }
@@ -1034,7 +1034,8 @@ pub fn apply_phi_ink_physics(
     // 3. Beer-Lambert chromatic ink (clamped <= 25%).
     let chrom_p = cfg.chromatic_prob.clamp(0.0, CAP_PHI_CHROMATIC);
     if chrom_p > 0.0 && rng.gen::<f32>() < chrom_p {
-        out.chromatic_ink = apply_beer_lambert_chromatic_ink(buf, w, h, &mut rng, strength).to_string();
+        out.chromatic_ink =
+            apply_beer_lambert_chromatic_ink(buf, w, h, &mut rng, strength).to_string();
     }
 
     // 4. Cross-page verso bleed (>= 40% of verso hits use distinct synthetic non-self-mirror staves).
@@ -1224,7 +1225,15 @@ mod tests {
         // Full ink::apply_with produces warm-sepia Beer-Lambert absorption on the mirrored right side
         // (blue channel absorbed more than red channel: R > B on the verso ghost).
         let mut out = buf.clone();
-        let _p = apply_with(&mut out, w as u32, h as u32, &mut ChaCha8Rng::seed_from_u64(19), 0.9, false, 1.0);
+        let _p = apply_with(
+            &mut out,
+            w as u32,
+            h as u32,
+            &mut ChaCha8Rng::seed_from_u64(19),
+            0.9,
+            false,
+            1.0,
+        );
         let mut found_warm_verso = false;
         for y in 12..36 {
             for x in 46..58 {
@@ -1339,7 +1348,10 @@ mod tests {
         };
         for seed in 0..16u64 {
             let out = apply_phi_ink_physics(&mut buf, w, h, seed, 1.0, 1.0, true, &cfg, true);
-            assert_eq!(buf, orig, "P0 guard violated: skip_ink_degrade modified pixels");
+            assert_eq!(
+                buf, orig,
+                "P0 guard violated: skip_ink_degrade modified pixels"
+            );
             assert_eq!(out.polarity, 1);
             assert!(!out.m_bi);
             assert!(!out.sdf_smin);
@@ -1388,27 +1400,55 @@ mod tests {
         let mut seen_inks = std::collections::HashSet::new();
         for seed in 0..32u64 {
             let mut cbuf = base.clone();
-            let ink_name =
-                apply_beer_lambert_chromatic_ink(&mut cbuf, w, h, &mut ChaCha8Rng::seed_from_u64(seed), 0.85);
+            let ink_name = apply_beer_lambert_chromatic_ink(
+                &mut cbuf,
+                w,
+                h,
+                &mut ChaCha8Rng::seed_from_u64(seed),
+                0.85,
+            );
             seen_inks.insert(ink_name);
             // Paper pixel (2, 2) untouched.
-            assert_eq!(&cbuf[(2 * w as usize + 2) * 3..(2 * w as usize + 2) * 3 + 3], &[244.0, 244.0, 244.0]);
+            assert_eq!(
+                &cbuf[(2 * w as usize + 2) * 3..(2 * w as usize + 2) * 3 + 3],
+                &[244.0, 244.0, 244.0]
+            );
         }
-        assert!(seen_inks.len() >= 3, "expected multiple chromatic inks, got {seen_inks:?}");
+        assert!(
+            seen_inks.len() >= 3,
+            "expected multiple chromatic inks, got {seen_inks:?}"
+        );
 
         // 4. Cross-page synthetic verso bleed modifies paper with distinct warm-sepia staves.
         let mut blank = vec![244.0f32; (w * h * 3) as usize];
-        apply_cross_page_verso_bleed(&mut blank, w, h, &mut ChaCha8Rng::seed_from_u64(7), 0.9, 1.0);
+        apply_cross_page_verso_bleed(
+            &mut blank,
+            w,
+            h,
+            &mut ChaCha8Rng::seed_from_u64(7),
+            0.9,
+            1.0,
+        );
         assert!(
-            blank.as_chunks::<3>().0.iter().any(|p| p[2] < 238.0 && p[0] > p[2]),
+            blank
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|p| p[2] < 238.0 && p[0] > p[2]),
             "expected synthetic cross-page verso staves with warm-sepia tint on blank paper"
         );
 
         // 5. Inverted polarity flips paper dark and ink light.
         let mut inv = base.clone();
         apply_inverted_polarity(&mut inv, &mut ChaCha8Rng::seed_from_u64(5), 0.8);
-        assert!(inv[(2 * w as usize + 2) * 3] < 60.0, "paper must invert to dark");
-        assert!(inv[(8 * w as usize + 35) * 3] > 180.0, "ink must invert to light");
+        assert!(
+            inv[(2 * w as usize + 2) * 3] < 60.0,
+            "paper must invert to dark"
+        );
+        assert!(
+            inv[(8 * w as usize + 35) * 3] > 180.0,
+            "ink must invert to light"
+        );
     }
 
     #[test]
@@ -1433,7 +1473,9 @@ mod tests {
             if out.phi_clean_anchor {
                 anchor_n += 1;
                 assert_eq!(buf, base, "clean anchor must not mutate pixels");
-                assert!(!out.m_bi && !out.sdf_smin && out.chromatic_ink == "none" && out.polarity == 1);
+                assert!(
+                    !out.m_bi && !out.sdf_smin && out.chromatic_ink == "none" && out.polarity == 1
+                );
             }
             if out.m_bi {
                 m_bi_n += 1;
@@ -1452,10 +1494,22 @@ mod tests {
         let chrom_rate = chrom_n as f32 / n as f32;
         let inv_rate = inv_n as f32 / n as f32;
         let cp_rate = cp_verso_n as f32 / (n - anchor_n).max(1) as f32;
-        assert!(m_bi_rate <= 0.22, "m_bi rate {m_bi_rate:.3} exceeded ~18% cap");
-        assert!(chrom_rate <= 0.28, "chromatic rate {chrom_rate:.3} exceeded ~25% cap");
-        assert!(inv_rate <= 0.055, "invert polarity rate {inv_rate:.3} exceeded ~3.5% cap");
-        assert!(cp_rate >= 0.40, "cross-page verso rate {cp_rate:.3} below 40% floor");
+        assert!(
+            m_bi_rate <= 0.22,
+            "m_bi rate {m_bi_rate:.3} exceeded ~18% cap"
+        );
+        assert!(
+            chrom_rate <= 0.28,
+            "chromatic rate {chrom_rate:.3} exceeded ~25% cap"
+        );
+        assert!(
+            inv_rate <= 0.055,
+            "invert polarity rate {inv_rate:.3} exceeded ~3.5% cap"
+        );
+        assert!(
+            cp_rate >= 0.40,
+            "cross-page verso rate {cp_rate:.3} below 40% floor"
+        );
         assert!(anchor_n > 30, "expected clean anchor hits, got {anchor_n}");
     }
 }

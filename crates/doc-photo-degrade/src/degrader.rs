@@ -172,12 +172,8 @@ impl DocumentProfile {
             | "archival-flatbed"
             | "archival_flatbed"
             | "flatbed-archival" => Some(DocumentProfile::ArchivalFlatbedScan),
-            "library-overhead"
-            | "library_overhead"
-            | "libraryoverhead"
-            | "overhead-scan"
-            | "overhead_scan"
-            | "overhead" => Some(DocumentProfile::LibraryOverhead),
+            "library-overhead" | "library_overhead" | "libraryoverhead" | "overhead-scan"
+            | "overhead_scan" | "overhead" => Some(DocumentProfile::LibraryOverhead),
             "camera-only"
             | "camera_only"
             | "cameraonly"
@@ -580,8 +576,7 @@ impl ProfileMix {
             cfg.realism.min_base_jpeg_quality = Some(75);
             cfg.realism.whatsapp_jpeg_tail_prob = 0.04;
             // Activate VARIANCE.md v3 §4.3 real-world capture artifact defaults.
-            cfg.realism.binding_sliver_stamp_prob =
-                crate::variance_v3::TARGET_BINDING_SLIVER_STAMP;
+            cfg.realism.binding_sliver_stamp_prob = crate::variance_v3::TARGET_BINDING_SLIVER_STAMP;
             cfg.realism.mobile_scanner_prob = crate::variance_v3::TARGET_MOBILE_SCANNER;
             cfg.realism.archival_pdf_jbig2_prob = crate::variance_v3::TARGET_ARCHIVAL_PDF_JBIG2;
             cfg.realism.pwm_banding_prob = crate::variance_v3::TARGET_PWM_BANDING;
@@ -1491,7 +1486,8 @@ mod tests {
                     p.binding_mode
                 );
             }
-            if (p.spiral_binding.enabled && p.spiral_binding.edge == crate::capture::SPIRAL_EDGE_LEFT)
+            if (p.spiral_binding.enabled
+                && p.spiral_binding.edge == crate::capture::SPIRAL_EDGE_LEFT)
                 || p.spiral_binding_edge == "left"
             {
                 spiral_left_hits += 1;
@@ -1824,7 +1820,11 @@ mod tests {
         for seed in 0..8u64 {
             let a = flatbed.degrade_image(&img, seed).unwrap();
             let b = flatbed.degrade_image(&img, seed).unwrap();
-            assert_eq!(a.image.as_raw(), b.image.as_raw(), "ArchivalFlatbedScan must be deterministic");
+            assert_eq!(
+                a.image.as_raw(),
+                b.image.as_raw(),
+                "ArchivalFlatbedScan must be deterministic"
+            );
             let p = &a.params;
             assert_eq!(p.mtf_profile, "flatbed-archival-sharp");
             assert_eq!(p.focus_mode, "uniform");
@@ -1856,7 +1856,11 @@ mod tests {
         for seed in 0..8u64 {
             let a = overhead.degrade_image(&img, seed).unwrap();
             let b = overhead.degrade_image(&img, seed).unwrap();
-            assert_eq!(a.image.as_raw(), b.image.as_raw(), "LibraryOverhead must be deterministic");
+            assert_eq!(
+                a.image.as_raw(),
+                b.image.as_raw(),
+                "LibraryOverhead must be deterministic"
+            );
             let p = &a.params;
             assert_eq!(p.mtf_profile, "library-overhead");
             assert_eq!(p.focus_mode, "uniform");
@@ -1989,7 +1993,8 @@ mod tests {
             if p.jpeg_quality < 70 {
                 q_lt70_hits += 1;
             }
-            if (p.spiral_binding.enabled && p.spiral_binding.edge == crate::capture::SPIRAL_EDGE_LEFT)
+            if (p.spiral_binding.enabled
+                && p.spiral_binding.edge == crate::capture::SPIRAL_EDGE_LEFT)
                 || p.spiral_binding_edge == "left"
             {
                 spiral_left_hits += 1;
@@ -2065,8 +2070,14 @@ mod tests {
         let q_lt70_pct = q_lt70_hits as f64 / N as f64;
         let spiral_left_pct = spiral_left_hits as f64 / N as f64;
 
-        assert!(pencil_pct <= 0.16, "pencil rate {pencil_pct:.3} exceeded cap");
-        assert!(highlight_pct <= 0.14, "highlighter rate {highlight_pct:.3} exceeded cap");
+        assert!(
+            pencil_pct <= 0.16,
+            "pencil rate {pencil_pct:.3} exceeded cap"
+        );
+        assert!(
+            highlight_pct <= 0.14,
+            "highlighter rate {highlight_pct:.3} exceeded cap"
+        );
         assert!(q_lt70_pct <= 0.10, "q<70 rate {q_lt70_pct:.3} exceeded cap");
         assert!(
             spiral_left_pct >= 0.14,
@@ -2217,7 +2228,10 @@ mod tests {
             let res = cam.degrade_image(&page, seed).unwrap();
             let p = &res.params;
 
-            assert_eq!(p.sheen_strength, 0.0, "CameraOnly must not apply sheet-protector sheen");
+            assert_eq!(
+                p.sheen_strength, 0.0,
+                "CameraOnly must not apply sheet-protector sheen"
+            );
             assert!(!p.sheen_localized);
 
             if p.band_folder.copier_border_edges != 0 {
@@ -2270,7 +2284,10 @@ mod tests {
                 "seed {seed}: faint page got unguarded heavy blur_sigma={}",
                 p.blur_sigma
             );
-            assert_eq!(p.glare_alpha, 0.0, "seed {seed}: faint page must suppress additive glare");
+            assert_eq!(
+                p.glare_alpha, 0.0,
+                "seed {seed}: faint page must suppress additive glare"
+            );
             assert_eq!(p.specular_bloom_strength, 0.0);
         }
     }
@@ -2298,10 +2315,8 @@ mod tests {
             let seed = 73_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
             let res = deg.degrade_image(&page, seed).unwrap();
             let p = &res.params;
-            let is_printed_phone = matches!(
-                p.capture_profile.as_str(),
-                "sheet-music" | "phone-photo"
-            );
+            let is_printed_phone =
+                matches!(p.capture_profile.as_str(), "sheet-music" | "phone-photo");
             if is_printed_phone {
                 phone_draws += 1;
                 if p.sheen_localized {

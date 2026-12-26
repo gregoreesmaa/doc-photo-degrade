@@ -214,7 +214,8 @@ pub fn apply_dog_ear_corner(
             } else if lx < leg_f && ly < leg_f {
                 // Folded-over triangular flap: underside paper albedo + directional curl shading.
                 let from_crease = ((diag - leg_f) / leg_f).clamp(0.0, 1.0);
-                let lift_shade = 0.93 + 0.08 * (1.0 - from_crease) - 0.06 * from_crease * from_crease;
+                let lift_shade =
+                    0.93 + 0.08 * (1.0 - from_crease) - 0.06 * from_crease * from_crease;
                 let crease_d = (diag - leg_f).abs();
                 let crease_hi = if crease_d < 2.2 {
                     (1.0 - crease_d / 2.2) * 0.32

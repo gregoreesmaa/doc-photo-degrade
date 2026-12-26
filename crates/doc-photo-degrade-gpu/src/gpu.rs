@@ -926,7 +926,11 @@ impl GpuContext {
             k.spine_w,
             k.depth,
             k.light_lx,
-            if k.mode == 0 { k.spine_arc_px } else { k.rip_fx },
+            if k.mode == 0 {
+                k.spine_arc_px
+            } else {
+                k.rip_fx
+            },
             k.rip_fy,
             k.rip_ph,
             k.light_ly,
@@ -1208,7 +1212,11 @@ impl GpuContext {
                     b.spine_w,
                     b.depth,
                     b.light_lx,
-                    if b.mode == 0 { b.spine_arc_px } else { b.rip_fx },
+                    if b.mode == 0 {
+                        b.spine_arc_px
+                    } else {
+                        b.rip_fx
+                    },
                     b.rip_fy,
                     b.rip_ph,
                     b.light_ly,

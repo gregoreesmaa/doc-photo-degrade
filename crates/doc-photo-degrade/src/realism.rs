@@ -2374,7 +2374,12 @@ pub fn apply_crossing_wire_arms(
     strength: f32,
     prob: f32,
 ) -> u32 {
-    if prob <= 0.0 || strength <= 0.05 || w < 32 || h < 32 || buf.len() < (w as usize) * (h as usize) * 3 {
+    if prob <= 0.0
+        || strength <= 0.05
+        || w < 32
+        || h < 32
+        || buf.len() < (w as usize) * (h as usize) * 3
+    {
         return 0;
     }
     let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_WIRE_ARMS);
@@ -2395,7 +2400,9 @@ pub fn apply_crossing_wire_arms(
     };
 
     for arm_idx in 0..n_arms {
-        let half_w = (sp * rng.gen_range(0.09..0.17)).min(max_wire_w * 0.5).max(0.5);
+        let half_w = (sp * rng.gen_range(0.09..0.17))
+            .min(max_wire_w * 0.5)
+            .max(0.5);
         // Anchor on bottom or left/right edge and extend inward diagonally across lower/side staves.
         let from_bottom = arm_idx == 0 && rng.gen_bool(0.55);
         let (x0, y0, x1, y1) = if from_bottom {
@@ -2412,7 +2419,12 @@ pub fn apply_crossing_wire_arms(
             let ay = hf - 1.0;
             let len = hf * rng.gen_range(0.18..0.34);
             let tilt = rng.gen_range(-0.22..0.22f32);
-            (ax, ay, (ax + len * tilt).clamp(0.0, wf - 1.0), (ay - len).max(0.0))
+            (
+                ax,
+                ay,
+                (ax + len * tilt).clamp(0.0, wf - 1.0),
+                (ay - len).max(0.0),
+            )
         } else {
             let left_side = if n_arms == 2 {
                 arm_idx == 0
@@ -2424,7 +2436,12 @@ pub fn apply_crossing_wire_arms(
             let len = wf * rng.gen_range(0.16..0.32);
             let dx = if left_side { len } else { -len };
             let dy = -len * rng.gen_range(0.10..0.35);
-            (ax, ay, (ax + dx).clamp(0.0, wf - 1.0), (ay + dy).clamp(0.0, hf - 1.0))
+            (
+                ax,
+                ay,
+                (ax + dx).clamp(0.0, wf - 1.0),
+                (ay + dy).clamp(0.0, hf - 1.0),
+            )
         };
 
         let vx = x1 - x0;
@@ -2479,7 +2496,12 @@ pub fn apply_structured_shadow(
     strength: f32,
     prob: f32,
 ) -> (String, f32) {
-    if prob <= 0.0 || strength <= 0.05 || w < 16 || h < 16 || buf.len() < (w as usize) * (h as usize) * 3 {
+    if prob <= 0.0
+        || strength <= 0.05
+        || w < 16
+        || h < 16
+        || buf.len() < (w as usize) * (h as usize) * 3
+    {
         return ("none".to_string(), 0.0);
     }
     let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_STRUCTURED_SHADOW);
@@ -2618,7 +2640,12 @@ pub fn apply_dual_cct_split(
     strength: f32,
     prob: f32,
 ) -> [u32; 2] {
-    if prob <= 0.0 || strength <= 0.05 || w < 8 || h < 8 || buf.len() < (w as usize) * (h as usize) * 3 {
+    if prob <= 0.0
+        || strength <= 0.05
+        || w < 8
+        || h < 8
+        || buf.len() < (w as usize) * (h as usize) * 3
+    {
         return [0, 0];
     }
     let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_DUAL_CCT);
@@ -2714,8 +2741,26 @@ mod tests {
         assert_eq!(a, b);
         assert!(ca.crumple_strength > 0.0 && a != base);
 
-        let (ua, ha) = apply_usm_hdr(&mut a, w, h, &mut ra, 0.7, true, ScannerMtfProfile::PhoneOptics, 42);
-        let (ub, hb) = apply_usm_hdr(&mut b, w, h, &mut rb, 0.7, true, ScannerMtfProfile::PhoneOptics, 42);
+        let (ua, ha) = apply_usm_hdr(
+            &mut a,
+            w,
+            h,
+            &mut ra,
+            0.7,
+            true,
+            ScannerMtfProfile::PhoneOptics,
+            42,
+        );
+        let (ub, hb) = apply_usm_hdr(
+            &mut b,
+            w,
+            h,
+            &mut rb,
+            0.7,
+            true,
+            ScannerMtfProfile::PhoneOptics,
+            42,
+        );
         assert_eq!((ua, ha), (ub, hb));
         assert_eq!(a, b);
         assert!(ua > 0.0 && ha > 0.0);
@@ -2878,13 +2923,22 @@ mod tests {
         let kb = apply_dual_cct_split(&mut b, w, h, 29, 0.8, 1.0);
         assert_eq!(ka, kb);
         assert_eq!(a, b);
-        assert!((2400..=3400).contains(&ka[0]), "warm CCT out of range: {ka:?}");
-        assert!((6800..=8000).contains(&ka[1]), "cool CCT out of range: {ka:?}");
+        assert!(
+            (2400..=3400).contains(&ka[0]),
+            "warm CCT out of range: {ka:?}"
+        );
+        assert!(
+            (6800..=8000).contains(&ka[1]),
+            "cool CCT out of range: {ka:?}"
+        );
 
         // Must exhibit both a warm region (R > B) and a cool region (B > R).
         let has_warm = a.as_chunks::<3>().0.iter().any(|p| p[0] > p[2] + 5.0);
         let has_cool = a.as_chunks::<3>().0.iter().any(|p| p[2] > p[0] + 2.0);
-        assert!(has_warm && has_cool, "expected both warm and cool sides in dual-CCT split");
+        assert!(
+            has_warm && has_cool,
+            "expected both warm and cool sides in dual-CCT split"
+        );
     }
 
     #[test]
@@ -2957,7 +3011,8 @@ mod tests {
         for seed in 0..32u64 {
             let mut r_off = ChaCha8Rng::seed_from_u64(seed ^ 0x9911_2233);
             let mut r_on = ChaCha8Rng::seed_from_u64(seed ^ 0x9911_2233);
-            let sh_off = SheenParams::sample_with_localized(&mut r_off, seed, 0.85, true, false, 0.0);
+            let sh_off =
+                SheenParams::sample_with_localized(&mut r_off, seed, 0.85, true, false, 0.0);
             let sh_on = SheenParams::sample_with_localized(&mut r_on, seed, 0.85, true, false, 1.0);
             assert!(!sh_off.localized);
             assert!(sh_on.localized);

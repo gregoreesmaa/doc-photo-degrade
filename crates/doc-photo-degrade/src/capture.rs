@@ -1357,6 +1357,9 @@ mod tests {
             (0.55..=0.75).contains(&left_frac),
             "expected ~65% left-margin spiral bias, got {left}/{N} ({left_frac:.3}; right={right}, top={top})"
         );
-        assert!(right > 0 && top > 0, "expected right ({right}) and top ({top}) edges present");
+        assert!(
+            right > 0 && top > 0,
+            "expected right ({right}) and top ({top}) edges present"
+        );
     }
 }
