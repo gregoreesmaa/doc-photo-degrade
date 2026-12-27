@@ -29,6 +29,8 @@ const TAG_COPIER_BORDER: u64 = 0x5636_434F_5049_4205;
 const TAG_LYRE_CLIP: u64 = 0x5637_4C59_5245_4306;
 const TAG_STAND_ROOM_BACKDROP: u64 = 0x5637_5354_414E_4407;
 const TAG_BOOK_BLOCK_EDGE: u64 = 0x5637_424B_424C_4B08;
+const TAG_ARCHIVAL_COLORBAR_RULER: u64 = 0x5634_3743_4252_4C09;
+const TAG_HEADER_GRAZE: u64 = 0x5634_3748_4452_470A;
 
 const PAPER_LUM: f32 = 241.19;
 
@@ -69,6 +71,15 @@ pub struct BandFolderConfig {
     /// `1–2 px` alternating paper/shadow stripes along outer edge, strictly outside
     /// outer margin) (`0.0..=1.0`).
     pub book_block_edge_prob: f32,
+    /// `v47` negative-class distractor: probability of rendering an archival Kodak Q-13
+    /// color-checker / grayscale step wedge and/or cm/inch scale ruler along the top
+    /// or side dark border/margin outside `content_bbox` (`0.0..=1.0`, default `0.0`).
+    pub archival_colorbar_ruler_prob: f32,
+    /// `v47` header-graze occlusion: probability of applying a mild-to-moderate
+    /// translucent glare or thumb/folder edge shadow grazing the left-edge
+    /// clef/key/time-signature region (`x in 0.03..0.18 W`, preserving residual
+    /// stroke contrast `>= 0.15`) (`0.0..=1.0`, default `0.0`).
+    pub header_graze_prob: f32,
 }
 
 impl Default for BandFolderConfig {
@@ -90,6 +101,8 @@ impl BandFolderConfig {
             lyre_clip_prob: 0.0,
             stand_room_backdrop_prob: 0.0,
             book_block_edge_prob: 0.0,
+            archival_colorbar_ruler_prob: 0.0,
+            header_graze_prob: 0.0,
         }
     }
 
@@ -108,6 +121,8 @@ impl BandFolderConfig {
             lyre_clip_prob: 0.0,
             stand_room_backdrop_prob: 0.0,
             book_block_edge_prob: 0.0,
+            archival_colorbar_ruler_prob: 0.0,
+            header_graze_prob: 0.0,
         }
     }
 
@@ -124,6 +139,8 @@ impl BandFolderConfig {
             lyre_clip_prob: 0.08,
             stand_room_backdrop_prob: 0.08,
             book_block_edge_prob: 0.08,
+            archival_colorbar_ruler_prob: 0.0,
+            header_graze_prob: 0.0,
         }
     }
 }
@@ -216,6 +233,17 @@ pub struct BandFolderParams {
     /// `VARIANCE.md v7.0`: Total book-block edge stack thickness in pixels (`0` = off).
     #[serde(default)]
     pub book_block_width_px: u32,
+    /// `v47`: Whether an archival Kodak Q-13 color-checker / grayscale step wedge
+    /// and/or cm/inch scale ruler was rendered outside `content_bbox`.
+    #[serde(default)]
+    pub archival_colorbar_present: bool,
+    /// `v47`: Whether a translucent glare or thumb/folder edge shadow grazed the
+    /// left-edge clef/key/time-signature region (`x in 0.03..0.18 W`).
+    #[serde(default)]
+    pub header_graze_present: bool,
+    /// `v47`: Header-graze occlusion variant (`"none"`, `"glare"`, `"thumb_shadow"`, `"folder_shadow"`).
+    #[serde(default = "default_none")]
+    pub header_graze_kind: String,
 }
 
 fn default_none() -> String {
@@ -253,6 +281,9 @@ impl Default for BandFolderParams {
             book_block_edge: default_none(),
             book_block_stripes: 0,
             book_block_width_px: 0,
+            archival_colorbar_present: false,
+            header_graze_present: false,
+            header_graze_kind: default_none(),
         }
     }
 }
@@ -412,6 +443,37 @@ pub fn apply_band_folder_distractors(
             file_seed,
             cfg.copier_border_prob,
             ctx.avail_margins,
+            &mut out,
+        );
+    }
+
+    // 9. `v47` Left-edge header-graze translucent glare or thumb/folder edge shadow
+    //    (`x in 0.03..0.18 W`, preserving residual stroke contrast >= 0.15).
+    //    Applied BEFORE archival colorbar/ruler so border strips never inflate
+    //    header contrast or get grazed over.
+    if cfg.header_graze_prob > 0.0 {
+        apply_header_graze(
+            buf,
+            w,
+            h,
+            file_seed,
+            cfg.header_graze_prob,
+            ctx.strength,
+            &mut out,
+        );
+    }
+
+    // 10. `v47` Archival Kodak Q-13 color-checker / step wedge & cm/inch scale ruler
+    //     strictly outside `content_bbox`.
+    if cfg.archival_colorbar_ruler_prob > 0.0 {
+        apply_archival_colorbar_ruler(
+            buf,
+            w,
+            h,
+            file_seed,
+            cfg.archival_colorbar_ruler_prob,
+            ctx.avail_margins,
+            ctx.content_bbox,
             &mut out,
         );
     }
@@ -1691,6 +1753,599 @@ pub fn apply_flip_folder_lyre_clip(
     out.lyre_clip_depth_px = clip_depth;
 }
 
+/// Compact 3x5 uppercase/digit bitmap glyph rows (MSB = leftmost pixel).
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b111, 0b100, 0b100, 0b100, 0b111],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        'Q' => [0b111, 0b101, 0b101, 0b111, 0b001],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        _ => [0b000, 0b000, 0b000, 0b000, 0b000],
+    }
+}
+
+/// 9. `v47` Negative-class distractor: archival Kodak Q-13 color-checker /
+///    grayscale step wedge (`Black`, `White`, `Cyan`, `Magenta`, `Yellow`
+///    patches + small crisp printed labels) and/or cm/inch archival scale ruler
+///    along the top or side dark border/margin strictly outside `content_bbox`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_archival_colorbar_ruler(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    prob: f32,
+    avail_margins: [u32; 4],
+    content_bbox: Option<[u32; 4]>,
+    out: &mut BandFolderParams,
+) {
+    let prob = prob.clamp(0.0, 1.0);
+    if prob <= 0.0 || w < 24 || h < 24 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_ARCHIVAL_COLORBAR_RULER);
+    if rng.gen::<f32>() >= prob {
+        return;
+    }
+
+    let gap = 2u32;
+    let (top_sp, left_sp, right_sp) = match content_bbox {
+        Some([bx0, by0, bx1, _by1]) => (
+            by0.saturating_sub(gap),
+            bx0.saturating_sub(gap),
+            w.saturating_sub(1).saturating_sub(bx1).saturating_sub(gap),
+        ),
+        None => (
+            avail_margins[1].max(h / 12),
+            avail_margins[0].max(w / 12),
+            avail_margins[2].max(w / 12),
+        ),
+    };
+
+    const MIN_THICK: u32 = 6;
+    let mut candidates: Vec<(u8, u32)> = Vec::with_capacity(3);
+    if top_sp >= MIN_THICK && w >= 24 {
+        candidates.push((0, top_sp));
+    }
+    if left_sp >= MIN_THICK && h >= 24 {
+        candidates.push((1, left_sp));
+    }
+    if right_sp >= MIN_THICK && h >= 24 {
+        candidates.push((2, right_sp));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Bias ~50% top, ~25% left, ~25% right among eligible edges.
+    let edge_pick = if top_sp >= MIN_THICK && w >= 24 && rng.gen::<f32>() < 0.50 {
+        (0u8, top_sp)
+    } else {
+        candidates[rng.gen_range(0..candidates.len())]
+    };
+    let (edge, space) = edge_pick;
+
+    let min_dim = w.min(h) as f32;
+    let max_thick = space
+        .min((min_dim * 0.065).round().max(10.0) as u32)
+        .min(54);
+    if max_thick < MIN_THICK {
+        return;
+    }
+    let thick = if max_thick > MIN_THICK {
+        rng.gen_range(MIN_THICK..=max_thick)
+    } else {
+        max_thick
+    };
+    let slack = space.saturating_sub(thick).min(4);
+    let offset = if slack > 0 {
+        rng.gen_range(0..=slack)
+    } else {
+        0
+    };
+
+    let long_dim = if edge == 0 { w } else { h };
+    let max_span = long_dim.saturating_sub(4);
+    if max_span < 20 {
+        return;
+    }
+    let span = ((long_dim as f32) * rng.gen_range(0.38..0.72))
+        .round()
+        .clamp(20.0, max_span as f32) as u32;
+    let start_max = long_dim.saturating_sub(span).saturating_sub(2).max(2);
+    let start_u = if start_max > 2 {
+        rng.gen_range(2..=start_max)
+    } else {
+        2
+    };
+
+    // 0 = Kodak Q-13 color + step wedge, 1 = cm/inch ruler, 2 = both side-by-side.
+    let mode = if span >= 52 {
+        let r: f32 = rng.gen();
+        if r < 0.40 {
+            0u8
+        } else if r < 0.65 {
+            1u8
+        } else {
+            2u8
+        }
+    } else if rng.gen_bool(0.60) {
+        0u8
+    } else {
+        1u8
+    };
+
+    let seed32 = (file_seed as u32) ^ 0xA4C1_4B13;
+    let paint_uv = |buf: &mut [f32], u: u32, v: u32, col: [f32; 3]| {
+        if u >= span || v >= thick {
+            return;
+        }
+        let (x, y) = match edge {
+            0 => (start_u + u, offset + v),
+            1 => (offset + v, start_u + u),
+            _ => (w.saturating_sub(1).saturating_sub(offset + v), start_u + u),
+        };
+        if x >= w || y >= h || !outside_content_bbox(x, y, content_bbox) {
+            return;
+        }
+        let micro =
+            (((x.wrapping_mul(37) ^ y.wrapping_mul(17) ^ seed32) >> 16) & 15) as f32 - 7.5;
+        let idx = ((y * w + x) * 3) as usize;
+        for c in 0..3 {
+            buf[idx + c] = (col[c] + micro * 0.28).clamp(0.0, 255.0);
+        }
+    };
+
+    let draw_text_uv =
+        |buf: &mut [f32], u0: u32, v0: u32, text: &str, scale: u32, col: [f32; 3]| {
+            let mut cur_u = u0;
+            for ch in text.chars() {
+                if edge != 0 && ch == ' ' {
+                    cur_u += 2 * scale;
+                    continue;
+                }
+                let rows = glyph_3x5(ch);
+                for (ry, &bits) in rows.iter().enumerate() {
+                    for rx in 0..3u32 {
+                        if ((bits >> (2 - rx)) & 1) != 0 {
+                            for sy in 0..scale {
+                                for sx in 0..scale {
+                                    if edge == 0 {
+                                        paint_uv(
+                                            buf,
+                                            cur_u + rx * scale + sx,
+                                            v0 + (ry as u32) * scale + sy,
+                                            col,
+                                        );
+                                    } else {
+                                        // Vertical edges (edge == 1 / 2) map u -> y, v -> +/-x:
+                                        // draw upright 3x5 glyphs stacked along u so characters are
+                                        // never 90-degree rotated or mirrored.
+                                        let vx = if edge == 1 {
+                                            v0 + rx * scale + sx
+                                        } else {
+                                            v0 + (3 * scale - 1) - (rx * scale + sx)
+                                        };
+                                        paint_uv(
+                                            buf,
+                                            cur_u + (ry as u32) * scale + sy,
+                                            vx,
+                                            col,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur_u += if edge == 0 { 4 * scale } else { 6 * scale };
+            }
+        };
+
+    // Subtle dark archival border strip behind the card/ruler.
+    for v in 0..thick {
+        for u in 0..span {
+            paint_uv(buf, u, v, [18.0, 18.0, 20.0]);
+        }
+    }
+
+    let draw_kodak_q13 = |buf: &mut [f32], u_start: u32, sec_len: u32| {
+        if sec_len < 16 {
+            return;
+        }
+        // Matte dark charcoal Q-13 card backing.
+        for v in 0..thick {
+            for u in u_start..(u_start + sec_len) {
+                let rim = v == 0 || v + 1 == thick || u == u_start || u + 1 == u_start + sec_len;
+                let bg = if rim {
+                    [14.0, 14.0, 16.0]
+                } else {
+                    [28.0, 28.0, 30.0]
+                };
+                paint_uv(buf, u, v, bg);
+            }
+        }
+
+        let has_hdr = thick >= 14 && sec_len >= if edge == 0 { 48 } else { 54 };
+        let patch_v0 = if has_hdr { 7 } else { 1 };
+        let patch_v1 = thick.saturating_sub(1);
+        let patch_h = patch_v1.saturating_sub(patch_v0);
+        if has_hdr {
+            let (hdr_u, hdr_v) = if edge == 0 {
+                (u_start + 3, 1)
+            } else {
+                (u_start + 2, 2)
+            };
+            draw_text_uv(buf, hdr_u, hdr_v, "KODAK Q13", 1, [224.0, 224.0, 220.0]);
+        }
+
+        // Core Kodak patches always include White, Yellow, Cyan, Magenta, Black (+ R/G/B when wide).
+        const BASE_PATCHES: [([f32; 3], &str, bool); 5] = [
+            ([242.0, 242.0, 238.0], "W", true),
+            ([236.0, 212.0, 26.0], "Y", true),
+            ([22.0, 168.0, 214.0], "C", true),
+            ([204.0, 40.0, 126.0], "M", false),
+            ([18.0, 18.0, 20.0], "K", false),
+        ];
+        const EXT_PATCHES: [([f32; 3], &str, bool); 8] = [
+            ([242.0, 242.0, 238.0], "W", true),
+            ([236.0, 212.0, 26.0], "Y", true),
+            ([22.0, 168.0, 214.0], "C", true),
+            ([204.0, 40.0, 126.0], "M", false),
+            ([202.0, 44.0, 40.0], "R", false),
+            ([36.0, 152.0, 70.0], "G", false),
+            ([34.0, 66.0, 166.0], "B", false),
+            ([18.0, 18.0, 20.0], "K", false),
+        ];
+
+        let inner_u0 = u_start + 2;
+        let inner_len = sec_len.saturating_sub(4);
+        let color_len = (inner_len * 52 / 100).max(10);
+        let wedge_u0 = inner_u0 + color_len + 2;
+        let wedge_len = inner_len.saturating_sub(color_len + 2);
+
+        let patches: &[([f32; 3], &str, bool)] = if color_len >= 48 {
+            &EXT_PATCHES
+        } else {
+            &BASE_PATCHES
+        };
+        let n_col = patches.len() as u32;
+        for (pi, &(col, lbl, dark_txt)) in patches.iter().enumerate() {
+            let pu0 = inner_u0 + (pi as u32 * color_len) / n_col;
+            let pu1 = inner_u0 + ((pi as u32 + 1) * color_len) / n_col;
+            let draw_u1 = if pu1 > pu0 + 2 { pu1 - 1 } else { pu1 };
+            for v in patch_v0..patch_v1 {
+                for u in pu0..draw_u1 {
+                    paint_uv(buf, u, v, col);
+                }
+            }
+            let pw = draw_u1.saturating_sub(pu0);
+            let (need_pw, need_ph) = if edge == 0 { (5, 7) } else { (7, 5) };
+            if pw >= need_pw && patch_h >= need_ph {
+                let txt_col = if dark_txt {
+                    [20.0, 20.0, 22.0]
+                } else {
+                    [236.0, 236.0, 232.0]
+                };
+                let (lu, lv) = if edge == 0 {
+                    (pu0 + (pw - 3) / 2, patch_v0 + (patch_h - 5) / 2)
+                } else {
+                    (pu0 + (pw - 5) / 2, patch_v0 + (patch_h - 3) / 2)
+                };
+                draw_text_uv(buf, lu, lv, lbl, 1, txt_col);
+            }
+        }
+
+        // Grayscale step wedge (White -> Black steps).
+        if wedge_len >= 10 {
+            let n_steps: u32 = if wedge_len >= 40 { 8 } else { 5 };
+            for si in 0..n_steps {
+                let su0 = wedge_u0 + (si * wedge_len) / n_steps;
+                let su1 = wedge_u0 + ((si + 1) * wedge_len) / n_steps;
+                let draw_u1 = if su1 > su0 + 2 { su1 - 1 } else { su1 };
+                let t = si as f32 / (n_steps.saturating_sub(1).max(1)) as f32;
+                let lum = 238.0 * (1.0 - t) + 20.0 * t;
+                let step_col = [lum, lum, (lum - 1.5).clamp(0.0, 255.0)];
+                for v in patch_v0..patch_v1 {
+                    for u in su0..draw_u1 {
+                        paint_uv(buf, u, v, step_col);
+                    }
+                }
+            }
+        }
+    };
+
+    let light_ruler = rng.gen_bool(0.65);
+    let is_cm = rng.gen_bool(0.65);
+    let draw_scale_ruler = |buf: &mut [f32], u_start: u32, sec_len: u32| {
+        if sec_len < 16 {
+            return;
+        }
+        let (bg, fg, rim) = if light_ruler {
+            ([230.0, 228.0, 222.0], [22.0, 22.0, 24.0], [160.0, 158.0, 152.0])
+        } else {
+            ([28.0, 30.0, 34.0], [234.0, 232.0, 226.0], [16.0, 18.0, 20.0])
+        };
+        for v in 0..thick {
+            for u in u_start..(u_start + sec_len) {
+                let is_rim = v == 0 || v + 1 == thick || u == u_start || u + 1 == u_start + sec_len;
+                paint_uv(buf, u, v, if is_rim { rim } else { bg });
+            }
+        }
+
+        let major_step = if is_cm {
+            (sec_len / 5).clamp(8, 28)
+        } else {
+            (sec_len / 3).clamp(12, 36)
+        };
+        let half_step = (major_step / 2).max(4);
+        let fine_step = (major_step / 5).max(2);
+
+        let tick_maj_h = ((thick as f32 * 0.55).round() as u32).clamp(3, thick.saturating_sub(2));
+        let tick_half_h = ((thick as f32 * 0.36).round() as u32).clamp(2, tick_maj_h);
+        let tick_fine_h = ((thick as f32 * 0.22).round() as u32).clamp(1, tick_half_h);
+
+        let inner_len = sec_len.saturating_sub(4);
+        let mut tick_idx = 0u32;
+        for du in 0..inner_len {
+            let u = u_start + 2 + du;
+            let th = if du % major_step == 0 {
+                let val_str = tick_idx.to_string();
+                tick_idx += 1;
+                let need_u = if edge == 0 {
+                    6
+                } else {
+                    (val_str.len() as u32) * 6 + 2
+                };
+                if thick >= 10 && du + need_u < inner_len {
+                    draw_text_uv(buf, u + 2, 1, &val_str, 1, fg);
+                }
+                tick_maj_h
+            } else if du % half_step == 0 {
+                tick_half_h
+            } else if du % fine_step == 0 {
+                tick_fine_h
+            } else {
+                0
+            };
+            if th > 0 {
+                let v0 = thick.saturating_sub(1).saturating_sub(th);
+                for v in v0..thick.saturating_sub(1) {
+                    paint_uv(buf, u, v, fg);
+                }
+            }
+        }
+        if thick >= 10 && sec_len >= 28 {
+            let unit_lbl = if is_cm { "CM" } else { "IN" };
+            let unit_u = if edge == 0 {
+                u_start + sec_len.saturating_sub(11)
+            } else {
+                u_start + sec_len.saturating_sub(13)
+            };
+            draw_text_uv(buf, unit_u, 1, unit_lbl, 1, fg);
+        }
+    };
+
+    match mode {
+        0 => draw_kodak_q13(buf, 0, span),
+        1 => draw_scale_ruler(buf, 0, span),
+        _ => {
+            let q13_len = (span * 56 / 100).max(20);
+            let gap_u = 2u32;
+            let ruler_len = span.saturating_sub(q13_len + gap_u);
+            draw_kodak_q13(buf, 0, q13_len);
+            if ruler_len >= 16 {
+                draw_scale_ruler(buf, q13_len + gap_u, ruler_len);
+            }
+        }
+    }
+
+    out.archival_colorbar_present = true;
+}
+
+/// 10. `v47` Left-edge header-graze occlusion (`x in 0.03..0.18 W`):
+///     applies a mild-to-moderate translucent glare or thumb/folder edge shadow
+///     grazing the left-edge clef/key/time-signature region while preserving
+///     residual stroke contrast `>= 0.15` so notation remains readable.
+pub fn apply_header_graze(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    prob: f32,
+    strength: f32,
+    out: &mut BandFolderParams,
+) {
+    let prob = prob.clamp(0.0, 1.0);
+    if prob <= 0.0 || w < 24 || h < 24 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_HEADER_GRAZE);
+    if rng.gen::<f32>() >= prob {
+        return;
+    }
+
+    let x_min = ((w as f32) * 0.03).floor() as u32;
+    let x_max = (((w as f32) * 0.18).ceil() as u32).min(w.saturating_sub(1));
+    if x_max <= x_min {
+        return;
+    }
+
+    // Measure contrast inside the left header strip (and wider fallback if header is blank margin)
+    // so blending strictly preserves residual stroke contrast >= 0.15.
+    let mut lumas: Vec<f32> = Vec::with_capacity(((x_max - x_min + 1) * h) as usize);
+    let step_y = (h / 160).max(1);
+    for y in (0..h).step_by(step_y as usize) {
+        for x in x_min..=x_max {
+            let idx = ((y * w + x) * 3) as usize;
+            lumas.push(0.299 * buf[idx] + 0.587 * buf[idx + 1] + 0.114 * buf[idx + 2]);
+        }
+    }
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    let (p01, p95) = if lumas.len() >= 8 {
+        let lo = lumas[lumas.len() / 100];
+        let hi = lumas[(lumas.len() * 95) / 100];
+        (lo, hi)
+    } else {
+        (0.0, 255.0)
+    };
+    let orig_contrast = ((p95 - p01) / 255.0).clamp(0.0, 1.0);
+    let max_alpha = if orig_contrast > 0.16 {
+        (1.0 - 0.18 / orig_contrast).clamp(0.0, 0.56)
+    } else if orig_contrast <= 0.04 {
+        0.28
+    } else {
+        0.0
+    };
+    if max_alpha < 0.02 {
+        return;
+    }
+
+    let s = strength.clamp(0.25, 1.0);
+    let peak_alpha = (rng.gen_range(0.28..0.52f32) * (0.72 + 0.28 * s)).min(max_alpha);
+    if peak_alpha < 0.02 {
+        return;
+    }
+
+    let roll: f32 = rng.gen();
+    let kind = if roll < 0.45 {
+        "glare"
+    } else if roll < 0.75 {
+        "thumb_shadow"
+    } else {
+        "folder_shadow"
+    };
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let x_lo_f = x_min as f32;
+    let x_hi_f = x_max as f32;
+    let span_x = (x_hi_f - x_lo_f).max(1.0);
+
+    match kind {
+        "glare" => {
+            let cx = wf * rng.gen_range(0.05..0.13);
+            let cy = hf * rng.gen_range(0.18..0.82);
+            let rx = (wf * rng.gen_range(0.035..0.075)).max(1.5);
+            let ry = (hf * rng.gen_range(0.14..0.38)).max(4.0);
+            let glare_rgb = [252.0f32, 250.0, 244.0];
+
+            let y0 = ((cy - ry * 2.2).floor().max(0.0)) as u32;
+            let y1 = ((cy + ry * 2.2).ceil() as u32).min(h.saturating_sub(1));
+            for y in y0..=y1 {
+                let dy = (y as f32 - cy) / ry;
+                for x in x_min..=x_max {
+                    let fx = x as f32;
+                    let dx = (fx - cx) / rx;
+                    let edge_fade = ((fx - x_lo_f) / (span_x * 0.16).max(1.0)).clamp(0.0, 1.0)
+                        * ((x_hi_f - fx) / (span_x * 0.18).max(1.0)).clamp(0.0, 1.0);
+                    let g = (-(dx * dx + dy * dy) * 0.85).exp() * edge_fade;
+                    let a = (peak_alpha * g).clamp(0.0, max_alpha);
+                    if a > 1e-4 {
+                        let idx = ((y * w + x) * 3) as usize;
+                        for c in 0..3 {
+                            buf[idx + c] =
+                                (buf[idx + c] * (1.0 - a) + glare_rgb[c] * a).clamp(0.0, 255.0);
+                        }
+                    }
+                }
+            }
+        }
+        "thumb_shadow" => {
+            let cy = hf * rng.gen_range(0.20..0.80);
+            let ry = (hf * rng.gen_range(0.07..0.18)).max(3.0);
+            let x_reach = wf * rng.gen_range(0.10..0.17);
+            let thumb_rgb = [66.0f32, 50.0, 42.0];
+
+            let y0 = ((cy - ry * 1.8).floor().max(0.0)) as u32;
+            let y1 = ((cy + ry * 1.8).ceil() as u32).min(h.saturating_sub(1));
+            for y in y0..=y1 {
+                let dy = (y as f32 - cy) / ry;
+                for x in x_min..=x_max {
+                    let fx = x as f32;
+                    let dx = ((fx - x_lo_f) / (x_reach - x_lo_f).max(1.0)).max(0.0);
+                    let d = dx.hypot(dy);
+                    let body = if d <= 1.0 {
+                        1.0
+                    } else {
+                        ((1.55 - d) / 0.55).clamp(0.0, 1.0)
+                    };
+                    let right_taper =
+                        ((x_hi_f - fx) / (span_x * 0.14).max(1.0)).clamp(0.0, 1.0);
+                    let a = (peak_alpha * body * body * right_taper).clamp(0.0, max_alpha);
+                    if a > 1e-4 {
+                        let idx = ((y * w + x) * 3) as usize;
+                        for c in 0..3 {
+                            buf[idx + c] =
+                                (buf[idx + c] * (1.0 - a) + thumb_rgb[c] * a).clamp(0.0, 255.0);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            // "folder_shadow": angled folder/binder flap edge shadow grazing left header zone.
+            let x_mid = wf * rng.gen_range(0.08..0.14);
+            let slope = rng.gen_range(-0.04..0.04f32);
+            let penumbra = (span_x * 0.25).max(2.0);
+            let folder_rgb = [42.0f32, 44.0, 50.0];
+            let y0 = ((hf * 0.04).floor() as u32).min(h.saturating_sub(1));
+            let y1 = ((hf * 0.96).ceil() as u32).min(h.saturating_sub(1));
+            for y in y0..=y1 {
+                let fy = y as f32;
+                let x_edge = (x_mid + slope * (fy - 0.5 * hf)).clamp(x_lo_f + 1.0, x_hi_f - 1.0);
+                let v_taper = ((fy - y0 as f32) / (hf * 0.05).max(1.0)).clamp(0.0, 1.0)
+                    * ((y1 as f32 - fy) / (hf * 0.05).max(1.0)).clamp(0.0, 1.0);
+                for x in x_min..=x_max {
+                    let fx = x as f32;
+                    let dist = fx - x_edge;
+                    let sh = if dist <= 0.0 {
+                        1.0
+                    } else {
+                        (1.0 - dist / penumbra).clamp(0.0, 1.0)
+                    };
+                    let right_taper =
+                        ((x_hi_f - fx) / (span_x * 0.12).max(1.0)).clamp(0.0, 1.0);
+                    let a = (peak_alpha * sh * sh * v_taper * right_taper).clamp(0.0, max_alpha);
+                    if a > 1e-4 {
+                        let idx = ((y * w + x) * 3) as usize;
+                        for c in 0..3 {
+                            buf[idx + c] =
+                                (buf[idx + c] * (1.0 - a) + folder_rgb[c] * a).clamp(0.0, 255.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.header_graze_present = true;
+    out.header_graze_kind = kind.to_string();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2024,6 +2679,9 @@ mod tests {
             book_block_edge: "right".to_string(),
             book_block_stripes: 5,
             book_block_width_px: 12,
+            archival_colorbar_present: true,
+            header_graze_present: true,
+            header_graze_kind: "thumb_shadow".to_string(),
         };
         let json = serde_json::to_string(&p).expect("serialize BandFolderParams");
         let back: BandFolderParams =
@@ -2333,5 +2991,275 @@ mod tests {
             }
         }
         assert!(saw_comb && saw_lyre);
+    }
+
+    #[test]
+    fn archival_colorbar_ruler_deterministic_strictly_outside_content_bbox_and_handles_shapes() {
+        for &(w, h) in &[(180u32, 220u32), (240u32, 160u32), (48u32, 48u32)] {
+            let orig = synthetic_sheet_buf(w, h);
+            let pad = if w < 64 { 10 } else { 24 };
+            let ctx = BandFolderContext {
+                avail_margins: [pad - 2, pad - 2, pad - 2, pad - 2],
+                content_bbox: Some([pad, pad, w - pad, h - pad]),
+                desk_rgb: [48.0, 44.0, 40.0],
+                strength: 0.7,
+                has_existing_binding: false,
+                has_existing_stamp: false,
+                skip_ditto_tint: false,
+                has_existing_scanner_border: false,
+            };
+            let cfg = BandFolderConfig {
+                enabled: true,
+                archival_colorbar_ruler_prob: 1.0,
+                ..BandFolderConfig::disabled()
+            };
+
+            let mut a = orig.clone();
+            let mut b = orig.clone();
+            let pa = apply_band_folder_distractors(&mut a, w, h, 31415, &cfg, &ctx);
+            let pb = apply_band_folder_distractors(&mut b, w, h, 31415, &cfg, &ctx);
+            assert_eq!(a, b);
+            assert_eq!(pa, pb);
+            assert!(pa.archival_colorbar_present);
+
+            // Strictly outside content_bbox: zero pixels modified inside [pad..=w-pad, pad..=h-pad].
+            for seed in 1u64..16 {
+                let mut buf = orig.clone();
+                let p = apply_band_folder_distractors(&mut buf, w, h, seed, &cfg, &ctx);
+                assert!(p.archival_colorbar_present);
+                for y in pad..=(h - pad) {
+                    for x in pad..=(w - pad) {
+                        let i = ((y * w + x) * 3) as usize;
+                        assert_eq!(
+                            &buf[i..i + 3],
+                            &orig[i..i + 3],
+                            "archival_colorbar touched content_bbox at ({x},{y}) for {w}x{h} seed={seed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_graze_deterministic_in_left_header_region_and_preserves_contrast() {
+        let (w, h) = (200u32, 240u32);
+        let mut orig = vec![245.0f32; (w as usize) * (h as usize) * 3];
+        // Staff lines & header strokes spanning across x in 0.03..0.18 W (6..36 px).
+        for &sy in &[40u32, 48, 56, 64, 72, 120, 128, 136, 144, 152] {
+            for x in 10..(w - 20) {
+                let i = ((sy * w + x) * 3) as usize;
+                orig[i] = 20.0;
+                orig[i + 1] = 20.0;
+                orig[i + 2] = 22.0;
+            }
+        }
+        let ctx = base_ctx(w, h);
+        let cfg = BandFolderConfig {
+            enabled: true,
+            header_graze_prob: 1.0,
+            ..BandFolderConfig::disabled()
+        };
+
+        let mut a = orig.clone();
+        let mut b = orig.clone();
+        let pa = apply_band_folder_distractors(&mut a, w, h, 4747, &cfg, &ctx);
+        let pb = apply_band_folder_distractors(&mut b, w, h, 4747, &cfg, &ctx);
+        assert_eq!(a, b);
+        assert_eq!(pa, pb);
+        assert!(pa.header_graze_present);
+
+        let mut seen_glare = false;
+        let mut seen_thumb = false;
+        let mut seen_folder = false;
+        let x_lo = ((w as f32) * 0.03).floor() as u32;
+        let x_hi = (((w as f32) * 0.18).ceil() as u32).min(w - 1);
+
+        for seed in 1u64..40 {
+            let mut buf = orig.clone();
+            let p = apply_band_folder_distractors(&mut buf, w, h, seed, &cfg, &ctx);
+            assert!(p.header_graze_present);
+            match p.header_graze_kind.as_str() {
+                "glare" => seen_glare = true,
+                "thumb_shadow" => seen_thumb = true,
+                "folder_shadow" => seen_folder = true,
+                other => panic!("unexpected header_graze_kind: {other}"),
+            }
+
+            // Pixels strictly outside x in 0.03..0.18 W must be untouched by header_graze.
+            for y in 0..h {
+                for x in (x_hi + 1)..w {
+                    let i = ((y * w + x) * 3) as usize;
+                    assert_eq!(&buf[i..i + 3], &orig[i..i + 3]);
+                }
+            }
+
+            // Residual stroke contrast in grazed region must stay >= 0.15.
+            let mut min_ink = 255.0f32;
+            let mut max_pap = 0.0f32;
+            for y in 40..=72 {
+                for x in (x_lo + 4)..x_hi {
+                    let i = ((y * w + x) * 3) as usize;
+                    let luma = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+                    if orig[i] < 50.0 {
+                        min_ink = min_ink.min(luma);
+                    } else {
+                        max_pap = max_pap.max(luma);
+                    }
+                }
+            }
+            let residual_contrast = (max_pap - min_ink) / 255.0;
+            assert!(
+                residual_contrast >= 0.15,
+                "seed {seed}: residual contrast {residual_contrast:.3} < 0.15 (max_pap={max_pap:.1}, min_ink={min_ink:.1})"
+            );
+        }
+        assert!(seen_glare && seen_thumb && seen_folder);
+    }
+
+    #[test]
+    fn header_graze_runs_before_archival_colorbar_and_vertical_labels_are_upright() {
+        // 1. Faint interior (contrast ~0.10 <= 0.16) + bright/dark outer colorbar:
+        //    since header_graze runs BEFORE archival_colorbar_ruler, header_graze sees only
+        //    the low-contrast interior and skips grazing, leaving header_graze_present == false
+        //    and keeping the colorbar strip crisp.
+        let (w, h) = (220u32, 220u32);
+        let mut faint = vec![200.0f32; (w as usize) * (h as usize) * 3];
+        for y in 40..180 {
+            for x in 24..196 {
+                if y % 8 == 0 {
+                    let i = ((y * w + x) * 3) as usize;
+                    faint[i] = 175.0;
+                    faint[i + 1] = 175.0;
+                    faint[i + 2] = 175.0;
+                }
+            }
+        }
+        let ctx_faint = BandFolderContext {
+            avail_margins: [22, 22, 22, 22],
+            content_bbox: Some([24, 24, w - 24, h - 24]),
+            desk_rgb: [48.0, 44.0, 40.0],
+            strength: 0.9,
+            has_existing_binding: false,
+            has_existing_stamp: false,
+            skip_ditto_tint: false,
+            has_existing_scanner_border: false,
+        };
+        let cfg_both = BandFolderConfig {
+            enabled: true,
+            archival_colorbar_ruler_prob: 1.0,
+            header_graze_prob: 1.0,
+            ..BandFolderConfig::disabled()
+        };
+        let params = apply_band_folder_distractors(&mut faint, w, h, 777, &cfg_both, &ctx_faint);
+        assert!(params.archival_colorbar_present);
+        assert!(
+            !params.header_graze_present,
+            "header_graze must run before archival_colorbar_ruler so outer colorbar does not inflate contrast"
+        );
+
+        // 2. Vertical side-edge (left and right) archival colorbar / ruler labels must render
+        //    upright (not 90-deg rotated or mirrored). Verify by finding a left-edge and
+        //    right-edge seed in mode 0/2 with thick >= 14 and checking that patch glyphs in
+        //    column slices are upright (never mirrored/transposed).
+        let orig = synthetic_sheet_buf(240, 320);
+        let ctx_side = BandFolderContext {
+            avail_margins: [36, 4, 36, 36], // block top (avail=4 < MIN_THICK=6), force edge 1 or 2
+            content_bbox: Some([36, 4, 240 - 36, 320 - 36]),
+            desk_rgb: [48.0, 44.0, 40.0],
+            strength: 0.7,
+            has_existing_binding: false,
+            has_existing_stamp: false,
+            skip_ditto_tint: false,
+            has_existing_scanner_border: false,
+        };
+        let mut saw_left_c = false;
+        let mut saw_right_c = false;
+        let check_upright_c_in_cyan_patch = |buf: &[f32], x_lo: u32, x_hi: u32| -> bool {
+            let mut dark_pts: Vec<(u32, u32)> = Vec::new();
+            for y in 4..(320 - 36) {
+                for x in x_lo..x_hi {
+                    let i = ((y * 240 + x) * 3) as usize;
+                    let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
+                    if r < 40.0 && g < 40.0 && b < 40.0 {
+                        // Check if surrounded vertically or horizontally by cyan ([22, 168, 214])
+                        let mut cyan_nbrs = 0;
+                        for (nx, ny) in [
+                            (x.saturating_sub(2), y),
+                            (x + 2, y),
+                            (x, y.saturating_sub(3)),
+                            (x, y + 3),
+                        ] {
+                            if nx < 240 && ny < 320 {
+                                let ni = ((ny * 240 + nx) * 3) as usize;
+                                if buf[ni] < 50.0 && buf[ni + 1] > 140.0 && buf[ni + 2] > 185.0 {
+                                    cyan_nbrs += 1;
+                                }
+                            }
+                        }
+                        if cyan_nbrs >= 2 {
+                            dark_pts.push((x, y));
+                        }
+                    }
+                }
+            }
+            if dark_pts.len() != 9 {
+                return false;
+            }
+            let min_x = dark_pts.iter().map(|p| p.0).min().unwrap();
+            let max_x = dark_pts.iter().map(|p| p.0).max().unwrap();
+            let min_y = dark_pts.iter().map(|p| p.1).min().unwrap();
+            let max_y = dark_pts.iter().map(|p| p.1).max().unwrap();
+            if max_x - min_x != 2 || max_y - min_y != 4 {
+                return false;
+            }
+            let col_counts: [usize; 3] = [
+                dark_pts.iter().filter(|p| p.0 == min_x).count(),
+                dark_pts.iter().filter(|p| p.0 == min_x + 1).count(),
+                dark_pts.iter().filter(|p| p.0 == min_x + 2).count(),
+            ];
+            col_counts == [5, 2, 2]
+        };
+
+        for seed in 1u64..200 {
+            let mut buf = orig.clone();
+            let mut out = BandFolderParams::default();
+            apply_archival_colorbar_ruler(
+                &mut buf,
+                240,
+                320,
+                seed,
+                1.0,
+                ctx_side.avail_margins,
+                ctx_side.content_bbox,
+                &mut out,
+            );
+            assert!(out.archival_colorbar_present);
+            let left_changed = (0..320).any(|y| {
+                (0..34).any(|x| {
+                    let i = ((y * 240 + x) * 3) as usize;
+                    (buf[i] - orig[i]).abs() > 1.0
+                })
+            });
+            let right_changed = (0..320).any(|y| {
+                (206..240).any(|x| {
+                    let i = ((y * 240 + x) * 3) as usize;
+                    (buf[i] - orig[i]).abs() > 1.0
+                })
+            });
+            if left_changed && !right_changed && check_upright_c_in_cyan_patch(&buf, 0, 34) {
+                saw_left_c = true;
+            }
+            if right_changed && !left_changed && check_upright_c_in_cyan_patch(&buf, 206, 240) {
+                saw_right_c = true;
+            }
+            if saw_left_c && saw_right_c {
+                break;
+            }
+        }
+        assert!(
+            saw_left_c && saw_right_c,
+            "expected upright 3x5 'C' glyph in cyan Q-13 patch on both left and right edges"
+        );
     }
 }

@@ -418,6 +418,14 @@ impl DegradeConfig {
                 "band_folder.book_block_edge_prob",
                 self.realism.band_folder.book_block_edge_prob,
             ),
+            (
+                "band_folder.archival_colorbar_ruler_prob",
+                self.realism.band_folder.archival_colorbar_ruler_prob,
+            ),
+            (
+                "band_folder.header_graze_prob",
+                self.realism.band_folder.header_graze_prob,
+            ),
             ("defocus_tail_prob", self.realism.defocus_tail_prob),
             (
                 "localized_glare_streak_prob",
@@ -5682,11 +5690,25 @@ mod tests {
                 c3.validate().is_err(),
                 "book_block_edge_prob={bad} must be rejected"
             );
+            let mut c4 = DegradeConfig::default();
+            c4.realism.band_folder.archival_colorbar_ruler_prob = bad;
+            assert!(
+                c4.validate().is_err(),
+                "archival_colorbar_ruler_prob={bad} must be rejected"
+            );
+            let mut c5 = DegradeConfig::default();
+            c5.realism.band_folder.header_graze_prob = bad;
+            assert!(
+                c5.validate().is_err(),
+                "header_graze_prob={bad} must be rejected"
+            );
         }
         let mut valid_bf = DegradeConfig::default();
         valid_bf.realism.band_folder.lyre_clip_prob = 0.35;
         valid_bf.realism.band_folder.stand_room_backdrop_prob = 1.0;
         valid_bf.realism.band_folder.book_block_edge_prob = 0.0;
+        valid_bf.realism.band_folder.archival_colorbar_ruler_prob = 1.0;
+        valid_bf.realism.band_folder.header_graze_prob = 0.5;
         assert!(valid_bf.validate().is_ok());
     }
 
@@ -5970,5 +5992,80 @@ mod tests {
             checked_rotated_tight_curls >= 1,
             "expected at least one rotated tight-mode corner curl/fold sample"
         );
+    }
+
+    #[test]
+    fn v47_archival_colorbar_and_header_graze_default_zero_bit_identical_and_opt_in_safe() {
+        // 1. Default probabilities are strictly 0.0 on disabled, variance_v65, and variance_v70.
+        for bf in [
+            BandFolderConfig::default(),
+            BandFolderConfig::disabled(),
+            BandFolderConfig::variance_v65(),
+            BandFolderConfig::variance_v70(),
+        ] {
+            assert_eq!(bf.archival_colorbar_ruler_prob, 0.0);
+            assert_eq!(bf.header_graze_prob, 0.0);
+        }
+
+        // 2. Enabling band_folder with v47 probabilities at 0.0 preserves 100% bit-identical
+        //    pixel output vs BandFolderConfig::disabled() across existing seeds.
+        let mut page = RgbImage::from_pixel(180, 220, image::Rgb([248, 246, 240]));
+        for y in (40..180).step_by(12) {
+            for x in 24..156 {
+                page.put_pixel(x, y, image::Rgb([18, 18, 20]));
+            }
+        }
+        for seed in [0u64, 42, 777, 2026] {
+            let cfg_def = cfg_base(seed, 0.65);
+            let mut cfg_bf_zero = cfg_base(seed, 0.65);
+            cfg_bf_zero.realism.band_folder = BandFolderConfig {
+                enabled: true,
+                ..BandFolderConfig::disabled()
+            };
+            let r_def = degrade_image(page.clone(), &cfg_def).unwrap();
+            let r_zero = degrade_image(page.clone(), &cfg_bf_zero).unwrap();
+            assert_eq!(r_def.image.as_raw(), r_zero.image.as_raw());
+            assert_eq!(r_def.params.band_folder, r_zero.params.band_folder);
+            assert!(!r_zero.params.band_folder.archival_colorbar_present);
+            assert!(!r_zero.params.band_folder.header_graze_present);
+        }
+
+        // 3. Opt-in 1.0 on tiny, portrait, and landscape pages is deterministic under ChaCha8,
+        //    validates cleanly, and produces valid RGB outputs without panicking.
+        for &(w, h) in &[(24u32, 24u32), (32u32, 32u32), (160u32, 240u32), (240u32, 160u32)] {
+            let mut img = RgbImage::from_pixel(w, h, image::Rgb([248, 246, 242]));
+            let pad = (w.min(h) / 5).max(3);
+            if w > pad * 2 && h > pad * 2 {
+                for y in (pad..(h - pad)).step_by(6) {
+                    for x in (w / 10).max(2)..(w - pad) {
+                        img.put_pixel(x, y, image::Rgb([18, 18, 20]));
+                    }
+                }
+            }
+            let mut cfg = cfg_base(999, 0.7);
+            cfg.scale_min = 1.0;
+            cfg.realism.band_folder = BandFolderConfig {
+                enabled: true,
+                archival_colorbar_ruler_prob: 1.0,
+                header_graze_prob: 1.0,
+                ..BandFolderConfig::disabled()
+            };
+            assert!(cfg.validate().is_ok());
+            let r1 = degrade_image(img.clone(), &cfg).unwrap();
+            let r2 = degrade_image(img, &cfg).unwrap();
+            assert_eq!(r1.image.as_raw(), r2.image.as_raw());
+            assert_eq!(r1.params.band_folder, r2.params.band_folder);
+            assert!(r1.image.width() >= 1 && r1.image.height() >= 1);
+            if w >= 160 {
+                assert!(
+                    r1.params.band_folder.archival_colorbar_present,
+                    "expected archival_colorbar_present on {w}x{h}"
+                );
+                assert!(
+                    r1.params.band_folder.header_graze_present,
+                    "expected header_graze_present on {w}x{h}"
+                );
+            }
+        }
     }
 }
