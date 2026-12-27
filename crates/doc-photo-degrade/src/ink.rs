@@ -54,14 +54,16 @@ impl PhiInkConfig {
         }
     }
 
-    /// Bounded `VARIANCE.md v6.4` `G7` defaults used by `ProfileMix::VarianceV5`.
+    /// Bounded `VARIANCE.md v6.4` / `v7.0` `G7` defaults used by `ProfileMix::VarianceV5`.
+    /// `invert_polarity_prob = 0.018` keeps offline (`1.8% + 0.75%` dark viewer = `2.55%`)
+    /// plus online (`<= 1.4%`) strictly `<= 4.0%` union cap.
     pub const fn variance_v5() -> Self {
         Self {
             enabled: true,
             m_bi_prob: 0.16,
             sdf_smin_prob: 0.20,
             chromatic_prob: 0.22,
-            invert_polarity_prob: 0.03,
+            invert_polarity_prob: 0.018,
             cross_page_verso_prob: 0.50,
             clean_anchor_prob: 0.15,
         }
@@ -1897,5 +1899,27 @@ mod tests {
             assert_eq!(out.chromatic_ink, "none");
             assert_eq!(out.verso_mode, "self_mirror");
         }
+    }
+
+    #[test]
+    fn phi_ink_variance_v5_polarity_cap_under_union_budget() {
+        let cfg = PhiInkConfig::variance_v5();
+        assert!((cfg.invert_polarity_prob - 0.018).abs() < 1e-6);
+        let (w, h) = (32u32, 32u32);
+        let base = synth(w as usize, h as usize);
+        let n = 1000u64;
+        let mut inv_n = 0u64;
+        for seed in 0..n {
+            let mut buf = base.clone();
+            let out = apply_phi_ink_physics(&mut buf, w, h, seed, 0.8, 1.0, false, &cfg, true);
+            if out.polarity == -1 {
+                inv_n += 1;
+            }
+        }
+        let inv_rate = inv_n as f32 / n as f32;
+        assert!(
+            inv_rate <= 0.028,
+            "variance_v5 offline invert_polarity rate {inv_rate:.4} too high for <=4.0% union cap"
+        );
     }
 }

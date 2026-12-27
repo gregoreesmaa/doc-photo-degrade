@@ -71,8 +71,58 @@ pub fn collect_inputs(input: &Path) -> Result<Vec<PathBuf>, String> {
     Err(format!("input not found: {}", input.display()))
 }
 
-/// SIMD bilinear resample (`fast_image_resize`, AVX2/SSE/NEON).
-pub(crate) fn resize_rgb_fir(img: RgbImage, nw: u32, nh: u32) -> Result<RgbImage, String> {
+/// 5-kernel resize diversity matching `VARIANCE.md` `G6` spectral coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeKernel {
+    Triangle,
+    CatmullRom,
+    Lanczos3,
+    Gaussian,
+    Nearest,
+}
+
+impl ResizeKernel {
+    /// Deterministic seeded selection across all 5 `G6` resize kernels:
+    /// `30%` Triangle (`Bilinear`), `22%` Gaussian, `22%` CatmullRom,
+    /// `18%` Lanczos3, `8%` Nearest.
+    pub(crate) fn from_seed(seed: u64) -> Self {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bucket = ((z >> 32) % 100) as u32;
+        if bucket < 30 {
+            Self::Triangle
+        } else if bucket < 52 {
+            Self::Gaussian
+        } else if bucket < 74 {
+            Self::CatmullRom
+        } else if bucket < 92 {
+            Self::Lanczos3
+        } else {
+            Self::Nearest
+        }
+    }
+
+    fn to_fir_alg(self) -> fast_image_resize::ResizeAlg {
+        use fast_image_resize as fir;
+        match self {
+            Self::Triangle => fir::ResizeAlg::Convolution(fir::FilterType::Bilinear),
+            Self::CatmullRom => fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom),
+            Self::Lanczos3 => fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3),
+            Self::Gaussian => fir::ResizeAlg::Convolution(fir::FilterType::Gaussian),
+            Self::Nearest => fir::ResizeAlg::Nearest,
+        }
+    }
+}
+
+/// SIMD resample (`fast_image_resize`, AVX2/SSE/NEON) using a specific `G6` kernel.
+pub(crate) fn resize_rgb_fir_with_kernel(
+    img: RgbImage,
+    nw: u32,
+    nh: u32,
+    kernel: ResizeKernel,
+) -> Result<RgbImage, String> {
     use fast_image_resize as fir;
     let (w, h) = (img.width(), img.height());
     let src = fir::images::Image::from_vec_u8(w, h, img.into_raw(), fir::PixelType::U8x3)
@@ -83,11 +133,28 @@ pub(crate) fn resize_rgb_fir(img: RgbImage, nw: u32, nh: u32) -> Result<RgbImage
         .resize(
             &src,
             &mut dst,
-            &fir::ResizeOptions::new()
-                .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Bilinear)),
+            &fir::ResizeOptions::new().resize_alg(kernel.to_fir_alg()),
         )
         .map_err(|e| format!("fir resize: {e:?}"))?;
     RgbImage::from_raw(nw, nh, dst.into_vec()).ok_or_else(|| "fir resize: bad dims".to_string())
+}
+
+/// Seeded multi-kernel SIMD resample (`fast_image_resize`, AVX2/SSE/NEON)
+/// across `Triangle` / `CatmullRom` / `Lanczos3` / `Gaussian` / `Nearest`.
+/// Guards extreme `> 2x` downscales from `Nearest` so 1-px strokes never vanish.
+pub(crate) fn resize_rgb_fir(
+    img: RgbImage,
+    nw: u32,
+    nh: u32,
+    seed: u64,
+) -> Result<RgbImage, String> {
+    let mut kernel = ResizeKernel::from_seed(seed);
+    if kernel == ResizeKernel::Nearest
+        && (img.width() > nw.saturating_mul(2) || img.height() > nh.saturating_mul(2))
+    {
+        kernel = ResizeKernel::Triangle;
+    }
+    resize_rgb_fir_with_kernel(img, nw, nh, kernel)
 }
 
 pub(crate) fn vec_to_image(buf: &[f32], w: u32, h: u32) -> RgbImage {
@@ -442,7 +509,7 @@ mod tests {
             }
         }
         let legacy = image::imageops::resize(&img, 32, 24, image::imageops::FilterType::Triangle);
-        let small = resize_rgb_fir(img, 32, 24).unwrap();
+        let small = resize_rgb_fir_with_kernel(img, 32, 24, ResizeKernel::Triangle).unwrap();
         assert_eq!((small.width(), small.height()), (32, 24));
         let drift: u64 = small
             .as_raw()
@@ -452,6 +519,47 @@ mod tests {
             .sum();
         let mean = drift as f64 / small.as_raw().len() as f64;
         assert!(mean < 2.0, "FIR vs Triangle mean drift too large: {mean}");
+    }
+
+    #[test]
+    fn fir_resize_covers_all_five_seeded_kernels() {
+        let mut img = RgbImage::from_pixel(64, 48, image::Rgb([242, 240, 236]));
+        for y in 12..36 {
+            for x in 8..56 {
+                if (x + y) % 5 == 0 {
+                    img.put_pixel(x, y, image::Rgb([18, 18, 22]));
+                }
+            }
+        }
+        let mut seen = [false; 5];
+        for seed in 0..400u64 {
+            let idx = match ResizeKernel::from_seed(seed) {
+                ResizeKernel::Triangle => 0,
+                ResizeKernel::CatmullRom => 1,
+                ResizeKernel::Lanczos3 => 2,
+                ResizeKernel::Gaussian => 3,
+                ResizeKernel::Nearest => 4,
+            };
+            seen[idx] = true;
+            let rs = resize_rgb_fir(img.clone(), 40, 30, seed).unwrap();
+            assert_eq!((rs.width(), rs.height()), (40, 30));
+        }
+        assert!(
+            seen.iter().all(|&v| v),
+            "expected all 5 G6 resize kernels to be sampled: {seen:?}"
+        );
+
+        // Distinct kernels produce distinct outputs on high-frequency edges.
+        let tri = resize_rgb_fir_with_kernel(img.clone(), 40, 30, ResizeKernel::Triangle).unwrap();
+        let cat =
+            resize_rgb_fir_with_kernel(img.clone(), 40, 30, ResizeKernel::CatmullRom).unwrap();
+        let lan = resize_rgb_fir_with_kernel(img.clone(), 40, 30, ResizeKernel::Lanczos3).unwrap();
+        let gau = resize_rgb_fir_with_kernel(img.clone(), 40, 30, ResizeKernel::Gaussian).unwrap();
+        let nea = resize_rgb_fir_with_kernel(img, 40, 30, ResizeKernel::Nearest).unwrap();
+        assert_ne!(tri.as_raw(), cat.as_raw());
+        assert_ne!(cat.as_raw(), lan.as_raw());
+        assert_ne!(lan.as_raw(), gau.as_raw());
+        assert_ne!(gau.as_raw(), nea.as_raw());
     }
 
     #[test]
@@ -577,5 +685,48 @@ mod tests {
         // Exact length check: 3*n + 1 must fail instead of silently truncating.
         let bad = [255u8; 7];
         assert!(rgb8_from_components(&bad, 2, 1, "bad").is_err());
+    }
+
+    #[test]
+    fn resize_rgb_fir_falls_back_from_nearest_to_triangle_above_2x_downscale() {
+        let nearest_seed = (0..10_000u64)
+            .find(|&s| ResizeKernel::from_seed(s) == ResizeKernel::Nearest)
+            .expect("must find a seed selecting ResizeKernel::Nearest");
+
+        // Build a 120x90 image with crisp 1-px vertical & horizontal hairlines so
+        // Nearest vs Triangle produce unmistakably different pixels.
+        let (w, h) = (120u32, 90u32);
+        let mut img = RgbImage::from_pixel(w, h, image::Rgb([250, 248, 244]));
+        for y in 0..h {
+            for x in (1..w).step_by(7) {
+                img.put_pixel(x, y, image::Rgb([15, 20, 25]));
+            }
+        }
+        for x in 0..w {
+            for y in (2..h).step_by(9) {
+                img.put_pixel(x, y, image::Rgb([20, 15, 25]));
+            }
+        }
+
+        // > 2x downscale on both axes (120x90 -> 40x30): must fall back to Triangle.
+        let down_gt2x = resize_rgb_fir(img.clone(), 40, 30, nearest_seed).unwrap();
+        let expected_tri =
+            resize_rgb_fir_with_kernel(img.clone(), 40, 30, ResizeKernel::Triangle).unwrap();
+        let raw_nearest =
+            resize_rgb_fir_with_kernel(img.clone(), 40, 30, ResizeKernel::Nearest).unwrap();
+        assert_eq!(down_gt2x.as_raw(), expected_tri.as_raw());
+        assert_ne!(down_gt2x.as_raw(), raw_nearest.as_raw());
+
+        // > 2x on a single axis only (120 > 40*2, while 90 <= 60*2): must also fall back to Triangle.
+        let down_width_gt2x = resize_rgb_fir(img.clone(), 40, 60, nearest_seed).unwrap();
+        let expected_tri_w =
+            resize_rgb_fir_with_kernel(img.clone(), 40, 60, ResizeKernel::Triangle).unwrap();
+        assert_eq!(down_width_gt2x.as_raw(), expected_tri_w.as_raw());
+
+        // Exact 2x downscale (120x90 -> 60x45): not > 2x, so Nearest is preserved.
+        let down_2x = resize_rgb_fir(img.clone(), 60, 45, nearest_seed).unwrap();
+        let expected_nea_2x =
+            resize_rgb_fir_with_kernel(img, 60, 45, ResizeKernel::Nearest).unwrap();
+        assert_eq!(down_2x.as_raw(), expected_nea_2x.as_raw());
     }
 }

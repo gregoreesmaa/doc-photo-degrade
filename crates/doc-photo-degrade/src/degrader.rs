@@ -210,7 +210,10 @@ impl DocumentProfile {
                 cfg.scale_min = 0.5;
                 cfg.jpeg_quality = None;
                 cfg.toggles = StageToggles::full();
-                cfg.realism = RealismConfig::phone();
+                cfg.realism = RealismConfig {
+                    min_base_jpeg_quality: Some(72),
+                    ..RealismConfig::phone()
+                };
                 cfg.corner_detach = CornerDetachConfig::phone();
             }
             DocumentProfile::ArchivalManuscript => {
@@ -307,6 +310,7 @@ impl DocumentProfile {
                     flat_geometry: true,
                     paper_weave: PaperWeaveProfile::photocopy(),
                     pulp_inclusions: PulpInclusionConfig::photocopy(),
+                    min_base_jpeg_quality: Some(72),
                     ..RealismConfig::flat_scanner()
                 };
                 cfg.corner_detach = CornerDetachConfig::disabled();
@@ -325,6 +329,7 @@ impl DocumentProfile {
                     archival_paper_scale: 0.75,
                     enable_gutter_emboss: true,
                     force_edge_gutter_spine: true,
+                    min_base_jpeg_quality: Some(72),
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -351,6 +356,7 @@ impl DocumentProfile {
                     enable_plate_mark: true,
                     enable_stand_ledge: true,
                     spiral_prob: crate::capture::DEFAULT_SHEET_MUSIC_SPIRAL_PROB,
+                    min_base_jpeg_quality: Some(72),
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -419,6 +425,7 @@ impl DocumentProfile {
                     archival_paper_scale: 0.70,
                     iron_gall_prob: 0.25,
                     sticky_prob: 0.0,
+                    min_base_jpeg_quality: Some(72),
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::disabled();
@@ -451,6 +458,7 @@ impl DocumentProfile {
                     skip_paper_aging: true,
                     skip_ink_degrade: true,
                     defocus_tail_prob: 0.18,
+                    min_base_jpeg_quality: Some(72),
                     band_folder: crate::band_folder::BandFolderConfig {
                         enabled: true,
                         copier_border_prob: 0.18,
@@ -639,13 +647,29 @@ impl ProfileMix {
                 // V10 enhanced viewer UI + purely geometric diagonal translucent watermark.
                 cfg.realism.viewer_ui_enhanced_v10 = true;
                 cfg.realism.diagonal_watermark_prob = 0.08;
-                // VARIANCE.md v6.5 Tier-1/Tier-2 physical band-folder & archival scan distractors.
-                let mut bf = crate::band_folder::BandFolderConfig::variance_v65();
+                // VARIANCE.md v6.5 / v7.0 Tier-1/Tier-2 physical band-folder & archival scan distractors.
+                let mut bf = crate::band_folder::BandFolderConfig::variance_v70();
                 if matches!(
                     profile,
                     DocumentProfile::BookGutterBend | DocumentProfile::LibraryOverhead
                 ) {
                     bf.comb_punch_prob = 0.0;
+                    bf.lyre_clip_prob = 0.0;
+                    bf.stand_room_backdrop_prob = 0.0;
+                    bf.book_block_edge_prob = 0.14;
+                } else if matches!(
+                    profile,
+                    DocumentProfile::ArchivalFlatbedScan | DocumentProfile::PhotocopyXerox
+                ) {
+                    bf.comb_punch_prob = 0.17;
+                    bf.lyre_clip_prob = 0.0;
+                    bf.stand_room_backdrop_prob = 0.0;
+                    bf.book_block_edge_prob = 0.08;
+                } else {
+                    bf.comb_punch_prob = 0.17;
+                    bf.lyre_clip_prob = 0.08;
+                    bf.stand_room_backdrop_prob = 0.10;
+                    bf.book_block_edge_prob = 0.08;
                 }
                 cfg.realism.band_folder = bf;
             }
@@ -2354,6 +2378,100 @@ mod tests {
         assert!(
             (0.11..=0.26).contains(&rate),
             "VarianceV5 localized glare rate on printed phone-photo draws {rate:.3} ({localized_hits}/{phone_draws}) out of ~15-20% range"
+        );
+    }
+
+    #[test]
+    fn standalone_profiles_enforce_jpeg_quality_floor_ge_72() {
+        let page = sample_doc(96, 120);
+        for profile in [
+            DocumentProfile::PhonePhoto,
+            DocumentProfile::SheetMusic,
+            DocumentProfile::CameraOnly,
+            DocumentProfile::PhotocopyXerox,
+            DocumentProfile::BookGutterBend,
+            DocumentProfile::ArchivalFlatbedScan,
+            DocumentProfile::LibraryOverhead,
+        ] {
+            let deg = Degrader::builder()
+                .backend(BackendPreference::Cpu)
+                .profile(profile)
+                .fast_banks(true)
+                .scale_min(1.0)
+                .build()
+                .unwrap();
+            assert!(
+                deg.config().realism.min_base_jpeg_quality.unwrap_or(0) >= 72,
+                "profile `{profile}` must set min_base_jpeg_quality >= 72"
+            );
+            let mut lt65 = 0usize;
+            let mut lt70 = 0usize;
+            for i in 0..32u64 {
+                let seed = 1000 + i * 17;
+                let res = deg.degrade_image(&page, seed).unwrap();
+                if res.params.jpeg_quality < 65 {
+                    lt65 += 1;
+                }
+                if res.params.jpeg_quality < 70 {
+                    lt70 += 1;
+                }
+            }
+            assert_eq!(
+                lt65, 0,
+                "standalone profile `{profile}` emitted {lt65}/32 pages with q < 65"
+            );
+            assert_eq!(
+                lt70, 0,
+                "standalone profile `{profile}` emitted {lt70}/32 pages with q < 70"
+            );
+        }
+    }
+
+    #[test]
+    fn variance_v5_comb_punch_healthy_rate_and_v70_distractors_fire() {
+        let deg = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV5)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+
+        let page = sample_doc(160, 180);
+        const N: usize = 300;
+        let mut comb_hits = 0usize;
+        let mut lyre_hits = 0usize;
+        let mut stand_room_hits = 0usize;
+        let mut book_block_hits = 0usize;
+
+        for i in 0..N {
+            let seed = 91_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+            let res = deg.degrade_image(&page, seed).unwrap();
+            let bf = &res.params.band_folder;
+            if bf.comb_punch_count > 0 {
+                comb_hits += 1;
+            }
+            if bf.lyre_clip_width_px > 0 {
+                lyre_hits += 1;
+            }
+            if bf.stand_room_present {
+                stand_room_hits += 1;
+                assert!((12.0..=34.0).contains(&bf.stand_room_stand_luma));
+            }
+            if bf.book_block_stripes > 0 {
+                book_block_hits += 1;
+                assert!((3..=8).contains(&bf.book_block_stripes));
+            }
+        }
+
+        let comb_rate = comb_hits as f64 / N as f64;
+        assert!(
+            (0.05..=0.14).contains(&comb_rate),
+            "VarianceV5 comb_punch realized rate {comb_rate:.3} ({comb_hits}/{N}) out of healthy ~0.08-0.10 window"
+        );
+        assert!(
+            lyre_hits > 0 && stand_room_hits > 0 && book_block_hits > 0,
+            "expected all 3 v7.0 distractors to fire in VarianceV5: lyre={lyre_hits}, stand_room={stand_room_hits}, book_block={book_block_hits}"
         );
     }
 }

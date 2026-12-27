@@ -406,6 +406,18 @@ impl DegradeConfig {
                 "band_folder.copier_border_prob",
                 self.realism.band_folder.copier_border_prob,
             ),
+            (
+                "band_folder.lyre_clip_prob",
+                self.realism.band_folder.lyre_clip_prob,
+            ),
+            (
+                "band_folder.stand_room_backdrop_prob",
+                self.realism.band_folder.stand_room_backdrop_prob,
+            ),
+            (
+                "band_folder.book_block_edge_prob",
+                self.realism.band_folder.book_block_edge_prob,
+            ),
             ("defocus_tail_prob", self.realism.defocus_tail_prob),
             (
                 "localized_glare_streak_prob",
@@ -1003,7 +1015,7 @@ fn degrade_image_inner(
         1.0f32
     };
     if tw != img.width() || th != img.height() {
-        img = resize_rgb_fir(img, tw, th)?;
+        img = resize_rgb_fir(img, tw, th, file_seed ^ 0x5253_5A31)?;
     }
     let (mut w, mut h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -2238,6 +2250,7 @@ fn degrade_image_inner(
     };
 
     // Paper tears: jagged edge notches carved only from quiet margins.
+    let mut carved_tears: Vec<capture::TearNotchSpec> = Vec::new();
     let n_tears = if rng.gen::<f32>() < s * 0.5 {
         rng.gen_range(1..=2)
     } else {
@@ -2264,6 +2277,12 @@ fn degrade_image_inner(
                 let depth = min_d * rng.gen_range(0.01..0.03);
                 let mask = banks::precompute_notch(along, mouth, depth);
                 banks::carve_notch_stamp(&mut buf, w, h, edge, &mask);
+                carved_tears.push(capture::TearNotchSpec {
+                    edge: edge as u8,
+                    along,
+                    mouth,
+                    depth,
+                });
                 if let Some(ref mut am) = art_mask {
                     let steps = mask.half_widths.len() as u32 - 1;
                     for si in 0..=steps {
@@ -3145,8 +3164,18 @@ fn degrade_image_inner(
         cfg.realism.dual_cct_split_prob,
     );
 
-    // --- 5c. capture optics & handling ---
-    let mut capture_p = capture::apply_with_sticky_prob(
+    // --- 5c. capture optics & handling (+ ~40% tape-mended tears) ---
+    let mended_tears: Vec<capture::TearNotchSpec> = if carved_tears.is_empty() {
+        Vec::new()
+    } else {
+        let mut tear_mend_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x5445_4152_4D45_4E44);
+        carved_tears
+            .iter()
+            .copied()
+            .filter(|_| tear_mend_rng.gen::<f32>() < 0.40)
+            .collect()
+    };
+    let (mut capture_p, extra_tear_tapes) = capture::apply_with_probs_and_tears(
         &mut buf,
         w,
         h,
@@ -3154,9 +3183,33 @@ fn degrade_image_inner(
         s,
         rescale_k,
         cfg.realism.sticky_prob,
+        capture::DEFAULT_HOLE_PROB,
+        &mended_tears,
+        file_seed,
     );
     if let Some(ref mut am) = art_mask {
         masks::stamp_capture_artifacts(am, art_w, art_h, &capture_p);
+        for (edge, th, sf, lf) in extra_tear_tapes {
+            let t = th.min(art_w.min(art_h));
+            let along = if edge.is_multiple_of(2) { art_w } else { art_h };
+            let a0 = ((sf * along as f32) as u32).min(along);
+            let a1 = ((sf + lf) * along as f32) as u32;
+            let (a0, a1) = (a0.min(along), a1.min(along).max(a0 + 1));
+            for u in 0..t {
+                for a in a0..a1 {
+                    let (px, py) = match edge % 4 {
+                        0 => (a, u),
+                        1 => (art_w.saturating_sub(1).saturating_sub(u.min(art_w - 1)), a),
+                        2 => (a, art_h.saturating_sub(1).saturating_sub(u.min(art_h - 1))),
+                        _ => (u, a),
+                    };
+                    if px < art_w && py < art_h {
+                        am[(py as usize) * (art_w as usize) + (px as usize)] |=
+                            artifact_bits::TAPE;
+                    }
+                }
+            }
+        }
     }
 
     tick!("capture");
@@ -3847,6 +3900,135 @@ fn degrade_image_inner(
     if params.viewer_ui_theme == "dark" {
         params.polarity = -1;
     }
+
+    struct CornerCurlStamp {
+        corner_idx: usize,
+        radius_px: f32,
+        quad: [(f32, f32); 4],
+    }
+    let mut corner_curl_stamp: Option<CornerCurlStamp> = None;
+    let suppress_corner_curl = (params.low_page_fill_bg != "none"
+        && params.low_page_fill_bg != "desk_wood")
+        || (!params.viewer_ui_style.is_empty() && params.viewer_ui_style != "none")
+        || params.band_folder.stand_room_present;
+    if !cfg.realism.flat_geometry
+        && s > 0.15
+        && params.fold_corner == "none"
+        && !suppress_corner_curl
+    {
+        // Edge occupancy bits: 1=left, 2=right, 4=top, 8=bottom.
+        let mut occupied_edges = 0u8;
+        if params.spiral_binding.enabled {
+            match params.spiral_binding.edge {
+                capture::SPIRAL_EDGE_LEFT => occupied_edges |= 1,
+                capture::SPIRAL_EDGE_RIGHT => occupied_edges |= 2,
+                capture::SPIRAL_EDGE_TOP => occupied_edges |= 4,
+                _ => {}
+            }
+        }
+        match params.spiral_binding_edge.as_str() {
+            "left" => occupied_edges |= 1,
+            "right" => occupied_edges |= 2,
+            "top" => occupied_edges |= 4,
+            _ => {}
+        }
+        match params.opposite_sliver_edge.as_str() {
+            "left" => occupied_edges |= 1,
+            "right" => occupied_edges |= 2,
+            _ => {}
+        }
+        if params.band_folder.comb_punch_count > 0 {
+            match params.band_folder.comb_punch_edge.as_str() {
+                "left" => occupied_edges |= 1,
+                "top" => occupied_edges |= 4,
+                _ => {}
+            }
+        }
+        match params.band_folder.book_block_edge.as_str() {
+            "left" => occupied_edges |= 1,
+            "right" => occupied_edges |= 2,
+            "bottom" => occupied_edges |= 8,
+            _ => {}
+        }
+        if params.viewer_ui_top_px > 0 {
+            occupied_edges |= 4;
+        }
+        if params.viewer_ui_bottom_px > 0 {
+            occupied_edges |= 8;
+        }
+        if params.viewer_ui_scrollbar_px > 0 {
+            occupied_edges |= 2;
+        }
+
+        let mut curl_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x434F_524E_4C49_4654);
+        if curl_rng.gen::<f32>() < s * 0.30 {
+            let candidates: Vec<usize> = (0..4usize)
+                .filter(|&c| {
+                    let c_edges = match c {
+                        0 => 1 | 4,
+                        1 => 2 | 4,
+                        2 => 2 | 8,
+                        _ => 1 | 8,
+                    };
+                    if (occupied_edges & c_edges) != 0 {
+                        return false;
+                    }
+                    let mr = match c {
+                        0 => out_avail_margins[0].min(out_avail_margins[1]),
+                        1 => out_avail_margins[2].min(out_avail_margins[1]),
+                        2 => out_avail_margins[2].min(out_avail_margins[3]),
+                        _ => out_avail_margins[0].min(out_avail_margins[3]),
+                    };
+                    mr >= 8
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let c_idx = candidates[curl_rng.gen_range(0..candidates.len())];
+                let rctx = reproject::ReprojectContext::new(&params);
+                let (q_out, r_out) = rctx.visible_page_quads_out();
+                if let Some(src_quad) =
+                    select_corner_curl_src_quad(&params.frame_mode, q_out, r_out, c_idx)
+                {
+                    let mut quad = [(0.0f32, 0.0f32); 4];
+                    for ci in 0..4 {
+                        quad[ci] = (src_quad[ci].0 as f32, src_quad[ci].1 as f32);
+                    }
+                    let qpt = quad[c_idx];
+                    if qpt.0.is_finite()
+                        && qpt.1.is_finite()
+                        && qpt.0 >= 0.0
+                        && qpt.0 <= w as f32
+                        && qpt.1 >= 0.0
+                        && qpt.1 <= h as f32
+                    {
+                        let desk_rgb = realism::desk_base_rgb(&desk_surface);
+                        let curl_out = capture::apply_corner_lift_curl(
+                            &mut buf,
+                            w,
+                            h,
+                            &mut curl_rng,
+                            c_idx,
+                            out_avail_margins,
+                            0,
+                            desk_rgb,
+                            Some(quad),
+                            out_content_bbox,
+                            s,
+                            None,
+                        );
+                        if curl_out.radius_px > 0.0 {
+                            params.fold_corner = curl_out.corner;
+                            corner_curl_stamp = Some(CornerCurlStamp {
+                                corner_idx: c_idx,
+                                radius_px: curl_out.radius_px,
+                                quad,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
     tick!("desk+sheen");
 
     let mut out_img = if tone_curve.enabled {
@@ -3883,6 +4065,17 @@ fn degrade_image_inner(
         );
         if let Some(ref mut art) = m.artifacts {
             realism::stamp_realism_masks(art, &params, &sheen, stand_ledge_px, &occluder);
+            if let Some(st) = corner_curl_stamp {
+                capture::stamp_corner_lift_curl_mask(
+                    art,
+                    w,
+                    h,
+                    st.corner_idx,
+                    st.radius_px,
+                    Some(st.quad),
+                    artifact_bits::FOLD_CREASE,
+                );
+            }
         }
         Some(m)
     } else {
@@ -3972,7 +4165,7 @@ fn run_cpu_noise_and_downscale(
         let nw = ((*w as f32 * sx) as u32).max(1);
         let nh = ((*h as f32 * sy) as u32).max(1);
         let tmp = vec_to_image(buf, *w, *h);
-        let rs = resize_rgb_fir(tmp, nw, nh)?;
+        let rs = resize_rgb_fir(tmp, nw, nh, file_seed ^ 0x5253_5A32)?;
         *w = nw;
         *h = nh;
         *buf = rs
@@ -3993,6 +4186,36 @@ fn gauss(rng: &mut ChaCha8Rng) -> f32 {
 fn clamp_buf(buf: &mut [f32]) {
     for v in buf.iter_mut() {
         *v = v.clamp(0.0, 255.0);
+    }
+}
+
+/// Select the corner-lift curl anchor quad so `"tight"` framing never anchors outside `r_out ∩ q_out`.
+fn select_corner_curl_src_quad(
+    frame_mode: &str,
+    q_out: [(f64, f64); 4],
+    r_out: [(f64, f64); 4],
+    c_idx: usize,
+) -> Option<[(f64, f64); 4]> {
+    if frame_mode == "tight" {
+        let sdf_r = geometry::QuadSdf2D::from_cw_quad(r_out);
+        let sdf_q = geometry::QuadSdf2D::from_cw_quad(q_out);
+        let q_in_r = sdf_r
+            .outside_dist_and_normal(q_out[c_idx].0, q_out[c_idx].1)
+            .0
+            <= 0.5;
+        let r_in_q = sdf_q
+            .outside_dist_and_normal(r_out[c_idx].0, r_out[c_idx].1)
+            .0
+            <= 0.5;
+        if q_in_r {
+            Some(q_out)
+        } else if r_in_q {
+            Some(r_out)
+        } else {
+            None
+        }
+    } else {
+        Some(q_out)
     }
 }
 
@@ -5438,6 +5661,33 @@ mod tests {
         let mut nan_range = DegradeConfig::default();
         nan_range.corner_detach.inset_frac_range = [f32::NAN, 0.1];
         assert!(nan_range.validate().is_err());
+
+        // Finding 5 / 7(c): validate() rejects out-of-range band_folder v7 probabilities.
+        for bad in [-0.01f32, 1.01, f32::NAN, f32::INFINITY] {
+            let mut c1 = DegradeConfig::default();
+            c1.realism.band_folder.lyre_clip_prob = bad;
+            assert!(
+                c1.validate().is_err(),
+                "lyre_clip_prob={bad} must be rejected"
+            );
+            let mut c2 = DegradeConfig::default();
+            c2.realism.band_folder.stand_room_backdrop_prob = bad;
+            assert!(
+                c2.validate().is_err(),
+                "stand_room_backdrop_prob={bad} must be rejected"
+            );
+            let mut c3 = DegradeConfig::default();
+            c3.realism.band_folder.book_block_edge_prob = bad;
+            assert!(
+                c3.validate().is_err(),
+                "book_block_edge_prob={bad} must be rejected"
+            );
+        }
+        let mut valid_bf = DegradeConfig::default();
+        valid_bf.realism.band_folder.lyre_clip_prob = 0.35;
+        valid_bf.realism.band_folder.stand_room_backdrop_prob = 1.0;
+        valid_bf.realism.band_folder.book_block_edge_prob = 0.0;
+        assert!(valid_bf.validate().is_ok());
     }
 
     #[test]
@@ -5527,5 +5777,198 @@ mod tests {
             }
         }
         assert!(tested >= 1, "expected at least one inverted-polarity seed");
+    }
+
+    #[test]
+    fn tape_mended_tears_and_corner_lift_curl_end_to_end_margin_safe() {
+        let (w, h) = (240u32, 300u32);
+        let mut page = RgbImage::from_pixel(w, h, image::Rgb([248, 246, 242]));
+        // Content centered with 48-px quiet margins on all sides.
+        for y in (60..240).step_by(14) {
+            for x in 48..192 {
+                page.put_pixel(x, y, image::Rgb([18, 18, 20]));
+            }
+        }
+        let mut tear_pages = 0usize;
+        let mut mended_tear_hits = 0usize;
+        let mut curl_or_fold_hits = 0usize;
+        for seed in 0..80u64 {
+            let mut cfg = cfg_base(seed, 0.85);
+            cfg.scale_min = 1.0;
+            cfg.masks.artifacts = true;
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            assert_eq!(res.image.width(), res.params.width);
+            assert_eq!(res.image.height(), res.params.height);
+            let art = res.masks.as_ref().and_then(|m| m.artifacts.as_ref()).unwrap();
+            let has_tear_bit = art.iter().any(|&b| (b & artifact_bits::TEAR) != 0);
+            let has_tape_bit = art.iter().any(|&b| (b & artifact_bits::TAPE) != 0);
+            if res.params.tear_count > 0 {
+                tear_pages += 1;
+                assert!(has_tear_bit, "seed {seed}: tear_count > 0 must mark TEAR mask bit");
+                // Check if TAPE overlaps/bridges TEAR neighborhood.
+                let overlap = art.iter().any(|&b| {
+                    (b & artifact_bits::TEAR) != 0 && (b & artifact_bits::TAPE) != 0
+                });
+                if overlap {
+                    mended_tear_hits += 1;
+                }
+            }
+            assert!(has_tape_bit, "seed {seed}: capture tape bit expected");
+            if res.params.fold_corner != "none" {
+                curl_or_fold_hits += 1;
+                assert!(
+                    art.iter().any(|&b| (b & artifact_bits::FOLD_CREASE) != 0),
+                    "seed {seed}: fold/curl must stamp FOLD_CREASE bit"
+                );
+            }
+        }
+        assert!(tear_pages >= 10, "expected >= 10 tear pages, got {tear_pages}");
+        assert!(
+            mended_tear_hits >= 2,
+            "expected tape-mended tear overlap hits (~40% of tear pages), got {mended_tear_hits}/{tear_pages}"
+        );
+        assert!(
+            curl_or_fold_hits >= 5,
+            "expected corner-lift curl / fold hits, got {curl_or_fold_hits}/80"
+        );
+    }
+
+    #[test]
+    fn rotated_tight_corner_curl_never_anchors_outside_r_or_q() {
+        // Case 1: Rotated tight frame with zero corner_offsets:
+        // q_out lies strictly outside r_out, while r_out lies inside q_out -> selects r_out.
+        let (w0, h0) = (240u32, 300u32);
+        let mut p = DegradeParams {
+            src_width: w0,
+            src_height: h0,
+            orig_width: w0,
+            orig_height: h0,
+            frame_mode: "tight".to_string(),
+            frame_cut_px: [14, 14, 14, 14],
+            rotation_deg: 12.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            ..Default::default()
+        };
+        let (fw, fh) = framed_dims(w0, h0, &p.frame_mode, p.frame_pad_px, p.frame_cut_px);
+        let theta = (p.rotation_deg as f64).to_radians();
+        let (w_rot, h_rot) = (
+            ((fw as f64) * theta.cos().abs() + (fh as f64) * theta.sin().abs()).ceil() as u32,
+            ((fw as f64) * theta.sin().abs() + (fh as f64) * theta.cos().abs()).ceil() as u32,
+        );
+        p.width = w_rot;
+        p.height = h_rot;
+
+        let rctx = reproject::ReprojectContext::new(&p);
+        let (q_out, r_out) = rctx.visible_page_quads_out();
+        let sdf_r = geometry::QuadSdf2D::from_cw_quad(r_out);
+        let sdf_q = geometry::QuadSdf2D::from_cw_quad(q_out);
+
+        for c_idx in 0..4usize {
+            assert!(
+                sdf_r.outside_dist_and_normal(q_out[c_idx].0, q_out[c_idx].1).0 > 0.5,
+                "expected q_out[{c_idx}] outside r_out"
+            );
+            let chosen = select_corner_curl_src_quad(&p.frame_mode, q_out, r_out, c_idx)
+                .expect("r_out corner lies inside q_out and should be chosen");
+            assert_eq!(chosen, r_out);
+            let pt = chosen[c_idx];
+            assert!(sdf_r.outside_dist_and_normal(pt.0, pt.1).0 <= 0.5);
+            assert!(sdf_q.outside_dist_and_normal(pt.0, pt.1).0 <= 0.5);
+        }
+
+        // Case 2: Rotated tight frame where ALL 4 corners of q_out lie inside [0, w_rot] x [0, h_rot]
+        // (so the old q_all_in canvas-bounds check would wrongly pick q_out), yet q_out[0] lies
+        // strictly outside r_out (and r_out[0] lies outside q_out): must return None for c_idx=0,
+        // and q_out for corners 1..4 which lie inside r_out.
+        let mut p_mixed = p.clone();
+        p_mixed.corner_offsets = [
+            [60.0, 8.0],
+            [-20.0, 20.0],
+            [-20.0, -20.0],
+            [20.0, -20.0],
+        ];
+        let rctx_m = reproject::ReprojectContext::new(&p_mixed);
+        let (qm_out, rm_out) = rctx_m.visible_page_quads_out();
+        let sdf_rm = geometry::QuadSdf2D::from_cw_quad(rm_out);
+        let sdf_qm = geometry::QuadSdf2D::from_cw_quad(qm_out);
+        assert!(
+            qm_out
+                .iter()
+                .all(|&(qx, qy)| qx >= 0.0 && qx <= w_rot as f64 && qy >= 0.0 && qy <= h_rot as f64),
+            "expected all qm_out corners inside expanded rotated canvas [0, w_rot] x [0, h_rot]: {qm_out:?}"
+        );
+        assert!(
+            sdf_rm.outside_dist_and_normal(qm_out[0].0, qm_out[0].1).0 > 0.5,
+            "expected qm_out[0] outside rm_out"
+        );
+        assert!(
+            sdf_qm.outside_dist_and_normal(rm_out[0].0, rm_out[0].1).0 > 0.5,
+            "expected rm_out[0] outside qm_out"
+        );
+        assert_eq!(
+            select_corner_curl_src_quad(&p_mixed.frame_mode, qm_out, rm_out, 0),
+            None
+        );
+        for c_idx in 1..4usize {
+            let chosen = select_corner_curl_src_quad(&p_mixed.frame_mode, qm_out, rm_out, c_idx)
+                .expect("corners 1..4 of qm_out lie inside rm_out");
+            assert_eq!(chosen, qm_out);
+            let pt = chosen[c_idx];
+            assert!(sdf_rm.outside_dist_and_normal(pt.0, pt.1).0 <= 0.5);
+            assert!(sdf_qm.outside_dist_and_normal(pt.0, pt.1).0 <= 0.5);
+        }
+
+        // Case 3: End-to-end degrade_image on rotated tight-mode samples:
+        // whenever corner curl fires, the active corner vertex must lie inside both r_out and q_out.
+        let mut page = RgbImage::from_pixel(w0, h0, image::Rgb([248, 246, 242]));
+        for y in (60..240).step_by(14) {
+            for x in 48..192 {
+                page.put_pixel(x, y, image::Rgb([18, 18, 20]));
+            }
+        }
+        let mut checked_rotated_tight_curls = 0usize;
+        for seed in 0..160u64 {
+            let mut cfg = cfg_base(seed, 0.85);
+            cfg.scale_min = 1.0;
+            let res = degrade_image(page.clone(), &cfg).unwrap();
+            if res.params.frame_mode == "tight"
+                && res.params.rotation_deg.abs() > 0.5
+                && res.params.fold_corner != "none"
+            {
+                let c_idx = match res.params.fold_corner.as_str() {
+                    "tl" => 0,
+                    "tr" => 1,
+                    "br" => 2,
+                    "bl" => 3,
+                    _ => continue,
+                };
+                let rctx_e = reproject::ReprojectContext::new(&res.params);
+                let (qe, re) = rctx_e.visible_page_quads_out();
+                if let Some(chosen) =
+                    select_corner_curl_src_quad(&res.params.frame_mode, qe, re, c_idx)
+                {
+                    let sdf_re = geometry::QuadSdf2D::from_cw_quad(re);
+                    let sdf_qe = geometry::QuadSdf2D::from_cw_quad(qe);
+                    let pt = chosen[c_idx];
+                    assert!(
+                        sdf_re.outside_dist_and_normal(pt.0, pt.1).0 <= 0.5,
+                        "seed {seed}: chosen corner anchored outside r_out"
+                    );
+                    assert!(
+                        sdf_qe.outside_dist_and_normal(pt.0, pt.1).0 <= 0.5,
+                        "seed {seed}: chosen corner anchored outside q_out"
+                    );
+                    checked_rotated_tight_curls += 1;
+                    if checked_rotated_tight_curls >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_rotated_tight_curls >= 1,
+            "expected at least one rotated tight-mode corner curl/fold sample"
+        );
     }
 }

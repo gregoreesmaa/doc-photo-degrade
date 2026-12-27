@@ -26,6 +26,9 @@ const TAG_BAND_STAMP: u64 = 0x5636_4241_4E44_5302;
 const TAG_BOOKLET_FOLD: u64 = 0x5636_424F_4F4B_4603;
 const TAG_DITTO_COPY: u64 = 0x5636_4449_5454_4F04;
 const TAG_COPIER_BORDER: u64 = 0x5636_434F_5049_4205;
+const TAG_LYRE_CLIP: u64 = 0x5637_4C59_5245_4306;
+const TAG_STAND_ROOM_BACKDROP: u64 = 0x5637_5354_414E_4407;
+const TAG_BOOK_BLOCK_EDGE: u64 = 0x5637_424B_424C_4B08;
 
 const PAPER_LUM: f32 = 241.19;
 
@@ -54,6 +57,18 @@ pub struct BandFolderConfig {
     /// Probability of adding a thin photocopier-lid black margin border along
     /// 1–2 quiet edges of a scan (`0.0..=1.0`).
     pub copier_border_prob: f32,
+    /// `VARIANCE.md v7.0`: Probability of rendering a flip-folder lyre clip tab
+    /// (top/bottom brass/chrome clip on `march_card` / small-page profiles, strictly
+    /// outside `content_bbox`) (`0.0..=1.0`).
+    pub lyre_clip_prob: f32,
+    /// `VARIANCE.md v7.0`: Probability of rendering a stand + room two-zone backdrop
+    /// (`luma 12–34` matte black music stand over textured wall/carpet behind top edge)
+    /// (`0.0..=1.0`).
+    pub stand_room_backdrop_prob: f32,
+    /// `VARIANCE.md v7.0`: Probability of rendering a book-block edge stack (`3–8` crisp
+    /// `1–2 px` alternating paper/shadow stripes along outer edge, strictly outside
+    /// outer margin) (`0.0..=1.0`).
+    pub book_block_edge_prob: f32,
 }
 
 impl Default for BandFolderConfig {
@@ -72,6 +87,9 @@ impl BandFolderConfig {
             booklet_fold_prob: 0.0,
             ditto_copy_prob: 0.0,
             copier_border_prob: 0.0,
+            lyre_clip_prob: 0.0,
+            stand_room_backdrop_prob: 0.0,
+            book_block_edge_prob: 0.0,
         }
     }
 
@@ -87,6 +105,25 @@ impl BandFolderConfig {
             booklet_fold_prob: 0.12,
             ditto_copy_prob: 0.05,
             copier_border_prob: 0.10,
+            lyre_clip_prob: 0.0,
+            stand_room_backdrop_prob: 0.0,
+            book_block_edge_prob: 0.0,
+        }
+    }
+
+    /// `VARIANCE.md v7.0` defaults extending [`Self::variance_v65`] with flip-folder
+    /// lyre clips, stand + room two-zone backdrops, and book-block edge stacks.
+    pub const fn variance_v70() -> Self {
+        Self {
+            enabled: true,
+            comb_punch_prob: 0.10,
+            band_stamp_prob: 0.08,
+            booklet_fold_prob: 0.12,
+            ditto_copy_prob: 0.05,
+            copier_border_prob: 0.10,
+            lyre_clip_prob: 0.08,
+            stand_room_backdrop_prob: 0.08,
+            book_block_edge_prob: 0.08,
         }
     }
 }
@@ -146,6 +183,39 @@ pub struct BandFolderParams {
     /// Maximum photocopier-lid black border width in pixels (`0` = off).
     #[serde(default)]
     pub copier_border_width_px: u32,
+    /// `VARIANCE.md v7.0`: Flip-folder lyre clip edge (`"none"`, `"top"`, `"bottom"`).
+    #[serde(default = "default_none")]
+    pub lyre_clip_edge: String,
+    /// `VARIANCE.md v7.0`: Flip-folder lyre clip finish (`"none"`, `"brass"`, `"chrome"`).
+    #[serde(default = "default_none")]
+    pub lyre_clip_finish: String,
+    /// `VARIANCE.md v7.0`: Flip-folder lyre clip width in pixels (`0` = off).
+    #[serde(default)]
+    pub lyre_clip_width_px: u32,
+    /// `VARIANCE.md v7.0`: Flip-folder lyre clip inward depth in pixels (`0` = off).
+    #[serde(default)]
+    pub lyre_clip_depth_px: u32,
+    /// `VARIANCE.md v7.0`: Whether stand + room two-zone backdrop was applied.
+    #[serde(default)]
+    pub stand_room_present: bool,
+    /// `VARIANCE.md v7.0`: Room zone texture behind top edge (`"none"`, `"textured_wall"`, `"textured_carpet"`).
+    #[serde(default = "default_none")]
+    pub stand_room_wall_kind: String,
+    /// `VARIANCE.md v7.0`: Matte black music stand luma (`0.0` = off, `12.0..=34.0` when active).
+    #[serde(default)]
+    pub stand_room_stand_luma: f32,
+    /// `VARIANCE.md v7.0`: Top backdrop region height in pixels (`0` = off).
+    #[serde(default)]
+    pub stand_room_top_px: u32,
+    /// `VARIANCE.md v7.0`: Book-block edge stack edge (`"none"`, `"left"`, `"right"`, `"bottom"`).
+    #[serde(default = "default_none")]
+    pub book_block_edge: String,
+    /// `VARIANCE.md v7.0`: Number of paper/shadow stripe pairs (`0` = off, `3..=8` when active).
+    #[serde(default)]
+    pub book_block_stripes: u32,
+    /// `VARIANCE.md v7.0`: Total book-block edge stack thickness in pixels (`0` = off).
+    #[serde(default)]
+    pub book_block_width_px: u32,
 }
 
 fn default_none() -> String {
@@ -172,6 +242,17 @@ impl Default for BandFolderParams {
             ditto_hue_shift: 0.0,
             copier_border_edges: 0,
             copier_border_width_px: 0,
+            lyre_clip_edge: default_none(),
+            lyre_clip_finish: default_none(),
+            lyre_clip_width_px: 0,
+            lyre_clip_depth_px: 0,
+            stand_room_present: false,
+            stand_room_wall_kind: default_none(),
+            stand_room_stand_luma: 0.0,
+            stand_room_top_px: 0,
+            book_block_edge: default_none(),
+            book_block_stripes: 0,
+            book_block_width_px: 0,
         }
     }
 }
@@ -256,7 +337,23 @@ pub fn apply_band_folder_distractors(
         );
     }
 
-    // 4. Spiral / comb-binding punch holes along left OR top quiet margin.
+    // 4. Stand + room two-zone backdrop (`luma 12–34` matte black stand over textured wall/carpet).
+    let stand_bands = if cfg.stand_room_backdrop_prob > 0.0 {
+        apply_stand_room_backdrop(
+            buf,
+            w,
+            h,
+            file_seed,
+            cfg.stand_room_backdrop_prob,
+            ctx.avail_margins,
+            ctx.content_bbox,
+            &mut out,
+        )
+    } else {
+        [0; 4]
+    };
+
+    // 5. Spiral / comb-binding punch holes along left OR top quiet paper margin.
     if !ctx.has_existing_binding && cfg.comb_punch_prob > 0.0 {
         apply_comb_punch_holes(
             buf,
@@ -265,13 +362,49 @@ pub fn apply_band_folder_distractors(
             file_seed,
             cfg.comb_punch_prob,
             [ctx.avail_margins[0], ctx.avail_margins[1]],
+            stand_bands,
             ctx.desk_rgb,
             &mut out,
         );
     }
 
-    // 5. Photocopier-lid black margin border along 1–2 quiet edges.
-    if !ctx.has_existing_scanner_border && cfg.copier_border_prob > 0.0 {
+    // 6. Book-block edge stack (`3–8` crisp `1–2 px` alternating paper/shadow stripes).
+    if cfg.book_block_edge_prob > 0.0 {
+        let avoid_edge = (out.comb_punch_count > 0).then(|| out.comb_punch_edge.clone());
+        apply_book_block_edge(
+            buf,
+            w,
+            h,
+            file_seed,
+            cfg.book_block_edge_prob,
+            ctx.avail_margins,
+            ctx.content_bbox,
+            stand_bands,
+            avoid_edge.as_deref(),
+            &mut out,
+        );
+    }
+
+    // 7. Flip-folder lyre clip tab (top/bottom brass/chrome clip, strictly outside content_bbox).
+    if cfg.lyre_clip_prob > 0.0 {
+        let avoid_top = out.comb_punch_count > 0 && out.comb_punch_edge == "top";
+        apply_flip_folder_lyre_clip(
+            buf,
+            w,
+            h,
+            file_seed,
+            cfg.lyre_clip_prob,
+            ctx.avail_margins,
+            ctx.content_bbox,
+            stand_bands,
+            avoid_top,
+            &mut out,
+        );
+    }
+
+    // 8. Photocopier-lid black margin border along 1–2 quiet edges.
+    if !ctx.has_existing_scanner_border && !out.stand_room_present && cfg.copier_border_prob > 0.0
+    {
         let _ = apply_copier_lid_border(
             buf,
             w,
@@ -286,10 +419,11 @@ pub fn apply_band_folder_distractors(
     out
 }
 
-/// 1. Spiral / comb-binding punch holes along `left` OR `top` quiet margin.
+/// 1. Spiral / comb-binding punch holes along `left` OR `top` quiet paper margin.
 ///
 /// Renders a regular row of dark rounded-rect or circular comb perforations with
-/// a subtle inner depth shadow and paper-cut rim, strictly inside `[0, inset_px)`.
+/// a subtle inner depth shadow and paper-cut rim, anchored to the paper edge
+/// (`stand_bands`) and strictly inside `[paper_edge, paper_edge + inset_px)`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_comb_punch_holes(
     buf: &mut [f32],
@@ -298,6 +432,7 @@ pub fn apply_comb_punch_holes(
     file_seed: u64,
     prob: f32,
     avail_lt: [u32; 2],
+    stand_bands: [u32; 4],
     desk_rgb: [f32; 3],
     out: &mut BandFolderParams,
 ) {
@@ -311,27 +446,53 @@ pub fn apply_comb_punch_holes(
     }
 
     const MIN_MARGIN_PX: u32 = 6;
+    let avail_left = avail_lt[0].saturating_sub(stand_bands[0]);
+    let avail_top = avail_lt[1].saturating_sub(stand_bands[1]);
     // Bias left edge (75%) for BigBand spiral-bound folders, top edge (25%) for top-bound pads.
     let prefer_left = rng.gen::<f32>() < 0.75;
-    let is_top = if prefer_left && avail_lt[0] >= MIN_MARGIN_PX {
+    let is_top = if prefer_left && avail_left >= MIN_MARGIN_PX {
         false
-    } else if !prefer_left && avail_lt[1] >= MIN_MARGIN_PX {
+    } else if !prefer_left && avail_top >= MIN_MARGIN_PX {
         true
-    } else if avail_lt[0] >= MIN_MARGIN_PX {
+    } else if avail_left >= MIN_MARGIN_PX {
         false
-    } else if avail_lt[1] >= MIN_MARGIN_PX {
+    } else if avail_top >= MIN_MARGIN_PX {
         true
     } else {
         return;
     };
 
-    let avail = if is_top { avail_lt[1] } else { avail_lt[0] };
-    let min_dim = w.min(h) as f32;
-    let span = if is_top { w as f32 } else { h as f32 };
+    let (avail, paper_u0, v_start, v_end) = if is_top {
+        (
+            avail_top,
+            stand_bands[1],
+            stand_bands[0],
+            w.saturating_sub(stand_bands[2]),
+        )
+    } else {
+        (
+            avail_left,
+            stand_bands[0],
+            stand_bands[1],
+            h.saturating_sub(stand_bands[3]),
+        )
+    };
+    let span_v = v_end.saturating_sub(v_start);
+    if span_v < 24 {
+        return;
+    }
+    let paper_w = w.saturating_sub(stand_bands[0] + stand_bands[2]);
+    let paper_h = h.saturating_sub(stand_bands[1] + stand_bands[3]);
+    let min_dim = paper_w.min(paper_h) as f32;
+    let span = span_v as f32;
 
     let want_inset = (min_dim * rng.gen_range(0.024..0.048)).clamp(MIN_MARGIN_PX as f32, 72.0);
     let inset_px = want_inset.min(avail as f32);
-    let max_u = (inset_px.floor() as u32).min(if is_top { h } else { w });
+    let max_u = (inset_px.floor() as u32).min(if is_top {
+        h.saturating_sub(paper_u0)
+    } else {
+        w.saturating_sub(paper_u0)
+    });
     if max_u < MIN_MARGIN_PX {
         return;
     }
@@ -357,17 +518,16 @@ pub fn apply_comb_punch_holes(
         (desk_rgb[2] * 0.42 + 16.0).clamp(14.0, 62.0),
     ];
 
-    let dim_v = if is_top { w } else { h };
     let mut rendered_holes = 0u32;
 
     for hi in 0..n_holes {
-        let vc = (hi as f32 + 1.0) * pitch;
-        if vc + ry + 2.0 >= dim_v as f32 || vc - ry - 2.0 < 0.0 {
+        let vc = v_start as f32 + (hi as f32 + 1.0) * pitch;
+        if vc + ry + 2.0 >= v_end as f32 || vc - ry - 2.0 < v_start as f32 {
             continue;
         }
         rendered_holes += 1;
-        let v0 = ((vc - ry - 2.5).floor().max(0.0)) as u32;
-        let v1 = ((vc + ry + 2.5).ceil() as u32).min(dim_v.saturating_sub(1));
+        let v0 = ((vc - ry - 2.5).floor().max(v_start as f32)) as u32;
+        let v1 = ((vc + ry + 2.5).ceil() as u32).min(v_end.saturating_sub(1));
         let u0 = ((hole_u - rx - 2.5).floor().max(0.0)) as u32;
         let u1 = ((hole_u + rx + 2.5).ceil() as u32).min(max_u.saturating_sub(1));
 
@@ -392,7 +552,11 @@ pub fn apply_comb_punch_holes(
                     (du / rx).hypot(dv / ry)
                 };
 
-                let (px, py) = if is_top { (v_i, u_i) } else { (u_i, v_i) };
+                let (px, py) = if is_top {
+                    (v_i, paper_u0 + u_i)
+                } else {
+                    (paper_u0 + u_i, v_i)
+                };
                 let idx = ((py * w + px) * 3) as usize;
 
                 if d_hole <= 1.08 {
@@ -924,6 +1088,609 @@ pub fn apply_copier_lid_border(
     edge_widths
 }
 
+#[inline]
+fn outside_content_bbox(x: u32, y: u32, content_bbox: Option<[u32; 4]>) -> bool {
+    match content_bbox {
+        Some([bx0, by0, bx1, by1]) => x < bx0 || x > bx1 || y < by0 || y > by1,
+        None => true,
+    }
+}
+
+/// 6. `VARIANCE.md v7.0` Stand + room two-zone backdrop (`luma 12–34` matte black
+///    music stand over textured wall/carpet behind top edge, matching `MIDWESTERN NIGHTS DREAM`).
+///
+/// Strictly clamped to `avail_margins` and strictly outside `content_bbox`, leaving
+/// a thin crisp paper edge shadow between the sheet and stand. Returns applied
+/// outer backdrop widths `[left, top, right, bottom]`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_stand_room_backdrop(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    prob: f32,
+    avail_margins: [u32; 4],
+    content_bbox: Option<[u32; 4]>,
+    out: &mut BandFolderParams,
+) -> [u32; 4] {
+    let prob = prob.clamp(0.0, 1.0);
+    if prob <= 0.0 || w < 32 || h < 32 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return [0; 4];
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_STAND_ROOM_BACKDROP);
+    if rng.gen::<f32>() >= prob {
+        return [0; 4];
+    }
+
+    let (space_l, space_t, space_r, space_b) = match content_bbox {
+        Some([bx0, by0, bx1, by1]) => (
+            avail_margins[0].min(bx0),
+            avail_margins[1].min(by0),
+            avail_margins[2].min(w.saturating_sub(1).saturating_sub(bx1)),
+            avail_margins[3].min(h.saturating_sub(1).saturating_sub(by1)),
+        ),
+        None => (
+            avail_margins[0],
+            avail_margins[1],
+            avail_margins[2],
+            avail_margins[3],
+        ),
+    };
+
+    if space_t < 8 {
+        return [0; 4];
+    }
+
+    let paper_gap_t = ((space_t as f32) * 0.20).round().max(2.0) as u32;
+    let band_t = space_t.saturating_sub(paper_gap_t).max(6);
+    if band_t >= space_t {
+        return [0; 4];
+    }
+
+    let band_l = if space_l >= 8 {
+        ((space_l as f32) * rng.gen_range(0.45..0.70))
+            .round()
+            .min(space_l.saturating_sub(2) as f32) as u32
+    } else {
+        0
+    };
+    let band_r = if space_r >= 8 {
+        ((space_r as f32) * rng.gen_range(0.45..0.70))
+            .round()
+            .min(space_r.saturating_sub(2) as f32) as u32
+    } else {
+        0
+    };
+    let band_b = if space_b >= 8 {
+        ((space_b as f32) * rng.gen_range(0.32..0.55))
+            .round()
+            .min(space_b.saturating_sub(2) as f32) as u32
+    } else {
+        0
+    };
+
+    let stand_luma_base = rng.gen_range(16.0..28.0f32);
+    let is_carpet = rng.gen_bool(0.45);
+    let wall_kind = if is_carpet {
+        "textured_carpet"
+    } else {
+        "textured_wall"
+    };
+    let room_base: [f32; 3] = if is_carpet {
+        match rng.gen_range(0..3) {
+            0 => [102.0, 94.0, 86.0],  // taupe loop carpet
+            1 => [84.0, 88.0, 96.0],   // slate rehearsal carpet
+            _ => [118.0, 104.0, 88.0], // warm oatmeal carpet
+        }
+    } else {
+        match rng.gen_range(0..3) {
+            0 => [194.0, 186.0, 170.0], // warm cream drywall
+            1 => [176.0, 178.0, 172.0], // muted sage/gray plaster
+            _ => [186.0, 168.0, 148.0], // warm beige wall
+        }
+    };
+
+    let split_frac = rng.gen_range(0.38..0.58f32);
+    let tilt_stand = rng.gen_range(-2.2..2.2f32);
+    let seed32 = (file_seed as u32) ^ 0x57AD_2026;
+
+    let paper_x0 = band_l.min(w);
+    let paper_x1 = w.saturating_sub(band_r).max(paper_x0);
+    let paper_y0 = band_t.min(h);
+    let paper_y1 = h.saturating_sub(band_b).max(paper_y0);
+
+    let paint_backdrop_px = |buf: &mut [f32], x: u32, y: u32| {
+        if !outside_content_bbox(x, y, content_bbox) {
+            return;
+        }
+        let fy = y as f32;
+        let nx = x as f32 / w as f32 - 0.5;
+        let y_split = ((band_t as f32) * split_frac + tilt_stand * nx)
+            .clamp(2.0, (band_t.saturating_sub(2)).max(2) as f32);
+
+        let h1 = ((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263) ^ seed32) >> 16) & 255;
+        let n_fine = h1 as f32 / 255.0 - 0.5;
+        let h2 = (((x / 3).wrapping_mul(1103515245)
+            ^ (y / 3).wrapping_mul(2654435761)
+            ^ seed32)
+            >> 16)
+            & 255;
+        let n_coarse = h2 as f32 / 255.0 - 0.5;
+
+        // Matte black music stand pixel strictly in luma [12.0, 34.0].
+        let rim_bump = if (fy - y_split).abs() < 1.5 { 2.8 } else { 0.0 };
+        let stand_v =
+            (stand_luma_base + n_fine * 5.0 + n_coarse * 2.5 + rim_bump).clamp(12.5, 33.5);
+        let stand_rgb = [
+            (stand_v - 0.4).clamp(12.0, 34.0),
+            stand_v.clamp(12.0, 34.0),
+            (stand_v + 0.9).clamp(12.0, 34.0),
+        ];
+
+        let col = if fy < y_split + 1.2 {
+            // Zone 2: textured room wall or carpet behind top edge.
+            let room_rgb = if is_carpet {
+                let weave = ((x.wrapping_add(y) & 3) as f32 - 1.5) * 2.4;
+                let delta = n_fine * 16.0 + n_coarse * 14.0 + weave;
+                [
+                    (room_base[0] + delta).clamp(48.0, 175.0),
+                    (room_base[1] + delta * 0.96).clamp(46.0, 170.0),
+                    (room_base[2] + delta * 0.92).clamp(44.0, 165.0),
+                ]
+            } else {
+                let grad = (0.5 - fy / (band_t as f32).max(1.0)) * 10.0;
+                let stipple = n_fine * 7.5 + n_coarse * 6.5 + grad;
+                [
+                    (room_base[0] + stipple).clamp(110.0, 232.0),
+                    (room_base[1] + stipple).clamp(106.0, 228.0),
+                    (room_base[2] + stipple * 0.95).clamp(96.0, 220.0),
+                ]
+            };
+            if fy <= y_split - 0.6 {
+                room_rgb
+            } else {
+                let t = ((fy - (y_split - 0.6)) / 1.8).clamp(0.0, 1.0);
+                [
+                    room_rgb[0] * (1.0 - t) + stand_rgb[0] * t,
+                    room_rgb[1] * (1.0 - t) + stand_rgb[1] * t,
+                    room_rgb[2] * (1.0 - t) + stand_rgb[2] * t,
+                ]
+            }
+        } else {
+            stand_rgb
+        };
+
+        let idx = ((y * w + x) * 3) as usize;
+        for c in 0..3 {
+            buf[idx + c] = col[c].clamp(0.0, 255.0);
+        }
+    };
+
+    // 1. Top backdrop band (`0..paper_y0`).
+    for y in 0..paper_y0 {
+        for x in 0..w {
+            paint_backdrop_px(buf, x, y);
+        }
+    }
+
+    // 2. Middle rows (`paper_y0..paper_y1`): left/right backdrop bands + 2-px sheet drop shadow.
+    let top_shadow_y1 = (paper_y0 + 2).min(space_t).min(paper_y1);
+    let left_shadow_x1 = if band_l > 0 {
+        (paper_x0 + 2).min(space_l).min(paper_x1)
+    } else {
+        paper_x0
+    };
+    for y in paper_y0..paper_y1 {
+        for x in 0..paper_x0 {
+            paint_backdrop_px(buf, x, y);
+        }
+        let shadow_x1 = if y < top_shadow_y1 {
+            paper_x1
+        } else {
+            left_shadow_x1
+        };
+        for x in paper_x0..shadow_x1 {
+            if !outside_content_bbox(x, y, content_bbox) {
+                continue;
+            }
+            let idx = ((y * w + x) * 3) as usize;
+            for c in 0..3 {
+                buf[idx + c] = (buf[idx + c] * 0.90).clamp(0.0, 255.0);
+            }
+        }
+        for x in paper_x1..w {
+            paint_backdrop_px(buf, x, y);
+        }
+    }
+
+    // 3. Bottom backdrop band (`paper_y1..h`).
+    for y in paper_y1..h {
+        for x in 0..w {
+            paint_backdrop_px(buf, x, y);
+        }
+    }
+
+    out.stand_room_present = true;
+    out.stand_room_wall_kind = wall_kind.to_string();
+    out.stand_room_stand_luma = stand_luma_base;
+    out.stand_room_top_px = band_t;
+    [band_l, band_t, band_r, band_b]
+}
+
+/// 7. `VARIANCE.md v7.0` Book-block edge stack (`3–8` crisp `1–2 px` alternating
+///    paper/shadow stripes along outer edge, strictly outside outer margin & `content_bbox`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_book_block_edge(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    prob: f32,
+    avail_margins: [u32; 4],
+    content_bbox: Option<[u32; 4]>,
+    stand_bands: [u32; 4],
+    avoid_edge: Option<&str>,
+    out: &mut BandFolderParams,
+) {
+    let prob = prob.clamp(0.0, 1.0);
+    if prob <= 0.0 || w < 32 || h < 32 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_BOOK_BLOCK_EDGE);
+    if rng.gen::<f32>() >= prob {
+        return;
+    }
+
+    let edge_avail = |edge: &str| -> u32 {
+        let (avail, offset, bbox_space) = match edge {
+            "left" => (
+                avail_margins[0],
+                stand_bands[0],
+                content_bbox.map_or(avail_margins[0], |b| b[0]),
+            ),
+            "right" => (
+                avail_margins[2],
+                stand_bands[2],
+                content_bbox.map_or(avail_margins[2], |b| w.saturating_sub(1).saturating_sub(b[2])),
+            ),
+            "bottom" => (
+                avail_margins[3],
+                stand_bands[3],
+                content_bbox.map_or(avail_margins[3], |b| h.saturating_sub(1).saturating_sub(b[3])),
+            ),
+            _ => (0, 0, 0),
+        };
+        avail.min(bbox_space).saturating_sub(offset)
+    };
+
+    let roll: f32 = rng.gen();
+    let order = if roll < 0.60 {
+        ["right", "left", "bottom"]
+    } else if roll < 0.88 {
+        ["left", "right", "bottom"]
+    } else {
+        ["bottom", "right", "left"]
+    };
+
+    let chosen = order
+        .into_iter()
+        .filter(|&e| Some(e) != avoid_edge)
+        .find(|&e| edge_avail(e) >= 6)
+        .or_else(|| order.into_iter().find(|&e| edge_avail(e) >= 6));
+
+    let Some(edge) = chosen else {
+        return;
+    };
+    let avail = edge_avail(edge);
+    let max_stack_w = if avail >= 10 {
+        avail.saturating_sub(2)
+    } else {
+        avail
+    };
+    if max_stack_w < 6 {
+        return;
+    }
+
+    // Build 3..=8 alternating 1..=2 px paper / 1..=2 px shadow stripes, fitting within max_stack_w.
+    let target_stripes = rng.gen_range(3u32..=8u32);
+    let mut stripe_widths: Vec<(u32, u32)> = Vec::with_capacity(target_stripes as usize);
+    let mut total_w = 0u32;
+    for _ in 0..target_stripes {
+        let pw = if total_w + 4 <= max_stack_w && rng.gen_bool(0.45) {
+            2
+        } else {
+            1
+        };
+        let sw = if total_w + pw + 2 <= max_stack_w && rng.gen_bool(0.35) {
+            2
+        } else {
+            1
+        };
+        if total_w + pw + sw > max_stack_w {
+            break;
+        }
+        stripe_widths.push((pw, sw));
+        total_w += pw + sw;
+    }
+    while stripe_widths.len() < 3 && total_w + 2 <= max_stack_w {
+        stripe_widths.push((1, 1));
+        total_w += 2;
+    }
+    if stripe_widths.len() < 3 {
+        return;
+    }
+
+    // Expand stripe pattern into per-pixel luma offsets from outer edge inward.
+    let mut pattern: Vec<bool> = Vec::with_capacity(total_w as usize);
+    for &(pw, sw) in &stripe_widths {
+        pattern.extend(std::iter::repeat_n(false, sw as usize));
+        pattern.extend(std::iter::repeat_n(true, pw as usize));
+    }
+
+    let seed32 = (file_seed as u32) ^ 0xB00B_1E55;
+    let y_start = stand_bands[1];
+    let y_end = h.saturating_sub(stand_bands[3]);
+    let x_start = stand_bands[0];
+    let x_end = w.saturating_sub(stand_bands[2]);
+
+    match edge {
+        "left" => {
+            let base = stand_bands[0];
+            for y in y_start..y_end {
+                for (d, &is_paper) in pattern.iter().enumerate() {
+                    let x = base + d as u32;
+                    if x >= w || !outside_content_bbox(x, y, content_bbox) {
+                        continue;
+                    }
+                    let micro = (((x.wrapping_mul(31) ^ y.wrapping_mul(19) ^ seed32) >> 16)
+                        & 15) as f32
+                        - 7.5;
+                    let fade = d as f32 / (total_w as f32).max(1.0);
+                    let lum = if is_paper {
+                        224.0 + 16.0 * fade + micro * 0.55
+                    } else {
+                        102.0 + 38.0 * fade + micro * 0.65
+                    };
+                    let idx = ((y * w + x) * 3) as usize;
+                    buf[idx] = (lum + 2.0).clamp(0.0, 255.0);
+                    buf[idx + 1] = lum.clamp(0.0, 255.0);
+                    buf[idx + 2] = (lum - 4.0).clamp(0.0, 255.0);
+                }
+            }
+        }
+        "right" => {
+            let base = w.saturating_sub(1).saturating_sub(stand_bands[2]);
+            for y in y_start..y_end {
+                for (d, &is_paper) in pattern.iter().enumerate() {
+                    if (d as u32) > base {
+                        break;
+                    }
+                    let x = base - d as u32;
+                    if !outside_content_bbox(x, y, content_bbox) {
+                        continue;
+                    }
+                    let micro = (((x.wrapping_mul(31) ^ y.wrapping_mul(19) ^ seed32) >> 16)
+                        & 15) as f32
+                        - 7.5;
+                    let fade = d as f32 / (total_w as f32).max(1.0);
+                    let lum = if is_paper {
+                        224.0 + 16.0 * fade + micro * 0.55
+                    } else {
+                        102.0 + 38.0 * fade + micro * 0.65
+                    };
+                    let idx = ((y * w + x) * 3) as usize;
+                    buf[idx] = (lum + 2.0).clamp(0.0, 255.0);
+                    buf[idx + 1] = lum.clamp(0.0, 255.0);
+                    buf[idx + 2] = (lum - 4.0).clamp(0.0, 255.0);
+                }
+            }
+        }
+        _ => {
+            // "bottom"
+            let base = h.saturating_sub(1).saturating_sub(stand_bands[3]);
+            for (d, &is_paper) in pattern.iter().enumerate() {
+                if (d as u32) > base {
+                    break;
+                }
+                let y = base - d as u32;
+                let fade = d as f32 / (total_w as f32).max(1.0);
+                for x in x_start..x_end {
+                    if !outside_content_bbox(x, y, content_bbox) {
+                        continue;
+                    }
+                    let micro = (((x.wrapping_mul(31) ^ y.wrapping_mul(19) ^ seed32) >> 16)
+                        & 15) as f32
+                        - 7.5;
+                    let lum = if is_paper {
+                        224.0 + 16.0 * fade + micro * 0.55
+                    } else {
+                        102.0 + 38.0 * fade + micro * 0.65
+                    };
+                    let idx = ((y * w + x) * 3) as usize;
+                    buf[idx] = (lum + 2.0).clamp(0.0, 255.0);
+                    buf[idx + 1] = lum.clamp(0.0, 255.0);
+                    buf[idx + 2] = (lum - 4.0).clamp(0.0, 255.0);
+                }
+            }
+        }
+    }
+
+    out.book_block_edge = edge.to_string();
+    out.book_block_stripes = stripe_widths.len() as u32;
+    out.book_block_width_px = total_w;
+}
+
+/// 8. `VARIANCE.md v7.0` Flip-folder lyre clip tab (top/bottom brass/chrome clip
+///    on `march_card` / small-page profiles, anchored to paper edge via `stand_bands`
+///    and strictly outside `content_bbox`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_flip_folder_lyre_clip(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    prob: f32,
+    avail_margins: [u32; 4],
+    content_bbox: Option<[u32; 4]>,
+    stand_bands: [u32; 4],
+    avoid_top: bool,
+    out: &mut BandFolderParams,
+) {
+    let prob = prob.clamp(0.0, 1.0);
+    if prob <= 0.0 || w < 32 || h < 32 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_LYRE_CLIP);
+    if rng.gen::<f32>() >= prob {
+        return;
+    }
+
+    let raw_top = content_bbox.map_or(avail_margins[1], |b| avail_margins[1].min(b[1]));
+    let raw_bot = content_bbox.map_or(avail_margins[3], |b| {
+        avail_margins[3].min(h.saturating_sub(1).saturating_sub(b[3]))
+    });
+    let top_space = raw_top.saturating_sub(stand_bands[1]);
+    let bot_space = raw_bot.saturating_sub(stand_bands[3]);
+
+    let prefer_top = !avoid_top && rng.gen::<f32>() < 0.75;
+    let is_top = if prefer_top && top_space >= 6 {
+        true
+    } else if !prefer_top && bot_space >= 6 {
+        false
+    } else if top_space >= 6 {
+        true
+    } else if bot_space >= 6 {
+        false
+    } else {
+        return;
+    };
+
+    let max_space = if is_top { top_space } else { bot_space };
+    let paper_h = h.saturating_sub(stand_bands[1] + stand_bands[3]);
+    let paper_w = w.saturating_sub(stand_bands[0] + stand_bands[2]);
+    let want_depth = ((paper_h as f32) * rng.gen_range(0.036..0.072)).round();
+    let clip_depth = (want_depth as u32).clamp(4, max_space.saturating_sub(2).max(4));
+    let shadow_pad = 2u32.min(max_space.saturating_sub(clip_depth));
+
+    let clip_w = ((paper_w as f32) * rng.gen_range(0.09..0.16))
+        .round()
+        .clamp(12.0, (paper_w as f32 * 0.28).max(12.0)) as u32;
+    let half_w = (clip_w as f32) * 0.5;
+    let paper_x0 = stand_bands[0] as f32;
+    let paper_x1 = w.saturating_sub(stand_bands[2]) as f32;
+    let cx = paper_x0 + (paper_w as f32) * rng.gen_range(0.42..0.58);
+    let cx = cx.clamp(
+        paper_x0 + half_w + 3.0,
+        (paper_x1 - half_w - 3.0).max(paper_x0 + half_w + 3.0),
+    );
+
+    let is_brass = rng.gen_bool(0.55);
+    let (base_col, hi_col, rim_col) = if is_brass {
+        (
+            [188.0f32, 152.0, 68.0],
+            [238.0f32, 214.0, 130.0],
+            [92.0f32, 70.0, 24.0],
+        )
+    } else {
+        (
+            [168.0f32, 174.0, 182.0],
+            [234.0f32, 240.0, 248.0],
+            [68.0f32, 74.0, 82.0],
+        )
+    };
+
+    let total_reach = clip_depth + shadow_pad;
+    let x0 = (cx - half_w - 3.0).floor().max(paper_x0) as u32;
+    let x1 = ((cx + half_w + 3.0).ceil() as u32).min(w.saturating_sub(stand_bands[2]).saturating_sub(1));
+    let (y0, y1) = if is_top {
+        let start = stand_bands[1];
+        let end = (start + total_reach.min(max_space))
+            .saturating_sub(1)
+            .min(h.saturating_sub(1));
+        (start, end)
+    } else {
+        let paper_bot = h.saturating_sub(stand_bands[3]);
+        let start = paper_bot.saturating_sub(total_reach.min(max_space));
+        (start, paper_bot.saturating_sub(1))
+    };
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+
+    let depth_f = clip_depth as f32;
+    let corner_r = (depth_f * 0.30).max(1.5);
+    let seed32 = (file_seed as u32) ^ 0x17EE_C119;
+
+    for y in y0..=y1 {
+        let d_in = if is_top {
+            (y - stand_bands[1]) as f32 + 0.5
+        } else {
+            (y1 - y) as f32 + 0.5
+        };
+        for x in x0..=x1 {
+            if !outside_content_bbox(x, y, content_bbox) {
+                continue;
+            }
+            let dx = (x as f32 + 0.5) - cx;
+            // Tapered tab width slightly narrower near the inward tip.
+            let taper = 1.0 - 0.10 * (d_in / depth_f).clamp(0.0, 1.0);
+            let hw = half_w * taper;
+
+            // Signed distance to rounded-tip metal tab anchored at the outer page edge.
+            let qx = dx.abs() - (hw - corner_r).max(0.5);
+            let qy = d_in - (depth_f - corner_r).max(0.5);
+            let dist = if qx > 0.0 && qy > 0.0 {
+                qx.hypot(qy) - corner_r
+            } else {
+                qx.max(qy) - corner_r
+            };
+
+            let idx = ((y * w + x) * 3) as usize;
+            if dist <= 0.6 {
+                let aa = ((0.6 - dist) / 1.2).clamp(0.0, 1.0);
+                // Brushed anisotropic metallic highlight + central embossed spring rib.
+                let brush =
+                    ((((y.wrapping_mul(29) ^ seed32) & 15) as f32 - 7.5) * 1.1).clamp(-8.0, 8.0);
+                let spec_band =
+                    (-(((dx / (hw * 0.38) - 0.22).powi(2)) * 2.5)).exp() * 0.65;
+                let rib_d = (dx.abs() / (hw * 0.18).max(1.5)).clamp(0.0, 2.0);
+                let rib = if rib_d < 0.7 {
+                    0.35
+                } else if rib_d < 1.15 {
+                    -0.30
+                } else {
+                    0.0
+                };
+                let edge_bevel = if dist > -1.2 { -0.45 } else { 0.0 };
+                let shade = (spec_band + rib + edge_bevel).clamp(-0.65, 0.85);
+
+                for c in 0..3 {
+                    let metal = if shade >= 0.0 {
+                        base_col[c] * (1.0 - shade) + hi_col[c] * shade
+                    } else {
+                        let k = -shade;
+                        base_col[c] * (1.0 - k) + rim_col[c] * k
+                    };
+                    let col = (metal + brush).clamp(0.0, 255.0);
+                    buf[idx + c] = (buf[idx + c] * (1.0 - aa) + col * aa).clamp(0.0, 255.0);
+                }
+            } else if dist <= 2.4 && shadow_pad > 0 {
+                // Soft contact shadow directly adjacent to the metal clip tab.
+                let st = (1.0 - (dist - 0.6) / 1.8).clamp(0.0, 1.0);
+                let mult = 1.0 - 0.28 * st * st;
+                for c in 0..3 {
+                    buf[idx + c] = (buf[idx + c] * mult).clamp(0.0, 255.0);
+                }
+            }
+        }
+    }
+
+    out.lyre_clip_edge = if is_top { "top" } else { "bottom" }.to_string();
+    out.lyre_clip_finish = if is_brass { "brass" } else { "chrome" }.to_string();
+    out.lyre_clip_width_px = clip_w;
+    out.lyre_clip_depth_px = clip_depth;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,6 +2013,17 @@ mod tests {
             ditto_hue_shift: 0.15,
             copier_border_edges: 5,
             copier_border_width_px: 8,
+            lyre_clip_edge: "top".to_string(),
+            lyre_clip_finish: "brass".to_string(),
+            lyre_clip_width_px: 24,
+            lyre_clip_depth_px: 10,
+            stand_room_present: true,
+            stand_room_wall_kind: "textured_wall".to_string(),
+            stand_room_stand_luma: 22.5,
+            stand_room_top_px: 16,
+            book_block_edge: "right".to_string(),
+            book_block_stripes: 5,
+            book_block_width_px: 12,
         };
         let json = serde_json::to_string(&p).expect("serialize BandFolderParams");
         let back: BandFolderParams =
@@ -1255,6 +2033,149 @@ mod tests {
         // Empty JSON object deserializes cleanly to defaults.
         let empty: BandFolderParams = serde_json::from_str("{}").expect("default deserialize");
         assert_eq!(empty, BandFolderParams::default());
+    }
+
+    #[test]
+    fn lyre_clip_brass_and_chrome_deterministic_and_strictly_outside_content_bbox() {
+        let (w, h) = (171u32, 133u32); // march_card proportions
+        let orig = synthetic_sheet_buf(w, h);
+        let ctx = base_ctx(w, h);
+        let cfg = BandFolderConfig {
+            enabled: true,
+            lyre_clip_prob: 1.0,
+            ..BandFolderConfig::disabled()
+        };
+
+        let a_res = {
+            let mut a = orig.clone();
+            let p = apply_band_folder_distractors(&mut a, w, h, 4242, &cfg, &ctx);
+            (a, p)
+        };
+        let b_res = {
+            let mut b = orig.clone();
+            let p = apply_band_folder_distractors(&mut b, w, h, 4242, &cfg, &ctx);
+            (b, p)
+        };
+        assert_eq!(a_res.0, b_res.0);
+        assert_eq!(a_res.1, b_res.1);
+
+        let mut seen_top = false;
+        let mut seen_bottom = false;
+        let mut seen_brass = false;
+        let mut seen_chrome = false;
+        for seed in 1u64..48 {
+            let mut buf = orig.clone();
+            let p = apply_band_folder_distractors(&mut buf, w, h, seed, &cfg, &ctx);
+            assert!(p.lyre_clip_width_px >= 12);
+            assert!(p.lyre_clip_depth_px >= 4);
+            match p.lyre_clip_edge.as_str() {
+                "top" => seen_top = true,
+                "bottom" => seen_bottom = true,
+                other => panic!("unexpected lyre_clip_edge: {other}"),
+            }
+            match p.lyre_clip_finish.as_str() {
+                "brass" => seen_brass = true,
+                "chrome" => seen_chrome = true,
+                other => panic!("unexpected lyre_clip_finish: {other}"),
+            }
+            // Strict content_bbox safety: zero pixels modified inside [24..w-24, 24..h-24].
+            for y in 24..=(h - 24) {
+                for x in 24..=(w - 24) {
+                    let i = ((y * w + x) * 3) as usize;
+                    assert_eq!(&buf[i..i + 3], &orig[i..i + 3]);
+                }
+            }
+        }
+        assert!(seen_top && seen_bottom);
+        assert!(seen_brass && seen_chrome);
+    }
+
+    #[test]
+    fn stand_room_two_zone_backdrop_has_luma_12_34_stand_and_textured_top_zone() {
+        let (w, h) = (180u32, 200u32);
+        let orig = synthetic_sheet_buf(w, h);
+        let ctx = base_ctx(w, h);
+        let cfg = BandFolderConfig {
+            enabled: true,
+            stand_room_backdrop_prob: 1.0,
+            ..BandFolderConfig::disabled()
+        };
+
+        let mut seen_wall = false;
+        let mut seen_carpet = false;
+        for seed in 1u64..32 {
+            let mut buf = orig.clone();
+            let p = apply_band_folder_distractors(&mut buf, w, h, seed, &cfg, &ctx);
+            assert!(p.stand_room_present);
+            assert!((12.0..=34.0).contains(&p.stand_room_stand_luma));
+            assert!(p.stand_room_top_px >= 6 && p.stand_room_top_px < 20);
+            match p.stand_room_wall_kind.as_str() {
+                "textured_wall" => seen_wall = true,
+                "textured_carpet" => seen_carpet = true,
+                other => panic!("unexpected stand_room_wall_kind: {other}"),
+            }
+
+            // Bottom/side stand pixels must be matte black luma 12..=34.
+            let i_stand = (((h - 1) * w + (w / 2)) * 3) as usize;
+            let l_stand = 0.299 * buf[i_stand] + 0.587 * buf[i_stand + 1] + 0.114 * buf[i_stand + 2];
+            assert!(
+                (12.0..=34.0).contains(&l_stand),
+                "seed {seed}: matte black stand luma {l_stand:.2} outside [12, 34]"
+            );
+
+            // Very top row behind top edge must show brighter room wall/carpet texture.
+            let i_room = ((w / 2) * 3) as usize;
+            let l_room = 0.299 * buf[i_room] + 0.587 * buf[i_room + 1] + 0.114 * buf[i_room + 2];
+            assert!(
+                l_room >= 45.0,
+                "seed {seed}: room wall/carpet top zone too dark ({l_room:.1})"
+            );
+
+            // Content bbox [24..w-24, 24..h-24] strictly untouched.
+            for y in 24..=(h - 24) {
+                for x in 24..=(w - 24) {
+                    let i = ((y * w + x) * 3) as usize;
+                    assert_eq!(&buf[i..i + 3], &orig[i..i + 3]);
+                }
+            }
+        }
+        assert!(seen_wall && seen_carpet);
+    }
+
+    #[test]
+    fn book_block_edge_renders_3_to_8_crisp_stripes_strictly_outside_margin() {
+        let (w, h) = (180u32, 200u32);
+        let orig = synthetic_sheet_buf(w, h);
+        let ctx = base_ctx(w, h);
+        let cfg = BandFolderConfig {
+            enabled: true,
+            book_block_edge_prob: 1.0,
+            ..BandFolderConfig::disabled()
+        };
+
+        let mut seen_left = false;
+        let mut seen_right = false;
+        let mut seen_bottom = false;
+        for seed in 1u64..48 {
+            let mut buf = orig.clone();
+            let p = apply_band_folder_distractors(&mut buf, w, h, seed, &cfg, &ctx);
+            assert!((3..=8).contains(&p.book_block_stripes));
+            assert!(p.book_block_width_px >= 6 && p.book_block_width_px <= 18);
+            match p.book_block_edge.as_str() {
+                "left" => seen_left = true,
+                "right" => seen_right = true,
+                "bottom" => seen_bottom = true,
+                other => panic!("unexpected book_block_edge: {other}"),
+            }
+            // Content bbox [24..w-24, 24..h-24] strictly untouched.
+            for y in 24..=(h - 24) {
+                for x in 24..=(w - 24) {
+                    let i = ((y * w + x) * 3) as usize;
+                    assert_eq!(&buf[i..i + 3], &orig[i..i + 3]);
+                }
+            }
+        }
+        assert!(seen_left && seen_right && seen_bottom);
     }
 
     #[test]
@@ -1323,5 +2244,94 @@ mod tests {
             found_asymmetric,
             "expected asymmetric per-edge copier border width"
         );
+    }
+
+    #[test]
+    fn comb_punch_and_lyre_clip_anchor_to_paper_edge_inside_stand_bands() {
+        let (w, h) = (220u32, 240u32);
+        let orig = synthetic_sheet_buf(w, h);
+        let ctx = BandFolderContext {
+            avail_margins: [40, 40, 40, 40],
+            content_bbox: Some([44, 44, w - 44, h - 44]),
+            desk_rgb: [48.0, 44.0, 40.0],
+            strength: 0.7,
+            has_existing_binding: false,
+            has_existing_stamp: false,
+            skip_ditto_tint: false,
+            has_existing_scanner_border: false,
+        };
+        let stand_bands = [18u32, 22, 16, 14];
+        let mut saw_comb = false;
+        let mut saw_lyre = false;
+        for seed in 1u64..40 {
+            let mut buf_comb = orig.clone();
+            let mut out_comb = BandFolderParams::default();
+            apply_comb_punch_holes(
+                &mut buf_comb,
+                w,
+                h,
+                seed,
+                1.0,
+                [ctx.avail_margins[0], ctx.avail_margins[1]],
+                stand_bands,
+                ctx.desk_rgb,
+                &mut out_comb,
+            );
+            if out_comb.comb_punch_count > 0 {
+                saw_comb = true;
+                // Outer stand_bands backdrop pixels must be completely untouched.
+                for y in 0..h {
+                    for x in 0..w {
+                        let in_stand = x < stand_bands[0]
+                            || x >= w - stand_bands[2]
+                            || y < stand_bands[1]
+                            || y >= h - stand_bands[3];
+                        if in_stand {
+                            let i = ((y * w + x) * 3) as usize;
+                            assert_eq!(
+                                &buf_comb[i..i + 3],
+                                &orig[i..i + 3],
+                                "comb_punch drew onto stand_bands at ({x},{y}) seed={seed}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let mut buf_lyre = orig.clone();
+            let mut out_lyre = BandFolderParams::default();
+            apply_flip_folder_lyre_clip(
+                &mut buf_lyre,
+                w,
+                h,
+                seed,
+                1.0,
+                ctx.avail_margins,
+                ctx.content_bbox,
+                stand_bands,
+                false,
+                &mut out_lyre,
+            );
+            if !out_lyre.lyre_clip_edge.is_empty() {
+                saw_lyre = true;
+                for y in 0..h {
+                    for x in 0..w {
+                        let in_stand = x < stand_bands[0]
+                            || x >= w - stand_bands[2]
+                            || y < stand_bands[1]
+                            || y >= h - stand_bands[3];
+                        if in_stand {
+                            let i = ((y * w + x) * 3) as usize;
+                            assert_eq!(
+                                &buf_lyre[i..i + 3],
+                                &orig[i..i + 3],
+                                "lyre_clip drew onto stand_bands at ({x},{y}) seed={seed}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_comb && saw_lyre);
     }
 }

@@ -8,6 +8,29 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use std::f32::consts::PI;
 
+/// Specification of a carved paper-edge tear notch (matching `banks::carve_notch_stamp`
+/// coordinates at the Stage 3b / Stage 5c working resolution).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TearNotchSpec {
+    /// Page edge index: `0 = top`, `1 = right`, `2 = bottom`, `3 = left`.
+    pub edge: u8,
+    /// Center coordinate along that edge in pixels.
+    pub along: f32,
+    /// Full notch mouth width along the edge in pixels.
+    pub mouth: f32,
+    /// Inward tear depth from the edge in pixels.
+    pub depth: f32,
+}
+
+/// Result of rendering a margin-safe corner-lift curl + cast triangle shadow.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CornerLiftCurlOutcome {
+    /// Curled corner name: `"none"`, `"tl"`, `"tr"`, `"br"`, or `"bl"`.
+    pub corner: String,
+    /// Applied curl radius `r` in pixels (`0.0` when skipped).
+    pub radius_px: f32,
+}
+
 /// Sampled knobs for the capture/handling degradation pass.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
 pub struct CaptureParams {
@@ -528,9 +551,174 @@ pub fn apply_with_probs(
     sticky_prob: f32,
     hole_prob: f32,
 ) -> CaptureParams {
+    apply_with_probs_and_tears(
+        buf,
+        w,
+        h,
+        rng,
+        strength,
+        px,
+        sticky_prob,
+        hole_prob,
+        &[],
+        0,
+    )
+    .0
+}
+
+/// Compute translucent mending tape placement `(edge, height_px, start_frac, len_frac)`
+/// centered over a carved margin tear notch so the tape strip bridges both sides
+/// of the tear mouth and extends past the full tear depth.
+pub(crate) fn compute_tear_mend_tape(
+    w: u32,
+    h: u32,
+    tear: &TearNotchSpec,
+    rng: &mut ChaCha8Rng,
+) -> (u8, u32, f32, f32) {
+    let edge = tear.edge % 4;
+    let along_max = if edge.is_multiple_of(2) {
+        w as f32
+    } else {
+        h as f32
+    }
+    .max(1.0);
+    let base = w.min(h).max(1) as f32;
+    let span_px = (tear.mouth * rng.gen_range(2.2..3.4))
+        .max(base * rng.gen_range(0.05..0.11))
+        .min(along_max * 0.45)
+        .max(4.0);
+    let half_mouth = (tear.mouth * 0.5).max(1.0);
+    let req_lo = (tear.along - half_mouth - 2.0).max(0.0);
+    let req_hi = (tear.along + half_mouth + 2.0).min(along_max);
+    let jitter = rng.gen_range(-0.12..0.12) * span_px;
+    let mut start_px = (tear.along + jitter - span_px * 0.5).max(0.0);
+    let mut end_px = (start_px + span_px).min(along_max);
+    if start_px > req_lo {
+        start_px = req_lo;
+        end_px = (start_px + span_px).min(along_max);
+    }
+    if end_px < req_hi {
+        end_px = req_hi;
+        start_px = (end_px - span_px).max(0.0);
+    }
+    let start_frac = (start_px / along_max).clamp(0.0, 1.0);
+    let len_frac = ((end_px - start_px) / along_max).clamp((1.0 / along_max).min(1.0), 1.0 - start_frac);
+    let height_px = ((tear.depth * rng.gen_range(1.25..1.65)).max(base * rng.gen_range(0.022..0.048)))
+        .ceil()
+        .clamp(4.0, (base * 0.14).max(4.0)) as u32;
+    (edge, height_px.min(w.min(h)), start_frac, len_frac)
+}
+
+/// Render a translucent frosted or aged cellophane tape strip along one edge
+/// with serrated dispenser-torn ends, milky adhesive rims, and diagonal specular sheen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_tape_strip(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    tape_edge: u8,
+    sticky_tone: u8,
+    tape_height: u32,
+    tape_start_frac: f32,
+    tape_len_frac: f32,
+    tape_opacity: f32,
+) {
+    if w == 0 || h == 0 || tape_height == 0 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return;
+    }
+    let clear_frosted = (tape_edge + sticky_tone).is_multiple_of(3);
+    let tape_rgb: [f32; 3] = if clear_frosted {
+        [235.0, 233.0, 226.0]
+    } else {
+        [225.0, 205.0, 165.0]
+    };
+    let t = tape_height.min(w.min(h));
+    let along = if tape_edge.is_multiple_of(2) { w } else { h };
+    let a0 = ((tape_start_frac * along as f32) as u32).min(along);
+    let a1 = ((tape_start_frac + tape_len_frac) * along as f32) as u32;
+    let (a0, a1) = (a0.min(along), a1.min(along).max(a0 + 1));
+    let tooth_p = (t / 6).max(3) as f32;
+    let span = (a1 - a0).max(1) as f32;
+    let t_f = t.max(1) as f32;
+    let mut paint_tape = |px: u32, py: u32, u: u32, a: u32| {
+        let serr = ((u as f32 % tooth_p) - tooth_p * 0.5).abs() / (tooth_p * 0.5);
+        let trim = (serr * 3.5) as u32;
+        if a < a0 + trim || a + trim >= a1 {
+            return;
+        }
+        if px < w && py < h {
+            let end_frost = if a < a0 + trim + 2 || a + trim + 2 >= a1 {
+                1.0
+            } else {
+                0.0
+            };
+            let rim_frost = if u < 2 || u + 2 >= t { 1.0 } else { 0.0 };
+            let alpha = (tape_opacity + 0.08 * end_frost + 0.05 * rim_frost).min(0.65);
+            let un = (u as f32 / t_f) - 0.5;
+            let an = ((a - a0) as f32 / span) - 0.5;
+            let sheen_d = (an * 0.82 + un * 0.57) * 4.5;
+            let spec = (-sheen_d * sheen_d).exp() * (24.0 + 9.0 * (an * 18.0).sin());
+            let i = (py * w + px) as usize * 3;
+            for c in 0..3 {
+                buf[i + c] =
+                    (buf[i + c] * (1.0 - alpha) + tape_rgb[c] * alpha + spec).clamp(0.0, 255.0);
+            }
+        }
+    };
+    match tape_edge % 4 {
+        0 => {
+            for u in 0..t {
+                for a in a0..a1 {
+                    paint_tape(a, u, u, a);
+                }
+            }
+        }
+        1 => {
+            for u in 0..t {
+                for a in a0..a1 {
+                    paint_tape(w - 1 - u.min(w - 1), a, u, a);
+                }
+            }
+        }
+        2 => {
+            for u in 0..t {
+                for a in a0..a1 {
+                    paint_tape(a, h - 1 - u.min(h - 1), u, a);
+                }
+            }
+        }
+        _ => {
+            for u in 0..t {
+                for a in a0..a1 {
+                    paint_tape(u, a, u, a);
+                }
+            }
+        }
+    }
+}
+
+/// Like [`apply_with_probs`], additionally bridging any `mended_tears` with
+/// translucent mending tape strips. When `mended_tears` is non-empty, the
+/// primary `CaptureParams` tape fields track `mended_tears[0]`, and any extra
+/// mended tape strips `(edge, height, start_frac, len_frac)` are returned in the
+/// second tuple element so callers can stamp artifact masks.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_with_probs_and_tears(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    strength: f32,
+    px: f32,
+    sticky_prob: f32,
+    hole_prob: f32,
+    mended_tears: &[TearNotchSpec],
+    tear_mend_seed: u64,
+) -> (CaptureParams, Vec<(u8, u32, f32, f32)>) {
+    use rand::SeedableRng;
     let s = strength.clamp(0.0, 1.0);
     if s <= 0.0 || w < 8 || h < 8 || buf.len() < w as usize * h as usize * 3 {
-        return off();
+        return (off(), Vec::new());
     }
     let sticky_prob = sticky_prob.clamp(0.0, 1.0);
     let hole_prob = hole_prob.clamp(0.0, 1.0);
@@ -692,79 +880,55 @@ pub fn apply_with_probs(
             }
         }
     }
-    // Tape strip v2: translucent frosted or aged cellophane along one edge
-    // (partial span) with serrated dispenser-torn ends, milky adhesive rims,
-    // and a diagonal glossy specular sheen band.
-    {
-        let clear_frosted = (p.tape_edge + p.sticky_tone).is_multiple_of(3);
-        let tape_rgb: [f32; 3] = if clear_frosted {
-            [235.0, 233.0, 226.0]
-        } else {
-            [225.0, 205.0, 165.0]
-        };
-        let t = p.tape_height.min(w.min(h));
-        let along = if p.tape_edge.is_multiple_of(2) { w } else { h };
-        let a0 = ((p.tape_start_frac * along as f32) as u32).min(along);
-        let a1 = ((p.tape_start_frac + p.tape_len_frac) * along as f32) as u32;
-        let (a0, a1) = (a0.min(along), a1.min(along).max(a0 + 1));
-        let tooth_p = (t / 6).max(3) as f32;
-        let span = (a1 - a0).max(1) as f32;
-        let t_f = t.max(1) as f32;
-        let mut paint_tape = |px: u32, py: u32, u: u32, a: u32| {
-            let serr = ((u as f32 % tooth_p) - tooth_p * 0.5).abs() / (tooth_p * 0.5);
-            let trim = (serr * 3.5) as u32;
-            if a < a0 + trim || a + trim >= a1 {
-                return;
-            }
-            if px < w && py < h {
-                let end_frost = if a < a0 + trim + 2 || a + trim + 2 >= a1 {
-                    1.0
-                } else {
-                    0.0
-                };
-                let rim_frost = if u < 2 || u + 2 >= t { 1.0 } else { 0.0 };
-                let alpha = (p.tape_opacity + 0.08 * end_frost + 0.05 * rim_frost).min(0.65);
-                let un = (u as f32 / t_f) - 0.5;
-                let an = ((a - a0) as f32 / span) - 0.5;
-                let sheen_d = (an * 0.82 + un * 0.57) * 4.5;
-                let spec = (-sheen_d * sheen_d).exp() * (24.0 + 9.0 * (an * 18.0).sin());
-                let i = (py * w + px) as usize * 3;
-                for c in 0..3 {
-                    buf[i + c] =
-                        (buf[i + c] * (1.0 - alpha) + tape_rgb[c] * alpha + spec).clamp(0.0, 255.0);
-                }
-            }
-        };
-        match p.tape_edge % 4 {
-            0 => {
-                for u in 0..t {
-                    for a in a0..a1 {
-                        paint_tape(a, u, u, a);
-                    }
-                }
-            }
-            1 => {
-                for u in 0..t {
-                    for a in a0..a1 {
-                        paint_tape(w - 1 - u.min(w - 1), a, u, a);
-                    }
-                }
-            }
-            2 => {
-                for u in 0..t {
-                    for a in a0..a1 {
-                        paint_tape(a, h - 1 - u.min(h - 1), u, a);
-                    }
-                }
-            }
-            _ => {
-                for u in 0..t {
-                    for a in a0..a1 {
-                        paint_tape(u, a, u, a);
-                    }
-                }
-            }
+    // Tape strip v2: if mended tears are provided, bridge the exact tear
+    // coordinates with translucent mending tape; otherwise place a margin strip.
+    let mut extra_tapes: Vec<(u8, u32, f32, f32)> = Vec::new();
+    if let Some((first_tear, rest_tears)) = mended_tears.split_first() {
+        let mut mend_rng = ChaCha8Rng::seed_from_u64(tear_mend_seed ^ 0x5441_5045_4D45_4E44);
+        let (edge, height_px, start_frac, len_frac) =
+            compute_tear_mend_tape(w, h, first_tear, &mut mend_rng);
+        p.tape_edge = edge;
+        p.tape_height = height_px;
+        p.tape_start_frac = start_frac;
+        p.tape_len_frac = len_frac;
+        paint_tape_strip(
+            buf,
+            w,
+            h,
+            p.tape_edge,
+            p.sticky_tone,
+            p.tape_height,
+            p.tape_start_frac,
+            p.tape_len_frac,
+            p.tape_opacity,
+        );
+        for extra in rest_tears {
+            let spec = compute_tear_mend_tape(w, h, extra, &mut mend_rng);
+            paint_tape_strip(
+                buf,
+                w,
+                h,
+                spec.0,
+                p.sticky_tone,
+                spec.1,
+                spec.2,
+                spec.3,
+                p.tape_opacity,
+            );
+            extra_tapes.push(spec);
         }
+    } else {
+        paint_tape_strip(
+            buf,
+            w,
+            h,
+            p.tape_edge,
+            p.sticky_tone,
+            p.tape_height,
+            p.tape_start_frac,
+            p.tape_len_frac,
+            p.tape_opacity,
+        );
     }
     // Tape residue: aged adhesive ghosts where tape was removed — yellowed
     // translucent rectangles with a darker adhesive border and slight gloss.
@@ -971,7 +1135,407 @@ pub fn apply_with_probs(
             }
         }
     }
-    p
+    (p, extra_tapes)
+}
+
+struct CornerLiftFrame {
+    p0: (f32, f32),
+    e1: (f32, f32),
+    e2: (f32, f32),
+}
+
+#[inline]
+fn corner_lift_frame(
+    w: u32,
+    h: u32,
+    corner_idx: usize,
+    corner_quad: Option<[(f32, f32); 4]>,
+) -> Option<CornerLiftFrame> {
+    let idx = corner_idx % 4;
+    if let Some(q) = corner_quad {
+        let p = q[idx];
+        let next = q[(idx + 1) % 4];
+        let prev = q[(idx + 3) % 4];
+        let (d1x, d1y) = (next.0 - p.0, next.1 - p.1);
+        let (d2x, d2y) = (prev.0 - p.0, prev.1 - p.1);
+        let l1 = d1x.hypot(d1y);
+        let l2 = d2x.hypot(d2y);
+        if l1 < 4.0 || l2 < 4.0 {
+            return None;
+        }
+        let e1 = (d1x / l1, d1y / l1);
+        let e2 = (d2x / l2, d2y / l2);
+        let det = e1.0 * e2.1 - e1.1 * e2.0;
+        if det.abs() < 0.1 {
+            return None;
+        }
+        Some(CornerLiftFrame { p0: p, e1, e2 })
+    } else {
+        let wf = (w.saturating_sub(1)) as f32;
+        let hf = (h.saturating_sub(1)) as f32;
+        let (p0, e1, e2) = match idx {
+            0 => ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)),
+            1 => ((wf, 0.0), (-1.0, 0.0), (0.0, 1.0)),
+            2 => ((wf, hf), (-1.0, 0.0), (0.0, -1.0)),
+            _ => ((0.0, hf), (1.0, 0.0), (0.0, -1.0)),
+        };
+        Some(CornerLiftFrame { p0, e1, e2 })
+    }
+}
+
+/// Apply a smooth, uncreased corner-lift curl with a cast triangle shadow.
+///
+/// The curl radius `r` is sampled in `[0.10 * W, 0.22 * W]` and clamped
+/// strictly inside `quiet_margins = [left, top, right, bottom]` minus `safe_px`
+/// AND strictly outside `content_bbox` in local `(lx, ly)` frame coordinates,
+/// so zero document content pixels are ever displaced, shadowed, or occluded.
+/// `corner_idx` uses `[0=TL, 1=TR, 2=BR, 3=BL]` matching `visible_page_quads_out()`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_corner_lift_curl(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    rng: &mut ChaCha8Rng,
+    corner_idx: usize,
+    quiet_margins: [u32; 4],
+    safe_px: u32,
+    desk_rgb: [f32; 3],
+    corner_quad: Option<[(f32, f32); 4]>,
+    content_bbox: Option<[u32; 4]>,
+    strength: f32,
+    mut art_mask: Option<(&mut [u16], u16)>,
+) -> CornerLiftCurlOutcome {
+    let none = || CornerLiftCurlOutcome {
+        corner: "none".to_string(),
+        radius_px: 0.0,
+    };
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.05 || w < 16 || h < 16 || buf.len() < (w as usize) * (h as usize) * 3 {
+        return none();
+    }
+    let idx = corner_idx % 4;
+    let corner_name = match idx {
+        0 => "tl",
+        1 => "tr",
+        2 => "br",
+        _ => "bl",
+    };
+    let Some(CornerLiftFrame { p0, e1, e2 }) = corner_lift_frame(w, h, idx, corner_quad) else {
+        return none();
+    };
+    if !p0.0.is_finite()
+        || !p0.1.is_finite()
+        || p0.0 < 0.0
+        || p0.0 > w as f32
+        || p0.1 < 0.0
+        || p0.1 > h as f32
+    {
+        return none();
+    }
+    let det = e1.0 * e2.1 - e1.1 * e2.0;
+    let inv_det = 1.0 / det;
+
+    let mut max_r = match idx {
+        0 => quiet_margins[0].min(quiet_margins[1]),
+        1 => quiet_margins[2].min(quiet_margins[1]),
+        2 => quiet_margins[2].min(quiet_margins[3]),
+        _ => quiet_margins[0].min(quiet_margins[3]),
+    }
+    .saturating_sub(safe_px) as f32;
+
+    if let Some([cbx0, cby0, cbx1, cby1]) = content_bbox {
+        if cbx1 >= cbx0 && cby1 >= cby0 {
+            let safe = (safe_px as f32).max(2.0);
+            let to_local = |gx: f32, gy: f32| -> (f32, f32) {
+                let dx = gx - p0.0;
+                let dy = gy - p0.1;
+                (
+                    (dx * e2.1 - dy * e2.0) * inv_det,
+                    (e1.0 * dy - e1.1 * dx) * inv_det,
+                )
+            };
+            let corners = [
+                to_local(cbx0 as f32, cby0 as f32),
+                to_local(cbx1 as f32, cby0 as f32),
+                to_local(cbx1 as f32, cby1 as f32),
+                to_local(cbx0 as f32, cby1 as f32),
+            ];
+            let mut min_diag = f32::INFINITY;
+            if p0.0 >= cbx0 as f32
+                && p0.0 <= cbx1 as f32
+                && p0.1 >= cby0 as f32
+                && p0.1 <= cby1 as f32
+            {
+                min_diag = 0.0;
+            }
+            for &(lx_c, ly_c) in &corners {
+                if lx_c >= 0.0 && ly_c >= 0.0 {
+                    min_diag = min_diag.min(lx_c + ly_c);
+                }
+            }
+            for ei in 0..4 {
+                let (lxa, lya) = corners[ei];
+                let (lxb, lyb) = corners[(ei + 1) % 4];
+                if (lxa < 0.0) != (lxb < 0.0) {
+                    let t = (-lxa / (lxb - lxa)).clamp(0.0, 1.0);
+                    let ly_hit = lya + t * (lyb - lya);
+                    if ly_hit >= 0.0 {
+                        min_diag = min_diag.min(ly_hit);
+                    }
+                }
+                if (lya < 0.0) != (lyb < 0.0) {
+                    let t = (-lya / (lyb - lya)).clamp(0.0, 1.0);
+                    let lx_hit = lxa + t * (lxb - lxa);
+                    if lx_hit >= 0.0 {
+                        min_diag = min_diag.min(lx_hit);
+                    }
+                }
+            }
+            if min_diag.is_finite() {
+                max_r = max_r.min((min_diag - safe).max(0.0));
+            }
+        }
+    }
+
+    let page_w = if let Some(q) = corner_quad {
+        let top_w = (q[1].0 - q[0].0).hypot(q[1].1 - q[0].1);
+        let bot_w = (q[2].0 - q[3].0).hypot(q[2].1 - q[3].1);
+        0.5 * (top_w + bot_w)
+    } else {
+        w as f32
+    };
+    let r_want = page_w * rng.gen_range(0.10..=0.22);
+    let r = r_want.min(max_r);
+    if r < 8.0 {
+        return none();
+    }
+    let lift_frac = rng.gen_range(0.18..0.32) * (0.45 + 0.55 * s);
+    let light_inward = rng.gen_bool(0.5);
+    let shadow_depth = rng.gen_range(0.38..0.56) * (0.5 + 0.5 * s);
+    let shadow_ext = r * lift_frac * rng.gen_range(0.55..0.90);
+
+    // Compute tight pixel bounding box around the corner triangle + external cast shadow.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let pad_out = shadow_ext.max(4.0);
+    for (lx, ly) in [
+        (-pad_out, -pad_out),
+        (r + 2.0, -pad_out),
+        (-pad_out, r + 2.0),
+        (r + 2.0, r + 2.0),
+    ] {
+        let gx = p0.0 + lx * e1.0 + ly * e2.0;
+        let gy = p0.1 + lx * e1.1 + ly * e2.1;
+        min_x = min_x.min(gx);
+        min_y = min_y.min(gy);
+        max_x = max_x.max(gx);
+        max_y = max_y.max(gy);
+    }
+    let bx0 = (min_x.floor() as i32).clamp(0, w as i32 - 1) as u32;
+    let by0 = (min_y.floor() as i32).clamp(0, h as i32 - 1) as u32;
+    let bx1 = (max_x.ceil() as i32).clamp(0, w as i32 - 1) as u32;
+    let by1 = (max_y.ceil() as i32).clamp(0, h as i32 - 1) as u32;
+    if bx1 <= bx0 || by1 <= by0 {
+        return none();
+    }
+    let bw = (bx1 - bx0 + 1) as usize;
+    let bh = (by1 - by0 + 1) as usize;
+    let mut snap = vec![0.0f32; bw * bh * 3];
+    for sy in 0..bh {
+        let gy = by0 + sy as u32;
+        let src_off = ((gy as usize) * (w as usize) + (bx0 as usize)) * 3;
+        let dst_off = sy * bw * 3;
+        snap[dst_off..dst_off + bw * 3].copy_from_slice(&buf[src_off..src_off + bw * 3]);
+    }
+
+    let sample_snap = |gx: f32, gy: f32| -> [f32; 3] {
+        let sx = (gx - bx0 as f32).clamp(0.0, (bw - 1) as f32);
+        let sy = (gy - by0 as f32).clamp(0.0, (bh - 1) as f32);
+        let x0 = (sx.floor() as usize).min(bw - 1);
+        let y0 = (sy.floor() as usize).min(bh - 1);
+        let x1 = (x0 + 1).min(bw - 1);
+        let y1 = (y0 + 1).min(bh - 1);
+        let fx = sx - x0 as f32;
+        let fy = sy - y0 as f32;
+        let i00 = (y0 * bw + x0) * 3;
+        let i10 = (y0 * bw + x1) * 3;
+        let i01 = (y1 * bw + x0) * 3;
+        let i11 = (y1 * bw + x1) * 3;
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let t = snap[i00 + c] * (1.0 - fx) + snap[i10 + c] * fx;
+            let b = snap[i01 + c] * (1.0 - fx) + snap[i11 + c] * fx;
+            out[c] = t * (1.0 - fy) + b * fy;
+        }
+        out
+    };
+
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    for gy in by0..=by1 {
+        let dy = gy as f32 - p0.1;
+        for gx in bx0..=bx1 {
+            if let Some([cbx0, cby0, cbx1, cby1]) = content_bbox {
+                if gx >= cbx0 && gx <= cbx1 && gy >= cby0 && gy <= cby1 {
+                    continue;
+                }
+            }
+            let dx = gx as f32 - p0.0;
+            let lx = (dx * e2.1 - dy * e2.0) * inv_det;
+            let ly = (e1.0 * dy - e1.1 * dx) * inv_det;
+
+            let pix = (gy as usize) * (w as usize) + (gx as usize);
+            let i = pix * 3;
+
+            // External cast triangle shadow on the desk (strictly outside page corner: lx < 0 || ly < 0).
+            if lx < 0.0 || ly < 0.0 {
+                if lx >= -shadow_ext && ly >= -shadow_ext && lx <= r && ly <= r {
+                    let s_diag = lx + ly;
+                    let out_d = (-lx).max(0.0) + (-ly).max(0.0);
+                    if s_diag >= -shadow_ext && out_d <= shadow_ext && s_diag <= r * 0.92 {
+                        let span_t = 1.0 - (s_diag.max(0.0) / (r * 0.92)).clamp(0.0, 1.0);
+                        let falloff = (1.0 - out_d / shadow_ext).clamp(0.0, 1.0);
+                        let sh = 1.0 - shadow_depth * 0.65 * span_t * falloff * falloff;
+                        for c in 0..3 {
+                            buf[i + c] = (buf[i + c] * sh).clamp(0.0, 255.0);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let s_diag = lx + ly;
+            if s_diag > r {
+                continue;
+            }
+
+            // Smooth curved outer edge pullback `edge_s` of the lifted corner.
+            let asym = ((lx - ly) / r).clamp(-1.0, 1.0);
+            let bow = (1.0 - 0.55 * asym * asym).max(0.18);
+            let edge_s = r * lift_frac * bow;
+
+            if s_diag < edge_s - 0.6 {
+                // Exposed triangular desk wedge underneath the lifted corner + cast triangle shadow.
+                let t_edge = (s_diag / edge_s.max(1.0)).clamp(0.0, 1.0);
+                // Deepest shadow right under the overhanging curl lip, softening slightly toward the tip.
+                let sh_mul = 1.0 - shadow_depth * (0.55 + 0.45 * t_edge);
+                let aa = ((edge_s - s_diag) / 1.2).clamp(0.0, 1.0);
+                let paper_tip = sample_snap(gx as f32, gy as f32);
+                for c in 0..3 {
+                    let shadowed_desk = (desk_rgb[c] * sh_mul).clamp(0.0, 255.0);
+                    buf[i + c] =
+                        (paper_tip[c] * (1.0 - aa) + shadowed_desk * aa).clamp(0.0, 255.0);
+                }
+                if let Some((ref mut am, bit)) = art_mask {
+                    am[pix] |= bit;
+                }
+            } else {
+                // Lifted paper curl flap (`edge_s <= s_diag <= r`):
+                // Smooth inward curl displacement + 3D cylindrical highlight/hinge shading.
+                let u = ((r - s_diag) / (r - edge_s).max(1.0)).clamp(0.0, 1.0);
+                let pull = u * u * edge_s * 0.55;
+                let src_lx = (lx - pull * inv_sqrt2).clamp(0.0, r);
+                let src_ly = (ly - pull * inv_sqrt2).clamp(0.0, r);
+                let src_gx = p0.0 + src_lx * e1.0 + src_ly * e2.0;
+                let src_gy = p0.1 + src_lx * e1.1 + src_ly * e2.1;
+                let mut col = sample_snap(src_gx, src_gy);
+
+                // Cylindrical curl shading: gentle valley near hinge (u ~ 0.15), specular arch (u ~ 0.58),
+                // and optional inward cast triangle shadow penumbra near the lifted tip.
+                let hinge_valley = (-((u - 0.14) / 0.16).powi(2)).exp();
+                let crest = (-((u - 0.58) / 0.24).powi(2)).exp();
+                let tip_roll = u * u * 0.08;
+                let mut shade = 1.0 - 0.08 * s * hinge_valley + 0.07 * s * crest - tip_roll;
+                if light_inward {
+                    let in_sh = (-((1.0 - u) / 0.28).powi(2)).exp();
+                    shade *= 1.0 - 0.16 * s * in_sh * (1.0 - 0.45 * asym.abs());
+                }
+                let luma = 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2];
+                let spec_add = if luma > 130.0 {
+                    12.0 * s * crest
+                } else {
+                    0.0
+                };
+                for ch in &mut col {
+                    *ch = (*ch * shade + spec_add).clamp(0.0, 255.0);
+                }
+
+                // Soft AA transition along the lifted outer curl rim.
+                if s_diag < edge_s + 0.8 {
+                    let aa = ((s_diag - (edge_s - 0.6)) / 1.4).clamp(0.0, 1.0);
+                    let sh_mul = 1.0 - shadow_depth;
+                    for c in 0..3 {
+                        let shadowed_desk = (desk_rgb[c] * sh_mul).clamp(0.0, 255.0);
+                        buf[i + c] = (shadowed_desk * (1.0 - aa) + col[c] * aa).clamp(0.0, 255.0);
+                    }
+                } else {
+                    buf[i] = col[0];
+                    buf[i + 1] = col[1];
+                    buf[i + 2] = col[2];
+                }
+                if let Some((ref mut am, bit)) = art_mask {
+                    am[pix] |= bit;
+                }
+            }
+        }
+    }
+
+    CornerLiftCurlOutcome {
+        corner: corner_name.to_string(),
+        radius_px: r,
+    }
+}
+
+/// Stamp `bit` across the active corner-lift curl triangle `(lx >= 0, ly >= 0, lx + ly <= r)`.
+pub(crate) fn stamp_corner_lift_curl_mask(
+    art_mask: &mut [u16],
+    w: u32,
+    h: u32,
+    corner_idx: usize,
+    r: f32,
+    corner_quad: Option<[(f32, f32); 4]>,
+    bit: u16,
+) {
+    if r < 1.0 || w == 0 || h == 0 || art_mask.len() < (w as usize) * (h as usize) {
+        return;
+    }
+    let Some(CornerLiftFrame { p0, e1, e2 }) = corner_lift_frame(w, h, corner_idx, corner_quad)
+    else {
+        return;
+    };
+    let det = e1.0 * e2.1 - e1.1 * e2.0;
+    let inv_det = 1.0 / det;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (lx, ly) in [(0.0, 0.0), (r + 1.0, 0.0), (0.0, r + 1.0), (r + 1.0, r + 1.0)] {
+        let gx = p0.0 + lx * e1.0 + ly * e2.0;
+        let gy = p0.1 + lx * e1.1 + ly * e2.1;
+        min_x = min_x.min(gx);
+        min_y = min_y.min(gy);
+        max_x = max_x.max(gx);
+        max_y = max_y.max(gy);
+    }
+    let bx0 = (min_x.floor() as i32).clamp(0, w as i32 - 1) as u32;
+    let by0 = (min_y.floor() as i32).clamp(0, h as i32 - 1) as u32;
+    let bx1 = (max_x.ceil() as i32).clamp(0, w as i32 - 1) as u32;
+    let by1 = (max_y.ceil() as i32).clamp(0, h as i32 - 1) as u32;
+    if bx1 <= bx0 || by1 <= by0 {
+        return;
+    }
+    for gy in by0..=by1 {
+        let dy = gy as f32 - p0.1;
+        for gx in bx0..=bx1 {
+            let dx = gx as f32 - p0.0;
+            let lx = (dx * e2.1 - dy * e2.0) * inv_det;
+            let ly = (e1.0 * dy - e1.1 * dx) * inv_det;
+            if lx >= 0.0 && ly >= 0.0 && lx + ly <= r {
+                art_mask[(gy as usize) * (w as usize) + (gx as usize)] |= bit;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1361,5 +1925,231 @@ mod tests {
             right > 0 && top > 0,
             "expected right ({right}) and top ({top}) edges present"
         );
+    }
+
+    #[test]
+    fn tear_mend_tape_bridges_carved_notch_deterministically() {
+        let (w, h) = (240u32, 320u32);
+        let tear = TearNotchSpec {
+            edge: 2,
+            along: 120.0,
+            mouth: 14.0,
+            depth: 10.0,
+        };
+        let base = vec![245.0f32; (w * h * 3) as usize];
+        let mut a = base.clone();
+        let mut b = base;
+        let mut ra = ChaCha8Rng::seed_from_u64(31415);
+        let mut rb = ChaCha8Rng::seed_from_u64(31415);
+        let (pa, extra_a) =
+            apply_with_probs_and_tears(&mut a, w, h, &mut ra, 0.8, 1.0, 0.0, 0.0, &[tear], 777);
+        let (pb, extra_b) =
+            apply_with_probs_and_tears(&mut b, w, h, &mut rb, 0.8, 1.0, 0.0, 0.0, &[tear], 777);
+        assert_eq!(a, b);
+        assert_eq!(extra_a, extra_b);
+        assert!(extra_a.is_empty());
+        assert_eq!(pa.tape_edge, tear.edge);
+        assert_eq!(pb.tape_edge, tear.edge);
+        assert!(pa.tape_height as f32 >= tear.depth);
+        let x0 = pa.tape_start_frac * w as f32;
+        let x1 = (pa.tape_start_frac + pa.tape_len_frac) * w as f32;
+        assert!(
+            x0 <= tear.along - tear.mouth * 0.5 && x1 >= tear.along + tear.mouth * 0.5,
+            "mending tape [{x0:.1}, {x1:.1}] must bridge tear mouth [{:.1}, {:.1}]",
+            tear.along - tear.mouth * 0.5,
+            tear.along + tear.mouth * 0.5
+        );
+    }
+
+    #[test]
+    fn corner_lift_curl_clamps_to_quiet_margins_and_casts_triangle_shadow() {
+        let (w, h) = (320u32, 420u32);
+        let base = vec![248.0f32; (w * h * 3) as usize];
+        let desk = [180.0, 170.0, 155.0];
+        // Tight quiet margins: [28, 32, 24, 26] with safe_px = 4 => max_r for BR = min(24, 26) - 4 = 20.
+        let quiet = [28u32, 32, 24, 26];
+        let safe_px = 4u32;
+        let mut buf = base.clone();
+        let mut art = vec![0u16; (w * h) as usize];
+        let mut rng = ChaCha8Rng::seed_from_u64(9001);
+        let out = apply_corner_lift_curl(
+            &mut buf,
+            w,
+            h,
+            &mut rng,
+            2, // BR
+            quiet,
+            safe_px,
+            desk,
+            None,
+            None,
+            0.85,
+            Some((&mut art, 0x10)),
+        );
+        assert_eq!(out.corner, "br");
+        assert!(
+            (8.0..=20.0).contains(&out.radius_px),
+            "radius {} must clamp strictly to <= 20.0",
+            out.radius_px
+        );
+        // Content bbox [28..320-24, 32..420-26] = [28..296, 32..394] must have ZERO modified pixels.
+        for y in 32..394u32 {
+            for x in 28..296u32 {
+                let i = (y * w + x) as usize * 3;
+                assert_eq!(&buf[i..i + 3], &base[i..i + 3]);
+                assert_eq!(art[(y * w + x) as usize], 0);
+            }
+        }
+        // Tip pixel (w-1, h-1) must show shadowed desk (< desk luma).
+        let tip = ((h - 1) * w + (w - 1)) as usize * 3;
+        let tip_luma = 0.299 * buf[tip] + 0.587 * buf[tip + 1] + 0.114 * buf[tip + 2];
+        let desk_luma = 0.299 * desk[0] + 0.587 * desk[1] + 0.114 * desk[2];
+        assert!(
+            tip_luma < desk_luma - 10.0,
+            "expected cast triangle shadow at lifted corner tip: tip_luma={tip_luma:.1}, desk_luma={desk_luma:.1}"
+        );
+
+        // Generous quiet margins: radius sits inside [0.10 * W, 0.22 * W].
+        let mut buf2 = base;
+        let mut rng2 = ChaCha8Rng::seed_from_u64(42);
+        let out2 = apply_corner_lift_curl(
+            &mut buf2,
+            w,
+            h,
+            &mut rng2,
+            0, // TL
+            [120, 120, 120, 120],
+            4,
+            desk,
+            None,
+            None,
+            0.8,
+            None,
+        );
+        assert_eq!(out2.corner, "tl");
+        assert!(
+            out2.radius_px >= 0.10 * w as f32 - 1e-3 && out2.radius_px <= 0.22 * w as f32 + 1e-3,
+            "expected r in 0.10..=0.22 * W ({}..={}), got {}",
+            0.10 * w as f32,
+            0.22 * w as f32,
+            out2.radius_px
+        );
+    }
+
+    #[test]
+    fn corner_lift_curl_with_inward_quad_clamps_to_content_bbox_and_stamps_matching_mask() {
+        let (w, h) = (320u32, 420u32);
+        let base = vec![248.0f32; (w * h * 3) as usize];
+        let desk = [140.0, 130.0, 118.0];
+        // Canvas-edge margins look huge (100 px), but the page quad is shifted inward
+        // (e.g. low_page_fill / inward perspective) so quad[0]=(45, 45) is only
+        // (27, 27) away from content_bbox=[72, 72, 248, 348] => local lx+ly = 54.
+        let quad = [
+            (45.0f32, 45.0f32),
+            (275.0f32, 50.0f32),
+            (270.0f32, 375.0f32),
+            (48.0f32, 370.0f32),
+        ];
+        let cbox = [72u32, 72, 248, 348];
+        let safe_px = 4u32;
+        let mut buf = base.clone();
+        let mut art_inline = vec![0u16; (w * h) as usize];
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        let out = apply_corner_lift_curl(
+            &mut buf,
+            w,
+            h,
+            &mut rng,
+            0, // TL
+            [100, 100, 100, 100],
+            safe_px,
+            desk,
+            Some(quad),
+            Some(cbox),
+            0.9,
+            Some((&mut art_inline, 0x20)),
+        );
+        assert_eq!(out.corner, "tl");
+        assert!(
+            out.radius_px >= 8.0 && out.radius_px <= 51.0,
+            "radius {} must clamp strictly below local content_bbox distance (~54 - 4)",
+            out.radius_px
+        );
+        for y in cbox[1]..=cbox[3] {
+            for x in cbox[0]..=cbox[2] {
+                let i = (y * w + x) as usize * 3;
+                assert_eq!(&buf[i..i + 3], &base[i..i + 3]);
+                assert_eq!(art_inline[(y * w + x) as usize], 0);
+            }
+        }
+
+        // Verify stamp_corner_lift_curl_mask matches the curl triangle and leaves content_bbox clean.
+        let mut art_stamp = vec![0u16; (w * h) as usize];
+        stamp_corner_lift_curl_mask(&mut art_stamp, w, h, 0, out.radius_px, Some(quad), 0x20);
+        assert!(art_stamp.contains(&0x20));
+        for y in cbox[1]..=cbox[3] {
+            for x in cbox[0]..=cbox[2] {
+                assert_eq!(art_stamp[(y * w + x) as usize], 0);
+            }
+        }
+        for (idx, &v) in art_stamp.iter().enumerate() {
+            if v != 0 {
+                assert_eq!(art_inline[idx], 0x20);
+            }
+        }
+
+        // Tight inward quad where content_bbox is too close (< 8 px): must return "none" and not touch buf.
+        let mut tight_buf = base.clone();
+        let mut rng_tight = ChaCha8Rng::seed_from_u64(4242);
+        let tight_quad = [
+            (69.0f32, 69.0f32),
+            (251.0f32, 69.0f32),
+            (251.0f32, 351.0f32),
+            (69.0f32, 351.0f32),
+        ];
+        let out_tight = apply_corner_lift_curl(
+            &mut tight_buf,
+            w,
+            h,
+            &mut rng_tight,
+            0,
+            [100, 100, 100, 100],
+            4,
+            desk,
+            Some(tight_quad),
+            Some(cbox),
+            0.9,
+            None,
+        );
+        assert_eq!(out_tight.corner, "none");
+        assert_eq!(out_tight.radius_px, 0.0);
+        assert_eq!(tight_buf, base);
+
+        // Out-of-bounds quad vertex must return "none" cleanly.
+        let mut oob_buf = base.clone();
+        let mut rng_oob = ChaCha8Rng::seed_from_u64(4242);
+        let oob_quad = [
+            (-12.0f32, -8.0f32),
+            (280.0f32, 10.0f32),
+            (280.0f32, 380.0f32),
+            (10.0f32, 380.0f32),
+        ];
+        let out_oob = apply_corner_lift_curl(
+            &mut oob_buf,
+            w,
+            h,
+            &mut rng_oob,
+            0,
+            [100, 100, 100, 100],
+            4,
+            desk,
+            Some(oob_quad),
+            Some(cbox),
+            0.9,
+            None,
+        );
+        assert_eq!(out_oob.corner, "none");
+        assert_eq!(out_oob.radius_px, 0.0);
+        assert_eq!(oob_buf, base);
     }
 }
