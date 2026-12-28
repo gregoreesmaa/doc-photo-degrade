@@ -1859,6 +1859,7 @@ mod tests {
             assert_eq!(p.focus_mode, "uniform");
             assert_eq!(p.tilt_sigma, 0.0);
             assert_eq!(p.micro_shake_len_px, 0.0);
+            assert_eq!(p.micro_shake_curvature, 0.0);
             assert_eq!(p.perspective_max_frac, 0.0);
             assert_eq!(p.glare_alpha, 0.0);
             assert_eq!(p.vignette_strength, 0.0);
@@ -1895,6 +1896,7 @@ mod tests {
             assert_eq!(p.focus_mode, "uniform");
             assert_eq!(p.tilt_sigma, 0.0);
             assert_eq!(p.micro_shake_len_px, 0.0);
+            assert_eq!(p.micro_shake_curvature, 0.0);
             assert_eq!(p.glare_alpha, 0.0);
             assert_eq!(p.curl_side, "spine");
             assert!(
@@ -1917,6 +1919,7 @@ mod tests {
             assert_eq!(p.focus_mode, "uniform");
             assert_eq!(p.tilt_sigma, 0.0);
             assert_eq!(p.micro_shake_len_px, 0.0);
+            assert_eq!(p.micro_shake_curvature, 0.0);
             assert_eq!(p.perspective_max_frac, 0.0);
             assert_eq!(p.glare_alpha, 0.0);
         }

@@ -561,12 +561,15 @@ pub struct DegradeParams {
     /// Oblique tilt-shift focus band angle in degrees `[0, 180)` (`0.0` = horizontal).
     #[serde(default)]
     pub focus_angle_deg: f32,
-    /// Subtle handheld directional micro-shake angle in degrees `[0, 180)`.
+    /// Subtle handheld micro-shake primary trajectory angle in degrees `[0, 180)`.
     #[serde(default)]
     pub micro_shake_angle_deg: f32,
-    /// Subtle handheld directional micro-shake 1D kernel half-length in pixels (`0.0` = off).
+    /// Handheld micro-shake 2D trajectory arc length in pixels (`0.0` = off).
     #[serde(default)]
     pub micro_shake_len_px: f32,
+    /// Handheld micro-shake 2D trajectory curvature / lateral-jitter ratio (`0.0` = 1D line or off).
+    #[serde(default)]
+    pub micro_shake_curvature: f32,
     // Lighting
     pub glare_center: [f32; 2],
     pub glare_radius: f32,
@@ -2798,14 +2801,18 @@ fn degrade_image_inner(
         blur_sigma = blur_sigma.min(0.65 * rescale_k);
         tilt_sigma = tilt_sigma.min(0.65 * rescale_k);
     }
-    let (micro_shake_angle_deg, micro_shake_len_px) =
+    let (micro_shake_angle_deg, micro_shake_len_px, micro_shake_curvature) =
         if !is_scanner_mtf && s > 0.15 && rng.gen::<f32>() < 0.30 {
-            (
-                rng.gen_range(0.0..180.0f32),
-                (s * rng.gen_range(0.7..2.2) * rescale_k).clamp(0.5, 3.5),
-            )
+            let mut curv_rng = ChaCha8Rng::seed_from_u64(file_seed ^ 0x4D53_484B_4355_5256);
+            let angle = rng.gen_range(0.0..180.0f32);
+            // Total 2D trajectory arc length ~1.0..5.5 px at native scale (scaled by strength
+            // and `rescale_k`, keeping sheet-music stems and noteheads legible).
+            let raw_len = (0.45 + 0.55 * s) * rng.gen_range(1.0..5.5f32) * rescale_k;
+            let len_px = raw_len.clamp(0.45, 5.5);
+            let curvature = curv_rng.gen_range(0.20..0.85f32);
+            (angle, len_px, curvature)
         } else {
-            (0.0, 0.0)
+            (0.0, 0.0, 0.0)
         };
     let (ca_optical_center, ca_cubic_weight, mut field_curvature) =
         if cfg.realism.enable_radial_optics && s > 0.05 {
@@ -2913,63 +2920,15 @@ fn degrade_image_inner(
                 });
             }
         }
-        // Occasional subtle handheld directional micro-shake (5-tap bilinear 1D motion kernel).
+        // Occasional subtle handheld 2D curved-path micro-shake (9-tap bilinear PSF).
         if !defocus_tail_active && micro_shake_len_px > 0.4 && w > 8 && h > 8 {
-            let rad = micro_shake_angle_deg.to_radians();
-            let (dx, dy) = (
-                rad.cos() * micro_shake_len_px,
-                rad.sin() * micro_shake_len_px,
+            let taps = build_micro_shake_kernel(
+                file_seed,
+                micro_shake_angle_deg,
+                micro_shake_len_px,
+                micro_shake_curvature,
             );
-            const TAPS: [(f32, f32); 5] = [
-                (-1.0, 0.12),
-                (-0.5, 0.23),
-                (0.0, 0.30),
-                (0.5, 0.23),
-                (1.0, 0.12),
-            ];
-            let offsets: [(f32, f32, f32); 5] = TAPS.map(|(t, wt)| (dx * t, dy * t, wt));
-            let src = buf.clone();
-            let (wf_max, hf_max) = ((w - 1) as f32, (h - 1) as f32);
-            let ws = w as usize;
-            for y in 0..h {
-                let yf = y as f32;
-                let row_off = (y as usize) * ws;
-                for x in 0..w {
-                    let xf = x as f32;
-                    let mut acc = [0.0f32; 3];
-                    for &(ox, oy, wt) in &offsets {
-                        let sx = (xf + ox).clamp(0.0, wf_max);
-                        let sy = (yf + oy).clamp(0.0, hf_max);
-                        let x0 = (sx as u32).min(w - 1);
-                        let y0 = (sy as u32).min(h - 1);
-                        let x1 = (x0 + 1).min(w - 1);
-                        let y1 = (y0 + 1).min(h - 1);
-                        let fx = sx - x0 as f32;
-                        let fy = sy - y0 as f32;
-                        let w00 = (1.0 - fx) * (1.0 - fy) * wt;
-                        let w10 = fx * (1.0 - fy) * wt;
-                        let w01 = (1.0 - fx) * fy * wt;
-                        let w11 = fx * fy * wt;
-                        let i00 = ((y0 as usize) * ws + x0 as usize) * 3;
-                        let i10 = ((y0 as usize) * ws + x1 as usize) * 3;
-                        let i01 = ((y1 as usize) * ws + x0 as usize) * 3;
-                        let i11 = ((y1 as usize) * ws + x1 as usize) * 3;
-                        acc[0] += src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11;
-                        acc[1] += src[i00 + 1] * w00
-                            + src[i10 + 1] * w10
-                            + src[i01 + 1] * w01
-                            + src[i11 + 1] * w11;
-                        acc[2] += src[i00 + 2] * w00
-                            + src[i10 + 2] * w10
-                            + src[i01 + 2] * w01
-                            + src[i11 + 2] * w11;
-                    }
-                    let dst_i = (row_off + x as usize) * 3;
-                    buf[dst_i] = acc[0].clamp(0.0, 255.0);
-                    buf[dst_i + 1] = acc[1].clamp(0.0, 255.0);
-                    buf[dst_i + 2] = acc[2].clamp(0.0, 255.0);
-                }
-            }
+            apply_micro_shake_kernel(&mut buf, w, h, &taps);
         }
     }
 
@@ -3457,6 +3416,7 @@ fn degrade_image_inner(
         focus_angle_deg: if use_gpu { 0.0 } else { focus_angle_deg },
         micro_shake_angle_deg: if use_gpu { 0.0 } else { micro_shake_angle_deg },
         micro_shake_len_px: if use_gpu { 0.0 } else { micro_shake_len_px },
+        micro_shake_curvature: if use_gpu { 0.0 } else { micro_shake_curvature },
         glare_center: [gx, gy],
         glare_radius,
         glare_alpha,
@@ -4485,6 +4445,251 @@ where
     }
 }
 
+/// Number of bilinear taps sampled along the 2D handheld camera-shake trajectory.
+pub const MICRO_SHAKE_TAPS: usize = 9;
+
+/// Build a centered, normalized 9-tap 2D curved camera-shake PSF kernel `[(dx, dy, weight); 9]`.
+///
+/// Generates a smooth cubic Bezier trajectory oriented along `angle_deg`, with
+/// lateral curvature/jitter controlled by `curvature` (`0.0` = straight 1D line,
+/// `> 0.0` = 2D curved arc or S-bend), scaled to total 2D Euclidean arc length
+/// `len_px`, weighted with endpoint-dwell & shutter-press velocity modulation
+/// (`sum(weights) == 1.0`), and centered at its weighted centroid
+/// (`sum(w_i * dx_i) == 0`, `sum(w_i * dy_i) == 0`) to preserve geometric alignment.
+pub fn build_micro_shake_kernel(
+    seed: u64,
+    angle_deg: f32,
+    len_px: f32,
+    curvature: f32,
+) -> [(f32, f32, f32); MICRO_SHAKE_TAPS] {
+    if !len_px.is_finite() || len_px <= 0.0 {
+        let mut out = [(0.0f32, 0.0f32, 0.0f32); MICRO_SHAKE_TAPS];
+        out[MICRO_SHAKE_TAPS / 2].2 = 1.0;
+        return out;
+    }
+    let curv = if curvature.is_finite() {
+        curvature.max(0.0)
+    } else {
+        0.0
+    };
+    let mut krng = ChaCha8Rng::seed_from_u64(seed ^ 0x4D53_484B_5041_5448);
+    let rad = angle_deg.to_radians();
+    let (ax, ay) = (rad.cos(), rad.sin());
+
+    let u1 = krng.gen_range(-0.35f32..-0.02f32);
+    let u2 = krng.gen_range(0.02f32..0.35f32);
+    let (v1, v2) = if curv > 1e-6 {
+        let s1 = if krng.gen::<bool>() { 1.0f32 } else { -1.0f32 };
+        let s2 = if krng.gen::<f32>() < 0.45 { -s1 } else { s1 };
+        (
+            s1 * curv * krng.gen_range(0.55f32..1.15f32),
+            s2 * curv * krng.gen_range(0.55f32..1.15f32),
+        )
+    } else {
+        (0.0f32, 0.0f32)
+    };
+
+    let mut pts = [(0.0f32, 0.0f32); MICRO_SHAKE_TAPS];
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let t = i as f32 / (MICRO_SHAKE_TAPS - 1) as f32;
+        let omt = 1.0 - t;
+        let b0 = omt * omt * omt;
+        let b1 = 3.0 * omt * omt * t;
+        let b2 = 3.0 * omt * t * t;
+        let b3 = t * t * t;
+        *pt = (
+            b0 * (-0.5) + b1 * u1 + b2 * u2 + b3 * 0.5,
+            b1 * v1 + b2 * v2,
+        );
+    }
+
+    let mut segs = [0.0f32; MICRO_SHAKE_TAPS - 1];
+    let mut raw_arc = 0.0f32;
+    for i in 0..(MICRO_SHAKE_TAPS - 1) {
+        let d = (pts[i + 1].0 - pts[i].0).hypot(pts[i + 1].1 - pts[i].1);
+        segs[i] = d;
+        raw_arc += d;
+    }
+    let scale = len_px / raw_arc.max(1e-5);
+    for pt in &mut pts {
+        pt.0 *= scale;
+        pt.1 *= scale;
+    }
+
+    let mean_ds = (raw_arc * scale) / (MICRO_SHAKE_TAPS - 1) as f32;
+    let dwell_amp = krng.gen_range(0.30f32..0.85f32);
+    let asym_bias = krng.gen_range(-0.32f32..0.32f32);
+    let mut weights = [0.0f32; MICRO_SHAKE_TAPS];
+    let mut w_sum = 0.0f32;
+    for i in 0..MICRO_SHAKE_TAPS {
+        let ds_i = if i == 0 {
+            segs[0] * scale
+        } else if i + 1 == MICRO_SHAKE_TAPS {
+            segs[MICRO_SHAKE_TAPS - 2] * scale
+        } else {
+            0.5 * (segs[i - 1] + segs[i]) * scale
+        };
+        let rel_step = (ds_i / mean_ds.max(1e-5)).clamp(0.45, 1.8);
+        let vel_dwell = (1.0 / rel_step).powf(0.45);
+        let t = i as f32 / (MICRO_SHAKE_TAPS - 1) as f32;
+        let u_t = 2.0 * (t - 0.5);
+        let end_dwell = 1.0 + dwell_amp * (u_t * u_t);
+        let press_bias = 1.0 + asym_bias * u_t;
+        let tremor_mod = if curv > 1e-6 {
+            krng.gen_range(0.88f32..1.12f32)
+        } else {
+            1.0f32
+        };
+        let wi = (vel_dwell * end_dwell * press_bias * tremor_mod).max(0.02);
+        weights[i] = wi;
+        w_sum += wi;
+    }
+    let inv_w = 1.0 / w_sum.max(1e-6);
+    for wi in &mut weights {
+        *wi *= inv_w;
+    }
+
+    let cu: f32 = pts.iter().zip(weights.iter()).map(|(p, &wi)| p.0 * wi).sum();
+    let cv: f32 = pts.iter().zip(weights.iter()).map(|(p, &wi)| p.1 * wi).sum();
+
+    let mut out = [(0.0f32, 0.0f32, 0.0f32); MICRO_SHAKE_TAPS];
+    for i in 0..MICRO_SHAKE_TAPS {
+        let lu = pts[i].0 - cu;
+        let lv = pts[i].1 - cv;
+        out[i] = (lu * ax - lv * ay, lu * ay + lv * ax, weights[i]);
+    }
+    out
+}
+
+/// Convolve an RGB `f32` buffer in-place with a bilinear PSF kernel `taps = [(dx, dy, weight)]`.
+pub fn apply_micro_shake_kernel(buf: &mut [f32], w: u32, h: u32, taps: &[(f32, f32, f32)]) {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || taps.is_empty() || buf.len() < wu * hu * 3 {
+        return;
+    }
+    struct PreTap {
+        ix: i32,
+        iy: i32,
+        w00: f32,
+        w10: f32,
+        w01: f32,
+        w11: f32,
+    }
+    let mut ptaps = Vec::with_capacity(taps.len());
+    let (mut min_ix, mut max_ix1) = (0i32, 1i32);
+    let (mut min_iy, mut max_iy1) = (0i32, 1i32);
+    for &(ox, oy, wt) in taps {
+        if !ox.is_finite() || !oy.is_finite() || !wt.is_finite() || wt == 0.0 {
+            continue;
+        }
+        let ix = ox.floor() as i32;
+        let iy = oy.floor() as i32;
+        let fx = ox - ix as f32;
+        let fy = oy - iy as f32;
+        ptaps.push(PreTap {
+            ix,
+            iy,
+            w00: (1.0 - fx) * (1.0 - fy) * wt,
+            w10: fx * (1.0 - fy) * wt,
+            w01: (1.0 - fx) * fy * wt,
+            w11: fx * fy * wt,
+        });
+        min_ix = min_ix.min(ix);
+        max_ix1 = max_ix1.max(ix + 1);
+        min_iy = min_iy.min(iy);
+        max_iy1 = max_iy1.max(iy + 1);
+    }
+    if ptaps.is_empty() {
+        return;
+    }
+    let src = buf.to_vec();
+    let row_stride = wu * 3;
+    let wi = w as i32;
+    let hi = h as i32;
+    let x_lo = ((-min_ix).max(0) as u32).min(w);
+    let x_hi = ((wi - max_ix1).max(0) as u32).min(w).max(x_lo);
+    let y_lo = ((-min_iy).max(0) as u32).min(h);
+    let y_hi = ((hi - max_iy1).max(0) as u32).min(h).max(y_lo);
+
+    let eval_clamped = |x: i32, y: i32| -> [f32; 3] {
+        let mut acc = [0.0f32; 3];
+        for t in &ptaps {
+            let x0 = (x + t.ix).clamp(0, wi - 1) as usize;
+            let x1 = (x + t.ix + 1).clamp(0, wi - 1) as usize;
+            let y0 = (y + t.iy).clamp(0, hi - 1) as usize;
+            let y1 = (y + t.iy + 1).clamp(0, hi - 1) as usize;
+            let i00 = y0 * row_stride + x0 * 3;
+            let i10 = y0 * row_stride + x1 * 3;
+            let i01 = y1 * row_stride + x0 * 3;
+            let i11 = y1 * row_stride + x1 * 3;
+            acc[0] += src[i00] * t.w00 + src[i10] * t.w10 + src[i01] * t.w01 + src[i11] * t.w11;
+            acc[1] += src[i00 + 1] * t.w00
+                + src[i10 + 1] * t.w10
+                + src[i01 + 1] * t.w01
+                + src[i11 + 1] * t.w11;
+            acc[2] += src[i00 + 2] * t.w00
+                + src[i10 + 2] * t.w10
+                + src[i01 + 2] * t.w01
+                + src[i11 + 2] * t.w11;
+        }
+        acc
+    };
+
+    for y in 0..h {
+        let row_off = (y as usize) * row_stride;
+        if y >= y_lo && y < y_hi {
+            for x in 0..x_lo {
+                let acc = eval_clamped(x as i32, y as i32);
+                let dst_i = row_off + (x as usize) * 3;
+                buf[dst_i] = acc[0].clamp(0.0, 255.0);
+                buf[dst_i + 1] = acc[1].clamp(0.0, 255.0);
+                buf[dst_i + 2] = acc[2].clamp(0.0, 255.0);
+            }
+            for x in x_lo..x_hi {
+                let mut acc = [0.0f32; 3];
+                let xi = x as i32;
+                let yi = y as i32;
+                for t in &ptaps {
+                    let i00 = ((yi + t.iy) as usize) * row_stride + ((xi + t.ix) as usize) * 3;
+                    let i10 = i00 + 3;
+                    let i01 = i00 + row_stride;
+                    let i11 = i01 + 3;
+                    acc[0] +=
+                        src[i00] * t.w00 + src[i10] * t.w10 + src[i01] * t.w01 + src[i11] * t.w11;
+                    acc[1] += src[i00 + 1] * t.w00
+                        + src[i10 + 1] * t.w10
+                        + src[i01 + 1] * t.w01
+                        + src[i11 + 1] * t.w11;
+                    acc[2] += src[i00 + 2] * t.w00
+                        + src[i10 + 2] * t.w10
+                        + src[i01 + 2] * t.w01
+                        + src[i11 + 2] * t.w11;
+                }
+                let dst_i = row_off + (x as usize) * 3;
+                buf[dst_i] = acc[0].clamp(0.0, 255.0);
+                buf[dst_i + 1] = acc[1].clamp(0.0, 255.0);
+                buf[dst_i + 2] = acc[2].clamp(0.0, 255.0);
+            }
+            for x in x_hi..w {
+                let acc = eval_clamped(x as i32, y as i32);
+                let dst_i = row_off + (x as usize) * 3;
+                buf[dst_i] = acc[0].clamp(0.0, 255.0);
+                buf[dst_i + 1] = acc[1].clamp(0.0, 255.0);
+                buf[dst_i + 2] = acc[2].clamp(0.0, 255.0);
+            }
+        } else {
+            for x in 0..w {
+                let acc = eval_clamped(x as i32, y as i32);
+                let dst_i = row_off + (x as usize) * 3;
+                buf[dst_i] = acc[0].clamp(0.0, 255.0);
+                buf[dst_i + 1] = acc[1].clamp(0.0, 255.0);
+                buf[dst_i + 2] = acc[2].clamp(0.0, 255.0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5092,6 +5297,7 @@ mod tests {
             if p.micro_shake_len_px > 0.4 {
                 saw_shake = true;
                 assert!((0.0..180.0).contains(&p.micro_shake_angle_deg));
+                assert!(p.micro_shake_curvature > 0.0);
             }
             if p.tone_gamma_ev > 0.02 {
                 saw_pos_gamma = true;
@@ -6065,6 +6271,152 @@ mod tests {
                     r1.params.band_folder.header_graze_present,
                     "expected header_graze_present on {w}x{h}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn micro_shake_2d_kernel_is_normalized_centered_and_curved_non_collinear() {
+        for seed in 0..16u64 {
+            let angle = (seed as f32) * 11.25;
+            let len_px = 1.2 + (seed % 5) as f32 * 0.9;
+            let curved = build_micro_shake_kernel(seed, angle, len_px, 0.55);
+            let straight = build_micro_shake_kernel(seed, angle, len_px, 0.0);
+
+            // Kernel weights sum to 1.0 and centroid is centered at (0, 0).
+            let w_sum: f32 = curved.iter().map(|t| t.2).sum();
+            let cx: f32 = curved.iter().map(|t| t.0 * t.2).sum();
+            let cy: f32 = curved.iter().map(|t| t.1 * t.2).sum();
+            assert!((w_sum - 1.0).abs() < 1e-5, "seed {seed}: weight sum {w_sum}");
+            assert!(cx.abs() < 1e-5 && cy.abs() < 1e-5, "seed {seed}: centroid ({cx}, {cy})");
+            assert!(curved.iter().all(|t| t.2 > 0.0));
+
+            let sw_sum: f32 = straight.iter().map(|t| t.2).sum();
+            assert!((sw_sum - 1.0).abs() < 1e-5);
+
+            // Straight 1D kernel stays collinear along `angle`; curved 2D path deviates off-axis.
+            let rad = angle.to_radians();
+            let (nx, ny) = (-rad.sin(), rad.cos());
+            let max_perp_straight = straight
+                .iter()
+                .map(|t| (t.0 * nx + t.1 * ny).abs())
+                .fold(0.0f32, f32::max);
+            let max_perp_curved = curved
+                .iter()
+                .map(|t| (t.0 * nx + t.1 * ny).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_perp_straight < 1e-5,
+                "seed {seed}: 1D kernel should be collinear, got {max_perp_straight}"
+            );
+            assert!(
+                max_perp_curved > 0.05 * len_px,
+                "seed {seed}: curved 2D path must be non-collinear, got {max_perp_curved} for len={len_px}"
+            );
+        }
+
+        // Mean brightness preservation and distinct 2D smear vs 1D straight-line blur.
+        let (w, h) = (64u32, 64u32);
+        let mut base = vec![240.0f32; (w * h * 3) as usize];
+        for y in 28..36 {
+            for x in 28..36 {
+                let i = ((y * w + x) * 3) as usize;
+                base[i..i + 3].copy_from_slice(&[20.0, 20.0, 20.0]);
+            }
+        }
+        let mean_before: f32 = base.iter().sum::<f32>() / base.len() as f32;
+        let k_curved = build_micro_shake_kernel(77, 25.0, 4.2, 0.65);
+        let k_1d = build_micro_shake_kernel(77, 25.0, 4.2, 0.0);
+
+        let mut out_curved = base.clone();
+        apply_micro_shake_kernel(&mut out_curved, w, h, &k_curved);
+        let mut out_1d = base.clone();
+        apply_micro_shake_kernel(&mut out_1d, w, h, &k_1d);
+
+        let mean_curved: f32 = out_curved.iter().sum::<f32>() / out_curved.len() as f32;
+        assert!(
+            (mean_curved - mean_before).abs() < 1e-2,
+            "mean brightness drifted: before={mean_before}, after={mean_curved}"
+        );
+        let max_diff = out_curved
+            .iter()
+            .zip(out_1d.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 5.0,
+            "expected curved 2D path smear to differ distinctly from 1D straight blur, max_diff={max_diff}"
+        );
+
+        // Constant buffer stays bit-exact / invariant under kernel application.
+        let mut flat = vec![173.25f32; (w * h * 3) as usize];
+        apply_micro_shake_kernel(&mut flat, w, h, &k_curved);
+        assert!(flat.iter().all(|&v| (v - 173.25).abs() < 1e-3));
+    }
+
+    #[test]
+    fn micro_shake_2d_is_deterministic_and_zero_on_flatbed_and_overhead() {
+        let mut page = RgbImage::from_pixel(160, 200, image::Rgb([248, 246, 240]));
+        for y in (32..168).step_by(10) {
+            for x in 24..136 {
+                page.put_pixel(x, y, image::Rgb([18, 18, 20]));
+            }
+        }
+
+        // Handheld PhonePhoto: triggers realistic 2D shake deterministically.
+        let phone = Degrader::builder()
+            .profile(DocumentProfile::PhonePhoto)
+            .backend(BackendPreference::Cpu)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        let mut saw_curved_shake = false;
+        for seed in 0..32u64 {
+            let a = phone.degrade_image(&page, seed).unwrap();
+            let b = phone.degrade_image(&page, seed).unwrap();
+            assert_eq!(a.image.as_raw(), b.image.as_raw());
+            assert_eq!(a.params.micro_shake_len_px, b.params.micro_shake_len_px);
+            assert_eq!(a.params.micro_shake_angle_deg, b.params.micro_shake_angle_deg);
+            assert_eq!(a.params.micro_shake_curvature, b.params.micro_shake_curvature);
+            if a.params.micro_shake_len_px > 0.0 {
+                saw_curved_shake = true;
+                assert!(
+                    (0.45..=5.5).contains(&a.params.micro_shake_len_px),
+                    "seed {seed}: unexpected len {}",
+                    a.params.micro_shake_len_px
+                );
+                assert!(
+                    (0.20..=0.85).contains(&a.params.micro_shake_curvature),
+                    "seed {seed}: unexpected curvature {}",
+                    a.params.micro_shake_curvature
+                );
+                // Legacy JSON without `micro_shake_curvature` deserializes cleanly to 0.0.
+                let mut val = serde_json::to_value(&a.params).unwrap();
+                val.as_object_mut().unwrap().remove("micro_shake_curvature");
+                let back: DegradeParams = serde_json::from_value(val).unwrap();
+                assert_eq!(back.micro_shake_curvature, 0.0);
+            } else {
+                assert_eq!(a.params.micro_shake_curvature, 0.0);
+            }
+        }
+        assert!(saw_curved_shake, "expected PhonePhoto to trigger curved 2D shake");
+
+        // ArchivalFlatbedScan and LibraryOverhead remain strictly 0.0 shake across seeds.
+        for profile in [
+            DocumentProfile::ArchivalFlatbedScan,
+            DocumentProfile::LibraryOverhead,
+        ] {
+            let deg = Degrader::builder()
+                .profile(profile)
+                .backend(BackendPreference::Cpu)
+                .scale_min(1.0)
+                .build()
+                .unwrap();
+            for seed in 0..16u64 {
+                let res = deg.degrade_image(&page, seed).unwrap();
+                assert_eq!(res.params.micro_shake_len_px, 0.0);
+                assert_eq!(res.params.micro_shake_angle_deg, 0.0);
+                assert_eq!(res.params.micro_shake_curvature, 0.0);
             }
         }
     }
