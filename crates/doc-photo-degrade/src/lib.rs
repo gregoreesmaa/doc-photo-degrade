@@ -76,6 +76,7 @@ pub use realism::{RealismConfig, ScannerMtfProfile};
 pub use reproject::{
     bend_backward, bend_forward_exact, transform_bbox, transform_bbox_exact, transform_point_exact,
     transform_point_linear, transform_polygon, transform_polygon_exact, unproject_point_exact,
+    ReprojectContext, ReprojectGrid, ReprojectedBoxNorm,
 };
 pub use wear::WearParams;
 

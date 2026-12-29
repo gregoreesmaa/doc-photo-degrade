@@ -262,9 +262,39 @@ pub fn bend_forward_exact(
     )
 }
 
+/// Dense normalized warp grid sampled at cell centers `(gx + 0.5) / grid_w`,
+/// `(gy + 0.5) / grid_h` in row-major order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReprojectGrid {
+    pub grid_w: usize,
+    pub grid_h: usize,
+    /// Inverse map (output cell center -> working-space `[u, v]`), `[-1.0, -1.0]` outside page.
+    pub inv_uv: Vec<[f32; 2]>,
+    /// Forward map (working-space cell center -> output `[u, v]`).
+    pub fwd_uv: Vec<[f32; 2]>,
+    /// `1` when the output cell center lies inside the document page, else `0`.
+    pub in_content: Vec<u8>,
+}
+
+/// Result of reprojecting a normalized `[u0, v0, u1, v1]` bounding box into
+/// normalized output `[0, 1]` coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReprojectedBoxNorm {
+    /// Tight projected AABB clamped to `[0.0, 1.0]`.
+    pub bbox_norm: [f64; 4],
+    /// Unclamped tight projected AABB.
+    pub raw_bbox_norm: [f64; 4],
+    /// Projected corners in `(TL, TR, BR, BL)` order.
+    pub quad_norm: [[f64; 2]; 4],
+    /// Clamped area divided by raw area (`0.0` if raw area `<= 0.0`).
+    pub visible_area_frac: f64,
+    /// True when the clamped box has strictly positive width and height inside `[0, 1]`.
+    pub in_bounds: bool,
+}
+
 /// Precomputed geometric transform context for fast per-pixel forward/backward
 /// exact reprojection (hoists homography solve/invert and rotation trig).
-pub(crate) struct ReprojectContext<'a> {
+pub struct ReprojectContext<'a> {
     pub(crate) params: &'a DegradeParams,
     pub(crate) w0: u32,
     pub(crate) h0: u32,
@@ -280,7 +310,7 @@ pub(crate) struct ReprojectContext<'a> {
 }
 
 impl<'a> ReprojectContext<'a> {
-    pub(crate) fn new(params: &'a DegradeParams) -> Self {
+    pub fn new(params: &'a DegradeParams) -> Self {
         let (w0, h0) = working_dims(params);
         let has_persp = params
             .corner_offsets
@@ -340,8 +370,31 @@ impl<'a> ReprojectContext<'a> {
         }
     }
 
+    /// Original pre-`max_width` / pre-`train_width` input dimensions, falling
+    /// back to [`Self::working_dims`] if either recorded dimension is zero.
     #[inline]
-    pub(crate) fn forward(&self, x: f64, y: f64) -> (f64, f64) {
+    pub fn orig_dims(&self) -> (u32, u32) {
+        if self.params.orig_width == 0 || self.params.orig_height == 0 {
+            (self.w0, self.h0)
+        } else {
+            (self.params.orig_width, self.params.orig_height)
+        }
+    }
+
+    /// Working-image dimensions prior to bend, perspective, and framing.
+    #[inline]
+    pub fn working_dims(&self) -> (u32, u32) {
+        (self.w0, self.h0)
+    }
+
+    /// Final degraded output image dimensions.
+    #[inline]
+    pub fn output_dims(&self) -> (u32, u32) {
+        (self.params.width, self.params.height)
+    }
+
+    #[inline]
+    pub fn forward(&self, x: f64, y: f64) -> (f64, f64) {
         // 1. Exact non-linear page bend (src -> bent).
         let (mut px, mut py) = bend_forward_exact(x, y, self.w0, self.h0, self.params);
 
@@ -483,10 +536,42 @@ impl<'a> ReprojectContext<'a> {
         }
     }
 
+    /// Normalized `[0, 1]` forward map invariant to `max_width` / `train_width`
+    /// pre-scaling. Returns `(u, v)` unchanged if working or output dimensions are zero.
+    #[inline]
+    pub fn forward_norm(&self, u: f64, v: f64) -> (f64, f64) {
+        let (ow, oh) = (self.params.width, self.params.height);
+        if self.w0 == 0 || self.h0 == 0 || ow == 0 || oh == 0 {
+            return (u, v);
+        }
+        let (ox, oy) = self.forward(u * self.w0 as f64, v * self.h0 as f64);
+        (ox / ow as f64, oy / oh as f64)
+    }
+
+    /// Normalized `[0, 1]` backward map. Returns `None` outside the page or if
+    /// working or output dimensions are zero.
+    #[inline]
+    pub fn unproject_norm(&self, u_out: f64, v_out: f64) -> Option<(f64, f64)> {
+        let (ow, oh) = (self.params.width, self.params.height);
+        if self.w0 == 0 || self.h0 == 0 || ow == 0 || oh == 0 {
+            return None;
+        }
+        let (sx, sy) = self.unproject(u_out * ow as f64, v_out * oh as f64)?;
+        Some((sx / self.w0 as f64, sy / self.h0 as f64))
+    }
+
+    /// Four working-space page corners `(TL, TR, BR, BL)` mapped through [`Self::forward_norm`].
+    pub fn page_corners_out_norm(&self) -> [[f64; 2]; 4] {
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| {
+            let (ou, ov) = self.forward_norm(u, v);
+            [ou, ov]
+        })
+    }
+
     /// Returns `(page_quad_out, frame_clip_out)` in final output pixel space (CW, y-down).
     /// A pixel is on-page iff it lies inside BOTH convex quads.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn visible_page_quads_out(&self) -> ([(f64, f64); 4], [(f64, f64); 4]) {
+    pub fn visible_page_quads_out(&self) -> ([(f64, f64); 4], [(f64, f64); 4]) {
         let (wf, hf) = (self.w0 as f64, self.h0 as f64);
         let src_c = [(0.0, 0.0), (wf, 0.0), (wf, hf), (0.0, hf)];
         let mut q_out = [(0.0, 0.0); 4];
@@ -505,6 +590,169 @@ impl<'a> ReprojectContext<'a> {
         (q_out, r_out)
     }
 
+    /// Normalized `[0, 1]` variant of [`Self::visible_page_quads_out`], dividing
+    /// both output quads by `(output_w, output_h)`. Returns zeroed quads if either
+    /// output dimension is zero.
+    pub fn visible_page_quads_out_norm(&self) -> ([[f64; 2]; 4], [[f64; 2]; 4]) {
+        let (ow, oh) = (self.params.width, self.params.height);
+        if ow == 0 || oh == 0 {
+            return ([[0.0; 2]; 4], [[0.0; 2]; 4]);
+        }
+        let (owf, ohf) = (ow as f64, oh as f64);
+        let (q_out, r_out) = self.visible_page_quads_out();
+        (
+            q_out.map(|(x, y)| [x / owf, y / ohf]),
+            r_out.map(|(x, y)| [x / owf, y / ohf]),
+        )
+    }
+
+    /// Sample forward and inverse normalized warp grids at cell centers
+    /// `u = (gx + 0.5) / grid_w`, `v = (gy + 0.5) / grid_h`.
+    pub fn sample_warp_grid(&self, grid_w: usize, grid_h: usize) -> ReprojectGrid {
+        if grid_w == 0 || grid_h == 0 {
+            return ReprojectGrid {
+                grid_w,
+                grid_h,
+                inv_uv: Vec::new(),
+                fwd_uv: Vec::new(),
+                in_content: Vec::new(),
+            };
+        }
+        let n = grid_w
+            .checked_mul(grid_h)
+            .expect("ReprojectGrid cell count overflow");
+        let mut inv_uv = Vec::with_capacity(n);
+        let mut fwd_uv = Vec::with_capacity(n);
+        let mut in_content = Vec::with_capacity(n);
+        let inv_w = 1.0 / grid_w as f64;
+        let inv_h = 1.0 / grid_h as f64;
+        for gy in 0..grid_h {
+            let v = (gy as f64 + 0.5) * inv_h;
+            for gx in 0..grid_w {
+                let u = (gx as f64 + 0.5) * inv_w;
+                let (fu, fv) = self.forward_norm(u, v);
+                fwd_uv.push([fu as f32, fv as f32]);
+                match self.unproject_norm(u, v) {
+                    Some((iu, iv)) => {
+                        inv_uv.push([iu as f32, iv as f32]);
+                        in_content.push(1);
+                    }
+                    None => {
+                        inv_uv.push([-1.0, -1.0]);
+                        in_content.push(0);
+                    }
+                }
+            }
+        }
+        ReprojectGrid {
+            grid_w,
+            grid_h,
+            inv_uv,
+            fwd_uv,
+            in_content,
+        }
+    }
+
+    /// Forward-project a normalized bounding box `[u0, v0, u1, v1]` through
+    /// [`Self::forward_norm`], sampling `samples_per_edge.max(1)` segments per edge
+    /// for a tight curved-bend AABB and clamping to `[0, 1]`.
+    pub fn reproject_bbox_norm(
+        &self,
+        bbox_norm: [f64; 4],
+        samples_per_edge: usize,
+    ) -> ReprojectedBoxNorm {
+        let [u0, v0, u1, v1] = bbox_norm;
+        let n = samples_per_edge.max(1);
+        let quad_norm = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map(|[u, v]| {
+            let (ou, ov) = self.forward_norm(u, v);
+            [ou, ov]
+        });
+
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut visit = |u: f64, v: f64| {
+            let (tx, ty) = self.forward_norm(u, v);
+            min_x = min_x.min(tx);
+            min_y = min_y.min(ty);
+            max_x = max_x.max(tx);
+            max_y = max_y.max(ty);
+        };
+
+        for i in 0..=n {
+            let t = i as f64 / n as f64;
+            visit(u0 + (u1 - u0) * t, v0);
+            visit(u0 + (u1 - u0) * t, v1);
+            visit(u0, v0 + (v1 - v0) * t);
+            visit(u1, v0 + (v1 - v0) * t);
+        }
+
+        let raw_bbox_norm = [min_x, min_y, max_x, max_y];
+        let c0 = min_x.clamp(0.0, 1.0);
+        let c1 = min_y.clamp(0.0, 1.0);
+        let c2 = max_x.clamp(0.0, 1.0);
+        let c3 = max_y.clamp(0.0, 1.0);
+        let clamped_w = (c2 - c0).max(0.0);
+        let clamped_h = (c3 - c1).max(0.0);
+        let raw_area = (max_x - min_x).max(0.0) * (max_y - min_y).max(0.0);
+        let visible_area_frac = if raw_area > 0.0 {
+            ((clamped_w * clamped_h) / raw_area).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let in_bounds = clamped_w > 0.0 && clamped_h > 0.0;
+
+        ReprojectedBoxNorm {
+            bbox_norm: [c0, c1, c2, c3],
+            raw_bbox_norm,
+            quad_norm,
+            visible_area_frac,
+            in_bounds,
+        }
+    }
+
+    /// Forward-project a closed normalized polygon through [`Self::forward`],
+    /// subdividing edges longer than `max_segment_px` (in working-image pixels)
+    /// and returning normalized `[0, 1]` output coordinates.
+    pub fn reproject_polygon_norm(
+        &self,
+        poly_norm: &[(f64, f64)],
+        max_segment_px: f64,
+    ) -> Vec<(f64, f64)> {
+        if poly_norm.is_empty() {
+            return Vec::new();
+        }
+        if poly_norm.len() == 1 {
+            return vec![self.forward_norm(poly_norm[0].0, poly_norm[0].1)];
+        }
+        let (ow, oh) = (self.params.width, self.params.height);
+        if self.w0 == 0 || self.h0 == 0 || ow == 0 || oh == 0 {
+            return poly_norm.to_vec();
+        }
+        let (wf, hf) = (self.w0 as f64, self.h0 as f64);
+        let (owf, ohf) = (ow as f64, oh as f64);
+        let mut out = Vec::with_capacity(poly_norm.len());
+        for i in 0..poly_norm.len() {
+            let (u0, v0) = poly_norm[i];
+            let (u1, v1) = poly_norm[(i + 1) % poly_norm.len()];
+            let (x0, y0) = (u0 * wf, v0 * hf);
+            let (x1, y1) = (u1 * wf, v1 * hf);
+            let len = (x1 - x0).hypot(y1 - y0);
+            let steps = if max_segment_px > 0.0 {
+                (len / max_segment_px).ceil().max(1.0) as usize
+            } else {
+                1
+            };
+            for k in 0..steps {
+                let t = k as f64 / steps as f64;
+                let (ox, oy) = self.forward(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+                out.push((ox / owf, oy / ohf));
+            }
+        }
+        out
+    }
+
     #[inline]
     pub(crate) fn lighting_dims(&self) -> (u32, u32) {
         if self.params.rot_scale_fused {
@@ -515,7 +763,7 @@ impl<'a> ReprojectContext<'a> {
     }
 
     #[inline]
-    pub(crate) fn unproject(&self, x_out: f64, y_out: f64) -> Option<(f64, f64)> {
+    pub fn unproject(&self, x_out: f64, y_out: f64) -> Option<(f64, f64)> {
         const EPS: f64 = 1e-6;
         // 1. Undo downscale -> (x_rot, y_rot).
         let (x_rot, y_rot) = self.undo_downscale(x_out, y_out);
@@ -1234,5 +1482,362 @@ mod tests {
         assert!(ctx.unproject(40.0, -5.0).is_none());
         assert!(ctx.unproject(40.0, 85.0).is_none());
         assert!(ctx.unproject(0.0, 0.0).is_some());
+    }
+
+    fn bent_perspective_params(mode: &str, w0: u32, h0: u32, tight: bool) -> DegradeParams {
+        let mut p = identity_params(w0, h0);
+        p.strength = 1.0;
+        p.curl_side = mode.to_string();
+        p.curl_px = w0 as f32 * 0.08;
+        p.curl_shade = 0.35;
+        p.bend_spine_cx = w0 as f32 * 0.48;
+        p.bend_spine_w = w0 as f32 * 0.05;
+        p.bend_spine_arc_px = 6.5;
+        p.bend_ripple_fx = 2.2;
+        p.bend_ripple_fy = 1.8;
+        p.bend_ripple_ph = 1.1;
+        p.corner_offsets = [[14.0, 9.0], [-12.0, 11.0], [-10.0, -13.0], [15.0, -8.0]];
+        if tight {
+            p.frame_mode = "tight".to_string();
+            p.frame_cut_px = [6, 5, 7, 4];
+        } else {
+            p.frame_mode = "inset".to_string();
+            p.frame_pad_px = [12, 10, 14, 11];
+        }
+        p.rotation_deg = -7.5;
+        let (fw, fh) = framed_dims(w0, h0, &p.frame_mode, p.frame_pad_px, p.frame_cut_px);
+        let th = p.rotation_deg.to_radians();
+        let w_rot = ((fw as f32) * th.cos().abs() + (fh as f32) * th.sin().abs())
+            .ceil()
+            .max(1.0) as u32;
+        let h_rot = ((fw as f32) * th.sin().abs() + (fh as f32) * th.cos().abs())
+            .ceil()
+            .max(1.0) as u32;
+        p.scale_x = 0.67;
+        p.scale_y = 0.64;
+        p.width = ((w_rot as f32 * p.scale_x) as u32).max(1);
+        p.height = ((h_rot as f32 * p.scale_y) as u32).max(1);
+        p
+    }
+
+    #[test]
+    fn reproject_context_dims_and_normalized_invariance() {
+        // Fallback orig_dims when orig_width or orig_height is 0.
+        let mut p_zero_orig = identity_params(120, 80);
+        p_zero_orig.orig_width = 0;
+        let ctx_zero_orig = ReprojectContext::new(&p_zero_orig);
+        assert_eq!(ctx_zero_orig.orig_dims(), (120, 80));
+        assert_eq!(ctx_zero_orig.working_dims(), (120, 80));
+        assert_eq!(ctx_zero_orig.output_dims(), (120, 80));
+
+        // Zero-dim guards avoid division by zero / NaN.
+        let mut p_empty = identity_params(120, 80);
+        p_empty.width = 0;
+        let ctx_empty = ReprojectContext::new(&p_empty);
+        assert_eq!(ctx_empty.forward_norm(0.25, 0.75), (0.25, 0.75));
+        assert_eq!(ctx_empty.unproject_norm(0.25, 0.75), None);
+        assert_eq!(
+            ctx_empty.page_corners_out_norm(),
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        );
+        assert_eq!(
+            ctx_empty.visible_page_quads_out_norm(),
+            ([[0.0; 2]; 4], [[0.0; 2]; 4])
+        );
+        let empty_grid = ctx_empty.sample_warp_grid(3, 2);
+        assert_eq!(empty_grid.in_content, vec![0u8; 6]);
+        assert!(empty_grid.inv_uv.iter().all(|&uv| uv == [-1.0, -1.0]));
+        let sample_poly = [(0.1, 0.2), (0.9, 0.2), (0.9, 0.8)];
+        assert_eq!(
+            ctx_empty.reproject_polygon_norm(&sample_poly, 10.0),
+            sample_poly
+        );
+
+        // Normalized invariance between train_width-rescaled (orig=2480, train=1240)
+        // and native working resolution (orig=1240, train=0) for both CPU and fused paths.
+        for &fused in &[false, true] {
+            let mut p_scaled = bent_perspective_params("spine", 1240, 1754, false);
+            p_scaled.orig_width = 2480;
+            p_scaled.orig_height = 3508;
+            p_scaled.src_width = 2480;
+            p_scaled.src_height = 3508;
+            p_scaled.train_width = 1240;
+            p_scaled.rescale_k = 0.5;
+            p_scaled.rot_scale_fused = fused;
+
+            let mut p_direct = p_scaled.clone();
+            p_direct.orig_width = 1240;
+            p_direct.orig_height = 1754;
+            p_direct.src_width = 1240;
+            p_direct.src_height = 1754;
+            p_direct.train_width = 0;
+            p_direct.rescale_k = 1.0;
+
+            let ctx_a = ReprojectContext::new(&p_scaled);
+            let ctx_b = ReprojectContext::new(&p_direct);
+            assert_eq!(ctx_a.orig_dims(), (2480, 3508));
+            assert_eq!(ctx_b.orig_dims(), (1240, 1754));
+            assert_eq!(ctx_a.working_dims(), (1240, 1754));
+            assert_eq!(ctx_b.working_dims(), (1240, 1754));
+            assert_eq!(ctx_a.output_dims(), ctx_b.output_dims());
+
+            for gy in 1..=6 {
+                for gx in 1..=6 {
+                    let u = gx as f64 / 7.0;
+                    let v = gy as f64 / 7.0;
+                    let (au, av) = ctx_a.forward_norm(u, v);
+                    let (bu, bv) = ctx_b.forward_norm(u, v);
+                    assert!(
+                        (au - bu).hypot(av - bv) < 1e-9,
+                        "fused={fused} forward_norm mismatch at ({u},{v})"
+                    );
+                    let (ru, rv) = ctx_a
+                        .unproject_norm(au, av)
+                        .expect("interior point must unproject");
+                    let (ru2, rv2) = ctx_b
+                        .unproject_norm(bu, bv)
+                        .expect("interior point must unproject");
+                    assert!((ru - u).hypot(rv - v) < 1e-9);
+                    assert!((ru - ru2).hypot(rv - rv2) < 1e-9);
+                }
+            }
+
+            for (ca, cb) in ctx_a
+                .page_corners_out_norm()
+                .iter()
+                .zip(ctx_b.page_corners_out_norm().iter())
+            {
+                assert!((ca[0] - cb[0]).hypot(ca[1] - cb[1]) < 1e-9);
+            }
+            let (qa, ra) = ctx_a.visible_page_quads_out_norm();
+            let (qb, rb) = ctx_b.visible_page_quads_out_norm();
+            for i in 0..4 {
+                assert!((qa[i][0] - qb[i][0]).hypot(qa[i][1] - qb[i][1]) < 1e-9);
+                assert!((ra[i][0] - rb[i][0]).hypot(ra[i][1] - rb[i][1]) < 1e-9);
+            }
+            // Also verify visible_page_quads_out_norm matches manual division of visible_page_quads_out.
+            let (q_px, r_px) = ctx_a.visible_page_quads_out();
+            let (ow, oh) = ctx_a.output_dims();
+            for i in 0..4 {
+                assert!((qa[i][0] - q_px[i].0 / ow as f64).abs() < 1e-12);
+                assert!((qa[i][1] - q_px[i].1 / oh as f64).abs() < 1e-12);
+                assert!((ra[i][0] - r_px[i].0 / ow as f64).abs() < 1e-12);
+                assert!((ra[i][1] - r_px[i].1 / oh as f64).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn sample_warp_grid_accuracy_across_inset_tight_and_rotated() {
+        let empty = ReprojectContext::new(&identity_params(100, 100)).sample_warp_grid(0, 8);
+        assert_eq!(empty.grid_w, 0);
+        assert_eq!(empty.grid_h, 8);
+        assert!(empty.inv_uv.is_empty());
+        assert!(empty.fwd_uv.is_empty());
+        assert!(empty.in_content.is_empty());
+
+        let mut p_inset = identity_params(200, 150);
+        p_inset.frame_mode = "inset".to_string();
+        p_inset.frame_pad_px = [40, 30, 40, 30];
+        p_inset.width = 280;
+        p_inset.height = 210;
+
+        let mut p_tight = identity_params(200, 150);
+        p_tight.frame_mode = "tight".to_string();
+        p_tight.frame_cut_px = [20, 15, 20, 15];
+        p_tight.width = 160;
+        p_tight.height = 120;
+
+        let p_rot = bent_perspective_params("left", 320, 240, false);
+
+        let cases = [
+            ("inset", p_inset, true, true),
+            ("tight", p_tight, true, false),
+            ("rotated", p_rot, true, true),
+        ];
+
+        let (gw, gh) = (24usize, 18usize);
+        for (label, params, expect_inside, expect_outside) in cases {
+            let ctx = ReprojectContext::new(&params);
+            let grid = ctx.sample_warp_grid(gw, gh);
+            assert_eq!(grid.grid_w, gw);
+            assert_eq!(grid.grid_h, gh);
+            assert_eq!(grid.inv_uv.len(), gw * gh);
+            assert_eq!(grid.fwd_uv.len(), gw * gh);
+            assert_eq!(grid.in_content.len(), gw * gh);
+
+            let mut seen_in = 0usize;
+            let mut seen_out = 0usize;
+            for gy in 0..gh {
+                let v = (gy as f64 + 0.5) / gh as f64;
+                for gx in 0..gw {
+                    let u = (gx as f64 + 0.5) / gw as f64;
+                    let idx = gy * gw + gx;
+                    let [fu, fv] = grid.fwd_uv[idx];
+                    let (efu, efv) = ctx.forward_norm(u, v);
+                    assert!((fu as f64 - efu).hypot(fv as f64 - efv) < 1e-6);
+
+                    if grid.in_content[idx] == 0 {
+                        assert_eq!(
+                            grid.inv_uv[idx],
+                            [-1.0, -1.0],
+                            "case={label} idx={idx}: outside cell must store [-1.0, -1.0]"
+                        );
+                        seen_out += 1;
+                    } else {
+                        assert_eq!(grid.in_content[idx], 1);
+                        assert_ne!(
+                            grid.inv_uv[idx],
+                            [-1.0, -1.0],
+                            "case={label} idx={idx}: inside cell must not store sentinel"
+                        );
+                        let [iu, iv] = grid.inv_uv[idx];
+                        let (ru, rv) = ctx.forward_norm(iu as f64, iv as f64);
+                        let err = (ru - u).hypot(rv - v);
+                        assert!(
+                            err < 1e-5,
+                            "case={label} cell=({gx},{gy}) f32 round-trip err={err:.3e} >= 1e-5"
+                        );
+                        seen_in += 1;
+                    }
+                }
+            }
+            assert_eq!(seen_in > 0, expect_inside, "case={label} seen_in={seen_in}");
+            assert_eq!(
+                seen_out > 0,
+                expect_outside,
+                "case={label} seen_out={seen_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn reproject_bbox_norm_all_six_bend_modes_and_cropping() {
+        let (w0, h0) = (400u32, 300u32);
+        let modes = ["left", "right", "top", "bottom", "spine", "ripple"];
+        let box_norm = [0.125, 0.15, 0.875, 0.85];
+        for (mi, &mode) in modes.iter().enumerate() {
+            let p = bent_perspective_params(mode, w0, h0, mi % 2 == 1);
+            let ctx = ReprojectContext::new(&p);
+            let (ow, oh) = ctx.output_dims();
+            let res = ctx.reproject_bbox_norm(box_norm, 32);
+            let res_coarse = ctx.reproject_bbox_norm(box_norm, 0);
+
+            let expected_quad = [
+                (box_norm[0], box_norm[1]),
+                (box_norm[2], box_norm[1]),
+                (box_norm[2], box_norm[3]),
+                (box_norm[0], box_norm[3]),
+            ]
+            .map(|(u, v)| {
+                let (ou, ov) = ctx.forward_norm(u, v);
+                [ou, ov]
+            });
+            for i in 0..4 {
+                assert!((res.quad_norm[i][0] - expected_quad[i][0]).abs() < 1e-12);
+                assert!((res.quad_norm[i][1] - expected_quad[i][1]).abs() < 1e-12);
+            }
+
+            let px_bb = transform_bbox_exact(
+                [
+                    box_norm[0] * w0 as f64,
+                    box_norm[1] * h0 as f64,
+                    box_norm[2] * w0 as f64,
+                    box_norm[3] * h0 as f64,
+                ],
+                &p,
+                32,
+            );
+            assert!((res.raw_bbox_norm[0] - px_bb[0] / ow as f64).abs() < 1e-12);
+            assert!((res.raw_bbox_norm[1] - px_bb[1] / oh as f64).abs() < 1e-12);
+            assert!((res.raw_bbox_norm[2] - px_bb[2] / ow as f64).abs() < 1e-12);
+            assert!((res.raw_bbox_norm[3] - px_bb[3] / oh as f64).abs() < 1e-12);
+
+            // Fine sampling must enclose coarse (corner-only) sampling.
+            assert!(res.raw_bbox_norm[0] <= res_coarse.raw_bbox_norm[0] + 1e-12);
+            assert!(res.raw_bbox_norm[1] <= res_coarse.raw_bbox_norm[1] + 1e-12);
+            assert!(res.raw_bbox_norm[2] >= res_coarse.raw_bbox_norm[2] - 1e-12);
+            assert!(res.raw_bbox_norm[3] >= res_coarse.raw_bbox_norm[3] - 1e-12);
+
+            assert!(res.in_bounds);
+            assert!((res.visible_area_frac - 1.0).abs() < 1e-12);
+            for &coord in &res.bbox_norm {
+                assert!((0.0..=1.0).contains(&coord));
+            }
+        }
+
+        // Curved edge sampling captures bulge beyond corner-only projection.
+        let mut p_curve = identity_params(400, 300);
+        p_curve.curl_side = "top".to_string();
+        p_curve.curl_px = 40.0;
+        let ctx_curve = ReprojectContext::new(&p_curve);
+        let bb_fine = ctx_curve.reproject_bbox_norm([0.05, 0.05, 0.95, 0.5], 32);
+        let bb_corners = ctx_curve.reproject_bbox_norm([0.05, 0.05, 0.95, 0.5], 1);
+        assert!(bb_fine.raw_bbox_norm[1] < bb_corners.raw_bbox_norm[1] - 1e-3);
+
+        // Tight crop partially clipping and fully clipping boxes.
+        let mut p_crop = identity_params(400, 300);
+        p_crop.frame_mode = "tight".to_string();
+        p_crop.frame_cut_px = [80, 60, 0, 0];
+        p_crop.width = 320;
+        p_crop.height = 240;
+        let ctx_crop = ReprojectContext::new(&p_crop);
+
+        let partial = ctx_crop.reproject_bbox_norm([0.1, 0.1, 0.5, 0.5], 8);
+        assert!(partial.in_bounds);
+        assert!(partial.raw_bbox_norm[0] < 0.0);
+        assert!(partial.raw_bbox_norm[1] < 0.0);
+        assert!(partial.bbox_norm[0] == 0.0 && partial.bbox_norm[1] == 0.0);
+        assert!(partial.visible_area_frac > 0.0 && partial.visible_area_frac < 1.0);
+
+        let outside = ctx_crop.reproject_bbox_norm([0.0, 0.0, 0.1, 0.1], 8);
+        assert!(!outside.in_bounds);
+        assert_eq!(outside.visible_area_frac, 0.0);
+
+        let degenerate = ctx_crop.reproject_bbox_norm([0.5, 0.5, 0.5, 0.5], 8);
+        assert!(!degenerate.in_bounds);
+        assert_eq!(degenerate.visible_area_frac, 0.0);
+    }
+
+    #[test]
+    fn reproject_polygon_norm_subdivides_curved_edges() {
+        let p = bent_perspective_params("ripple", 400, 300, false);
+        let ctx = ReprojectContext::new(&p);
+        let (ow, oh) = ctx.output_dims();
+
+        assert!(ctx.reproject_polygon_norm(&[], 20.0).is_empty());
+        let single = ctx.reproject_polygon_norm(&[(0.25, 0.75)], 20.0);
+        assert_eq!(single.len(), 1);
+        let (su, sv) = ctx.forward_norm(0.25, 0.75);
+        assert!((single[0].0 - su).hypot(single[0].1 - sv) < 1e-12);
+
+        let poly_norm = [(0.1, 0.15), (0.9, 0.15), (0.9, 0.85), (0.1, 0.85)];
+        let unsub = ctx.reproject_polygon_norm(&poly_norm, 0.0);
+        assert_eq!(unsub.len(), poly_norm.len());
+
+        let sub = ctx.reproject_polygon_norm(&poly_norm, 40.0);
+        assert!(sub.len() > poly_norm.len() * 4);
+
+        let poly_px: Vec<(f64, f64)> = poly_norm
+            .iter()
+            .map(|&(u, v)| (u * 400.0, v * 300.0))
+            .collect();
+        let expected = transform_polygon_exact(&poly_px, &p, 40.0);
+        assert_eq!(sub.len(), expected.len());
+        for (a, b) in sub.iter().zip(expected.iter()) {
+            assert!((a.0 - b.0 / ow as f64).abs() < 1e-12);
+            assert!((a.1 - b.1 / oh as f64).abs() < 1e-12);
+        }
+
+        // Verify midpoint of the top edge bends away from the straight corner chord.
+        let p0 = ctx.forward_norm(0.1, 0.15);
+        let p1 = ctx.forward_norm(0.9, 0.15);
+        let top_steps = ((0.8 * 400.0_f64) / 40.0).ceil() as usize;
+        let mid = sub[top_steps / 2];
+        let chord_mid = ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5);
+        assert!(
+            (mid.0 - chord_mid.0).hypot(mid.1 - chord_mid.1) > 1e-3,
+            "subdivided midpoint should deviate from straight chord on ripple bend"
+        );
     }
 }
