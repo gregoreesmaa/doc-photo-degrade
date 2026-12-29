@@ -862,7 +862,7 @@ pub(crate) fn apply_chroma_noise_cpu(
 // ===========================================================================
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct MicroReliefContext {
+pub(crate) struct MicroReliefContext<'a> {
     pub file_seed: u64,
     pub strength: f32,
     pub rescale_k: f32,
@@ -882,6 +882,8 @@ pub(crate) struct MicroReliefContext {
     pub spine_active: bool,
     pub spine_u: f32,
     pub spine_w: f32,
+    /// Optional SVF crumple field coupling shading gradients directly to the displaced 3D ridges.
+    pub svf_crumple: Option<&'a crate::morph_warp::SvfCrumpleField>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -911,7 +913,7 @@ pub(crate) fn apply_micro_relief_shading(
     h: u32,
     rng: &mut ChaCha8Rng,
     cfg: &RealismConfig,
-    ctx: &MicroReliefContext,
+    ctx: &MicroReliefContext<'_>,
 ) -> MicroReliefOutcome {
     let mut out = MicroReliefOutcome::default();
     let any = cfg.enable_crumple
@@ -1023,9 +1025,12 @@ pub(crate) fn apply_micro_relief_shading(
     let water_inv_r = 1.0 / ctx.water_r.max(0.04);
     let edge_cockle_w = 0.25 + 0.75 * ctx.paper_edge;
     let tooth_ref = tooth_tile.as_deref();
+    let inv_wm1 = 1.0 / (w.saturating_sub(1).max(1) as f64);
+    let inv_hm1 = 1.0 / (h.saturating_sub(1).max(1) as f64);
 
     for y in 0..h {
         let fy = y as f32;
+        let sv = y as f64 * inv_hm1;
         let mut pc = [0.0f32; 6];
         let mut ps = [0.0f32; 6];
         for i in 0..6 {
@@ -1047,6 +1052,10 @@ pub(crate) fn apply_micro_relief_shading(
                 let ns = ps[i] * wave_dc[i] + pc[i] * wave_ds[i];
                 pc[i] = nc;
                 ps[i] = ns;
+            }
+            if let Some(svf) = ctx.svf_crumple {
+                let (gx, gy) = svf.sample_grad_h(x as f64 * inv_wm1, sv);
+                cr_dot = gx * lx + gy * ly;
             }
             for i in 4..6 {
                 ck_dot += wave_w[i] * pc[i];
@@ -2774,6 +2783,7 @@ mod tests {
             spine_active: false,
             spine_u: 0.5,
             spine_w: 0.05,
+            svf_crumple: None,
         };
         let ca = apply_micro_relief_shading(&mut a, w, h, &mut ra, &rcfg, &ctx);
         let cb = apply_micro_relief_shading(&mut b, w, h, &mut rb, &rcfg, &ctx);

@@ -51,6 +51,7 @@ pub mod geometry;
 pub mod gpu_backend;
 pub mod ink;
 pub mod masks;
+pub mod morph_warp;
 pub mod paper;
 pub mod realism;
 pub mod reproject;
@@ -71,6 +72,7 @@ pub use geometry::{
 pub use gpu_backend::Gpu;
 pub use ink::{InkParams, PhiInkConfig, PhiInkOutcome};
 pub use masks::{artifact_bits, DegradeMasks, MaskFormat, MaskRequest};
+pub use morph_warp::{CreaseKinkParam, SvfCrumpleField};
 pub use paper::{PaperParams, PaperStock, PulpInclusionConfig, StationeryStock, SurfaceBrdfParams};
 pub use realism::{RealismConfig, ScannerMtfProfile};
 pub use reproject::{
@@ -934,6 +936,24 @@ pub struct DegradeParams {
     /// and archival scan distractors.
     #[serde(default)]
     pub band_folder: BandFolderParams,
+
+    // --- Wave 7: MorphFree-4 coupled crease kinks, SVF ridged crumple & radial lens warp ---
+    /// Coupled piecewise-linear dihedral crease kinks (`stage == 0` in `lighting_dims()`,
+    /// `stage == 1` in `output_dims()`). Empty on flat/scanner profiles.
+    #[serde(default)]
+    pub crease_kinks: Vec<CreaseKinkParam>,
+    /// Deterministic seed for SVF diffeomorphic ridged crumple (`0` = inactive).
+    #[serde(default)]
+    pub crumple_geom_seed: u64,
+    /// Accepted peak SVF ridged crumple displacement in `lighting_dims()` px (`0.0` = inactive).
+    #[serde(default)]
+    pub crumple_geom_amp_px: f32,
+    /// Coarse SVF ridged crumple grid resolution (`48` when active, `0` = inactive).
+    #[serde(default)]
+    pub crumple_geom_grid: u16,
+    /// True when radial lens barrel/pincushion bowing (`dist_k1, dist_k2`) warped pixels.
+    #[serde(default)]
+    pub lens_warp_applied: bool,
 }
 
 /// Degrade an in-memory `RgbImage` on the CPU backend.
@@ -2182,7 +2202,41 @@ fn degrade_image_inner(
 
     tick!("rotation");
 
-    // --- 3a2. fused 6-octave phasor 3D micro-relief (crumple + cockle + tooth + plate + gutter) ---
+    // Flat-geometry scanners (`OfficeScan`, `PhotocopyXerox`, `ArchivalFlatbedScan`) and
+    // `LibraryOverhead` never run phone-camera tilt-shift blur, micro-shake, or MorphFree-4 warps.
+    let is_scanner_mtf = cfg.realism.flat_geometry
+        || matches!(
+            cfg.realism.mtf_profile,
+            realism::ScannerMtfProfile::FlatbedArchivalSharp
+                | realism::ScannerMtfProfile::LibraryOverhead
+        );
+    let morph_active = !is_scanner_mtf && !cfg.toggles.skip_bend;
+
+    // --- 3a2. SVF diffeomorphic ridged crumple + coupled 6-octave phasor 3D micro-relief ---
+    let svf_crumple: Option<morph_warp::SvfCrumpleField> =
+        if morph_active && cfg.realism.enable_crumple && s > 0.05 && w >= 8 && h >= 8 {
+            let geom_seed = file_seed ^ morph_warp::TAG_CRUMPLE_GEOM;
+            let mut svf_rng = ChaCha8Rng::seed_from_u64(geom_seed);
+            let amp_frac = svf_rng.gen_range(0.006..0.035f32);
+            let target_amp_px = (s * amp_frac * w.min(h) as f32) as f64;
+            let svf = morph_warp::SvfCrumpleField::build(
+                geom_seed,
+                target_amp_px,
+                morph_warp::DEFAULT_SVF_GRID as usize,
+                w,
+                h,
+            );
+            if let Some(ref field) = svf {
+                field.apply_backward(&mut buf, w, h);
+            }
+            svf
+        } else {
+            None
+        };
+    let (crumple_geom_seed, crumple_geom_amp_px, crumple_geom_grid) = match svf_crumple {
+        Some(ref field) => (field.seed, field.amp_px as f32, field.grid as u16),
+        None => (0u64, 0.0f32, 0u16),
+    };
     let relief_out = {
         let (fw_u, fh_u) = framed_dims(
             pre_frame_w,
@@ -2236,6 +2290,7 @@ fn degrade_image_inner(
             spine_active: bend_active && bend_mode == "spine",
             spine_u: bend_spine_cx / w0f,
             spine_w: bend_spine_w / w0f,
+            svf_crumple: svf_crumple.as_ref(),
         };
         realism::apply_micro_relief_shading(&mut buf, w, h, &mut rng, &cfg.realism, &rctx)
     };
@@ -2584,8 +2639,9 @@ fn degrade_image_inner(
         highlight = cname.to_string();
     }
 
-    // Paper-fold creases: dihedral bevel + organic wobble + ink-flake cracking.
+    // Paper-fold creases: coupled 3D kink warp (non-flatbed) + dihedral bevel + ink-flake cracking.
     let mut fold_creases: Vec<[f32; 3]> = Vec::new();
+    let mut crease_kinks: Vec<CreaseKinkParam> = Vec::new();
     let n_crease = if rng.gen::<f32>() < s * 0.40 {
         rng.gen_range(1..=2)
     } else {
@@ -2595,6 +2651,11 @@ fn degrade_image_inner(
         s * rng.gen_range(0.35..0.75)
     } else {
         0.0
+    };
+    let morph_fill_rgb: Option<[f32; 3]> = if use_detached || frame_mode == "inset" {
+        Some(desk_fill_rgb)
+    } else {
+        None
     };
     for crease_idx in 0..n_crease {
         let ang = rng.gen_range(0.0..180.0f32).to_radians();
@@ -2610,6 +2671,25 @@ fn degrade_image_inner(
         let hw = w as f32 / 2.0;
         let hh = h as f32 / 2.0;
         let crack_seed = (file_seed as u32) ^ (crease_idx as u32).wrapping_mul(0x9E37_79B9);
+        if morph_active {
+            let mut krng = ChaCha8Rng::seed_from_u64(
+                file_seed ^ morph_warp::TAG_CREASE_KINK ^ (crease_idx as u64),
+            );
+            let px = hw as f64 + off as f64 * nx as f64;
+            let py = hh as f64 + off as f64 * ny as f64;
+            let c_pos = (1.0 + krng.gen_range(0.0..0.22f64) * cstr as f64).clamp(0.65, 1.25);
+            let c_neg = (1.0 + krng.gen_range(0.0..0.22f64) * cstr as f64).clamp(0.65, 1.25);
+            let gamma_pos = (krng.gen_range(-0.14..0.14f64) * cstr as f64).clamp(-0.32, 0.32);
+            let gamma_neg = (krng.gen_range(-0.14..0.14f64) * cstr as f64).clamp(-0.32, 0.32);
+            let kink = CreaseKinkParam::normalized(
+                px, py, nx as f64, ny as f64, c_pos, c_neg, gamma_pos, gamma_neg, 0,
+            );
+            kink.apply_backward(&mut buf, w, h, morph_fill_rgb);
+            if let Some(ref mut am) = art_mask {
+                kink.apply_backward_u16(am, w, h);
+            }
+            crease_kinks.push(kink);
+        }
         for y in 0..h {
             let c = ny * (y as f32 - hh) - nx * hw - off;
             let (mut xa, mut xb) = if nx.abs() < 1e-9 {
@@ -2631,7 +2711,7 @@ fn degrade_image_inner(
                 let dx0 = x as f32 - hw;
                 let dy0 = y as f32 - hh;
                 let along = -dx0 * ny + dy0 * nx;
-                let wobble = if cfg.realism.enable_dihedral_creases {
+                let wobble = if !morph_active && cfg.realism.enable_dihedral_creases {
                     (0.65 * (along * 0.025 + crease_ph).sin()
                         + 0.35 * (along * 0.083 + crease_ph * 1.7).sin())
                         * 1.1
@@ -2704,7 +2784,7 @@ fn degrade_image_inner(
 
     tick!("wear");
 
-    // --- 3c. reserved radial-lens parameters (clamped no-op; preserves RNG stream) ---
+    // --- 3c. radial lens distortion (monotonicity-guarded bilinear warp on phone profiles) ---
     let mut dist_k1 = s * rng.gen_range(-0.18..0.30);
     let mut dist_k2 = s * rng.gen_range(-0.05..0.05);
     let norm0 = (w.min(h) as f32 / 2.0).max(1.0);
@@ -2731,18 +2811,31 @@ fn degrade_image_inner(
             dist_k2 *= dist_fit_scale;
         }
     }
+    let (mk1, mk2, mono_scale) =
+        morph_warp::clamp_lens_monotonic(dist_k1 as f64, dist_k2 as f64, r_max as f64 * 1.15);
+    if mono_scale < 1.0 {
+        dist_k1 = mk1 as f32;
+        dist_k2 = mk2 as f32;
+        dist_fit_scale = (dist_fit_scale * mono_scale as f32).clamp(0.0, 1.0);
+    }
+    let lens_warp_applied = morph_active && (dist_k1.abs() > 1e-9 || dist_k2.abs() > 1e-9);
+    if lens_warp_applied {
+        morph_warp::apply_lens_backward(
+            &mut buf,
+            w,
+            h,
+            dist_k1 as f64,
+            dist_k2 as f64,
+            morph_fill_rgb,
+        );
+        if let Some(ref mut am) = art_mask {
+            morph_warp::apply_lens_backward_u16(am, w, h, dist_k1 as f64, dist_k2 as f64);
+        }
+    }
 
     tick!("lens");
 
     // --- 4. focus: uniform defocus or oblique tilt-shift band + Petzval field curvature + handheld micro-shake ---
-    // Flat-geometry scanners (`OfficeScan`, `PhotocopyXerox`, `ArchivalFlatbedScan`) and
-    // `LibraryOverhead` never run phone-camera tilt-shift blur or handheld micro-shake.
-    let is_scanner_mtf = cfg.realism.flat_geometry
-        || matches!(
-            cfg.realism.mtf_profile,
-            realism::ScannerMtfProfile::FlatbedArchivalSharp
-                | realism::ScannerMtfProfile::LibraryOverhead
-        );
     let focus_roll: f32 = rng.gen();
     let mut focus_mode: &str = if is_scanner_mtf || focus_roll < 0.5 {
         "uniform"
@@ -3568,6 +3661,11 @@ fn degrade_image_inner(
         structured_shadow_strength,
         dual_cct_kelvin,
         band_folder: BandFolderParams::default(),
+        crease_kinks,
+        crumple_geom_seed,
+        crumple_geom_amp_px,
+        crumple_geom_grid,
+        lens_warp_applied,
     };
 
     let occluder =
@@ -3796,14 +3894,20 @@ fn degrade_image_inner(
                 || params.scanner_edge_mask != 0
                 || frame_mode != "tight",
         };
-        params.band_folder = band_folder::apply_band_folder_distractors(
+        let (bf_params, booklet_kink) = band_folder::apply_band_folder_distractors_with_kink(
             &mut buf,
             w,
             h,
             file_seed,
             &cfg.realism.band_folder,
             &bf_ctx,
+            morph_active,
+            morph_fill_rgb,
         );
+        params.band_folder = bf_params;
+        if let Some(kink) = booklet_kink {
+            params.crease_kinks.push(kink);
+        }
         if early_copier_border.copier_border_edges != 0 {
             let cb_edges = mask_cropped_copier_border_edges(
                 early_copier_border.copier_border_edges,

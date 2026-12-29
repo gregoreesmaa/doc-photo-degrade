@@ -307,6 +307,7 @@ pub struct ReprojectContext<'a> {
     pub(crate) cst: f64,
     pub(crate) h_fwd: Option<[f64; 9]>,
     pub(crate) h_inv: Option<[f64; 9]>,
+    pub(crate) svf_crumple: Option<crate::morph_warp::SvfCrumpleField>,
 }
 
 impl<'a> ReprojectContext<'a> {
@@ -354,6 +355,23 @@ impl<'a> ReprojectContext<'a> {
             (fw, fh, 0.0, 1.0)
         };
 
+        let (lw, lh) = if params.rot_scale_fused {
+            (fw, fh)
+        } else {
+            (w_rot, h_rot)
+        };
+        let svf_crumple = if params.crumple_geom_amp_px > 0.0 && params.crumple_geom_grid >= 4 {
+            crate::morph_warp::SvfCrumpleField::build(
+                params.crumple_geom_seed,
+                params.crumple_geom_amp_px as f64,
+                params.crumple_geom_grid as usize,
+                lw,
+                lh,
+            )
+        } else {
+            None
+        };
+
         Self {
             params,
             w0,
@@ -367,6 +385,7 @@ impl<'a> ReprojectContext<'a> {
             cst,
             h_fwd,
             h_inv,
+            svf_crumple,
         }
     }
 
@@ -412,8 +431,9 @@ impl<'a> ReprojectContext<'a> {
             py -= self.params.frame_cut_px[1] as f64;
         }
 
-        // 4. Canvas-expanding page rotation.
-        if self.rot_active {
+        // 4. On CPU (!rot_scale_fused), page rotation enters lighting_dims() = (w_rot, h_rot).
+        //    On GPU (rot_scale_fused), rotation is deferred to step 8 so lighting_dims() = (fw, fh).
+        if !self.params.rot_scale_fused && self.rot_active {
             let (cx0, cy0) = (self.fw as f64 / 2.0, self.fh as f64 / 2.0);
             let (cx1, cy1) = (self.w_rot as f64 / 2.0, self.h_rot as f64 / 2.0);
             let u = px - cx0;
@@ -422,8 +442,41 @@ impl<'a> ReprojectContext<'a> {
             py = cy1 + u * self.snt + v * self.cst;
         }
 
-        // 5. Output capture downscale.
+        // 5. Stage 3a2: SVF diffeomorphic ridged crumple in lighting_dims().
+        if let Some(ref svf) = self.svf_crumple {
+            (px, py) = svf.forward_px(px, py);
+        }
+
+        // 6. Stage 3b: Coupled crease kinks (stage == 0) in forward order 0..K.
+        for kink in &self.params.crease_kinks {
+            if kink.stage == 0 {
+                (px, py) = kink.forward(px, py);
+            }
+        }
+
+        // 7. Stage 3c: Radial lens distortion in lighting_dims().
+        if self.params.lens_warp_applied {
+            let (lw, lh) = self.lighting_dims();
+            (px, py) = crate::morph_warp::lens_forward_exact(
+                px,
+                py,
+                lw,
+                lh,
+                self.params.dist_k1 as f64,
+                self.params.dist_k2 as f64,
+            );
+        }
+
+        // 8. Output capture downscale (plus fused rotation on GPU) -> output_dims().
         if self.params.rot_scale_fused {
+            if self.rot_active {
+                let (cx0, cy0) = (self.fw as f64 / 2.0, self.fh as f64 / 2.0);
+                let (cx1, cy1) = (self.w_rot as f64 / 2.0, self.h_rot as f64 / 2.0);
+                let u = px - cx0;
+                let v = py - cy0;
+                px = cx1 + u * self.cst - v * self.snt;
+                py = cy1 + u * self.snt + v * self.cst;
+            }
             let sx = if self.params.scale_x > 0.0 {
                 self.params.scale_x as f64
             } else {
@@ -434,17 +487,25 @@ impl<'a> ReprojectContext<'a> {
             } else {
                 1.0
             };
-            (px * sx, py * sy)
+            px *= sx;
+            py *= sy;
         } else if self.params.width > 0
             && self.params.height > 0
             && (self.params.width != self.w_rot || self.params.height != self.h_rot)
         {
             let rx = self.params.width as f64 / self.w_rot as f64;
             let ry = self.params.height as f64 / self.h_rot as f64;
-            ((px + 0.5) * rx - 0.5, (py + 0.5) * ry - 0.5)
-        } else {
-            (px, py)
+            px = (px + 0.5) * rx - 0.5;
+            py = (py + 0.5) * ry - 0.5;
         }
+
+        // 9. Stage 6d: Booklet fold crease kinks (stage == 1) in output_dims().
+        for kink in &self.params.crease_kinks {
+            if kink.stage == 1 {
+                (px, py) = kink.forward(px, py);
+            }
+        }
+        (px, py)
     }
 
     #[inline]
@@ -477,7 +538,13 @@ impl<'a> ReprojectContext<'a> {
     /// Stage 5 lighting ran: `(w_rot, h_rot)` on CPU, or `(fw, fh)` on fused GPU.
     #[inline]
     pub(crate) fn to_lighting_coords(&self, x_out: f64, y_out: f64) -> (f64, f64) {
-        let (xr, yr) = self.undo_downscale(x_out, y_out);
+        let (mut ox, mut oy) = (x_out, y_out);
+        for kink in self.params.crease_kinks.iter().rev() {
+            if kink.stage == 1 {
+                (ox, oy) = kink.backward(ox, oy);
+            }
+        }
+        let (xr, yr) = self.undo_downscale(ox, oy);
         if self.params.rot_scale_fused && self.rot_active {
             let (cx0, cy0) = (self.fw as f64 / 2.0, self.fh as f64 / 2.0);
             let (cx1, cy1) = (self.w_rot as f64 / 2.0, self.h_rot as f64 / 2.0);
@@ -765,20 +832,61 @@ impl<'a> ReprojectContext<'a> {
     #[inline]
     pub fn unproject(&self, x_out: f64, y_out: f64) -> Option<(f64, f64)> {
         const EPS: f64 = 1e-6;
-        // 1. Undo downscale -> (x_rot, y_rot).
-        let (x_rot, y_rot) = self.undo_downscale(x_out, y_out);
+        // 1. Undo Stage 6d booklet fold kinks (stage == 1) in reverse order.
+        let (mut ox, mut oy) = (x_out, y_out);
+        for kink in self.params.crease_kinks.iter().rev() {
+            if kink.stage == 1 {
+                (ox, oy) = kink.backward(ox, oy);
+            }
+        }
 
-        // 2. Undo rotation -> (x_frame, y_frame).
-        let (x_frame, y_frame) = if self.rot_active {
+        // 2. Undo downscale (and fused rotation on GPU) -> lighting_dims().
+        let (mut lx, mut ly) = self.undo_downscale(ox, oy);
+        if self.params.rot_scale_fused && self.rot_active {
             let (cx0, cy0) = (self.fw as f64 / 2.0, self.fh as f64 / 2.0);
             let (cx1, cy1) = (self.w_rot as f64 / 2.0, self.h_rot as f64 / 2.0);
-            let dx = x_rot - cx1;
-            let dy = y_rot - cy1;
+            let dx = lx - cx1;
+            let dy = ly - cy1;
+            lx = cx0 + dx * self.cst + dy * self.snt;
+            ly = cy0 - dx * self.snt + dy * self.cst;
+        }
+
+        // 3. Undo Stage 3c radial lens distortion in lighting_dims().
+        if self.params.lens_warp_applied {
+            let (lw, lh) = self.lighting_dims();
+            (lx, ly) = crate::morph_warp::lens_backward(
+                lx,
+                ly,
+                lw,
+                lh,
+                self.params.dist_k1 as f64,
+                self.params.dist_k2 as f64,
+            );
+        }
+
+        // 4. Undo Stage 3b crease kinks (stage == 0) in reverse order in lighting_dims().
+        for kink in self.params.crease_kinks.iter().rev() {
+            if kink.stage == 0 {
+                (lx, ly) = kink.backward(lx, ly);
+            }
+        }
+
+        // 5. Undo Stage 3a2 SVF ridged crumple in lighting_dims().
+        if let Some(ref svf) = self.svf_crumple {
+            (lx, ly) = svf.backward_px(lx, ly);
+        }
+
+        // 6. On CPU (!rot_scale_fused), undo rotation -> (x_frame, y_frame).
+        let (x_frame, y_frame) = if !self.params.rot_scale_fused && self.rot_active {
+            let (cx0, cy0) = (self.fw as f64 / 2.0, self.fh as f64 / 2.0);
+            let (cx1, cy1) = (self.w_rot as f64 / 2.0, self.h_rot as f64 / 2.0);
+            let dx = lx - cx1;
+            let dy = ly - cy1;
             let fx = cx0 + dx * self.cst + dy * self.snt;
             let fy = cy0 - dx * self.snt + dy * self.cst;
             (fx, fy)
         } else {
-            (x_rot, y_rot)
+            (lx, ly)
         };
         if x_frame < -EPS
             || y_frame < -EPS
@@ -1838,6 +1946,269 @@ mod tests {
         assert!(
             (mid.0 - chord_mid.0).hypot(mid.1 - chord_mid.1) > 1e-3,
             "subdivided midpoint should deviate from straight chord on ripple bend"
+        );
+    }
+
+    #[test]
+    fn morph_free4_round_trip_and_flatbed_gating() {
+        use crate::{
+            band_folder::BandFolderConfig, degrade_image, morph_warp, BackendPreference,
+            DegradeConfig, Degrader, DocumentProfile, StageToggles,
+        };
+        use image::{Rgb, RgbImage};
+
+        // 1. Combined round-trip for both CPU (!rot_scale_fused) and GPU (rot_scale_fused).
+        for &fused in &[false, true] {
+            let mut p = bent_perspective_params("spine", 400, 300, false);
+            p.rot_scale_fused = fused;
+            p.crumple_geom_seed = 0x1234_5678 ^ morph_warp::TAG_CRUMPLE_GEOM;
+            p.crumple_geom_amp_px = 6.5;
+            p.crumple_geom_grid = morph_warp::DEFAULT_SVF_GRID;
+            p.lens_warp_applied = true;
+            p.dist_k1 = -0.04;
+            p.dist_k2 = -0.008;
+            p.crease_kinks = vec![
+                morph_warp::CreaseKinkParam::normalized(
+                    210.0, 150.0, 0.85, 0.52, 1.12, 0.91, 0.14, -0.11, 0,
+                ),
+                morph_warp::CreaseKinkParam::normalized(
+                    160.0, 140.0, -0.4, 0.92, 0.94, 1.09, -0.08, 0.13, 0,
+                ),
+                morph_warp::CreaseKinkParam::normalized(
+                    p.width as f64 * 0.5,
+                    p.height as f64 * 0.5,
+                    1.0,
+                    0.0,
+                    1.08,
+                    0.95,
+                    0.06,
+                    -0.05,
+                    1,
+                ),
+            ];
+            let ctx = ReprojectContext::new(&p);
+            let mut max_err = 0.0f64;
+            for gy in 1..=6 {
+                for gx in 1..=6 {
+                    let x = 60.0 + 280.0 * (gx as f64 / 7.0);
+                    let y = 50.0 + 200.0 * (gy as f64 / 7.0);
+                    let (ox, oy) = ctx.forward(x, y);
+                    let (rx, ry) = ctx
+                        .unproject(ox, oy)
+                        .expect("interior point must unproject");
+                    max_err = max_err.max((rx - x).hypot(ry - y));
+                }
+            }
+            assert!(
+                max_err < 1e-5,
+                "fused={fused} combined MorphFree-4 round-trip error {max_err:.3e} px >= 1e-5"
+            );
+
+            // Crease + lens only (no SVF) must hit < 1e-11 px even through bend + homography.
+            let mut p_exact = p.clone();
+            p_exact.crumple_geom_amp_px = 0.0;
+            p_exact.crumple_geom_grid = 0;
+            let ctx_exact = ReprojectContext::new(&p_exact);
+            let mut max_exact = 0.0f64;
+            for gy in 1..=6 {
+                for gx in 1..=6 {
+                    let x = 60.0 + 280.0 * (gx as f64 / 7.0);
+                    let y = 50.0 + 200.0 * (gy as f64 / 7.0);
+                    let (ox, oy) = ctx_exact.forward(x, y);
+                    let (rx, ry) = ctx_exact
+                        .unproject(ox, oy)
+                        .expect("interior point must unproject");
+                    max_exact = max_exact.max((rx - x).hypot(ry - y));
+                }
+            }
+            assert!(
+                max_exact < 1e-9,
+                "fused={fused} crease+lens+bend round-trip error {max_exact:.3e} px >= 1e-9"
+            );
+        }
+
+        // 2. Flatbed / scanner profiles must have zero geometric relief and no MorphFree-4 warps.
+        let mut img = RgbImage::from_pixel(160, 160, Rgb([248, 248, 246]));
+        for y in 40..120 {
+            for x in 40..120 {
+                img.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        for prof in [
+            DocumentProfile::OfficeScan,
+            DocumentProfile::ArchivalFlatbedScan,
+            DocumentProfile::PhotocopyXerox,
+            DocumentProfile::LibraryOverhead,
+        ] {
+            let deg = Degrader::builder()
+                .profile(prof)
+                .backend(BackendPreference::Cpu)
+                .build()
+                .unwrap();
+            let res = deg.degrade_image(&img, 42).unwrap();
+            assert_eq!(res.params.crumple_geom_amp_px, 0.0, "prof={prof:?}");
+            assert_eq!(res.params.crumple_geom_grid, 0, "prof={prof:?}");
+            assert_eq!(res.params.crumple_geom_seed, 0, "prof={prof:?}");
+            assert!(res.params.crease_kinks.is_empty(), "prof={prof:?}");
+            assert!(!res.params.lens_warp_applied, "prof={prof:?}");
+        }
+
+        // 3. Booklet fold shadow-to-kink registration == 0.0 px (peak darkening sits on s == 0).
+        let (bw, bh) = (200u32, 200u32);
+        let orig = vec![240.0f32; (bw as usize) * (bh as usize) * 3];
+        let mut buf = orig.clone();
+        let mut bfp = crate::BandFolderParams::default();
+        let kink = crate::band_folder::apply_booklet_fold_crease_with_kink(
+            &mut buf,
+            bw,
+            bh,
+            17,
+            1.0,
+            0.9,
+            true,
+            Some([240.0, 240.0, 240.0]),
+            &mut bfp,
+        )
+        .expect("booklet kink must trigger at prob=1.0");
+        assert_eq!(kink.stage, 1);
+        let mut best_abs_s = f64::INFINITY;
+        let mut min_luma = f32::INFINITY;
+        if bfp.booklet_fold_axis == "vertical" {
+            let y = bh / 2;
+            for x in 0..bw {
+                let i = ((y * bw + x) * 3) as usize;
+                let s_val = (x as f64 - kink.px) * kink.nx + (y as f64 - kink.py) * kink.ny;
+                if buf[i] < min_luma {
+                    min_luma = buf[i];
+                    best_abs_s = s_val.abs();
+                }
+            }
+        } else {
+            let x = bw / 2;
+            for y in 0..bh {
+                let i = ((y * bw + x) * 3) as usize;
+                let s_val = (x as f64 - kink.px) * kink.nx + (y as f64 - kink.py) * kink.ny;
+                if buf[i] < min_luma {
+                    min_luma = buf[i];
+                    best_abs_s = s_val.abs();
+                }
+            }
+        }
+        assert!(
+            best_abs_s <= 0.51,
+            "booklet shadow peak drifted {best_abs_s:.3} px from kink line s == 0"
+        );
+
+        // 4. End-to-end dark-ink alignment with ALL THREE warps active simultaneously
+        //    (SVF crumple + Stage 3b crease kink + Stage 3c radial lens + Stage 6d booklet kink).
+        let (w, h) = (480u32, 360u32);
+        let mut dot_img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        let centers: Vec<(u32, u32)> = [120u32, 240, 360]
+            .into_iter()
+            .flat_map(|cx| [90u32, 180, 270].into_iter().map(move |cy| (cx, cy)))
+            .collect();
+        for &(cx, cy) in &centers {
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    if dx * dx + dy * dy <= 5 {
+                        dot_img.put_pixel(
+                            (cx as i32 + dx) as u32,
+                            (cy as i32 + dy) as u32,
+                            Rgb([0, 0, 0]),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut verified = false;
+        for seed in 0..40u64 {
+            let mut cfg = DegradeConfig::default().with_seed(seed).with_strength(0.65);
+            cfg.scale_min = 0.70;
+            cfg.jpeg_quality = Some(100);
+            cfg.toggles = StageToggles::reduced();
+            cfg.realism.band_folder = BandFolderConfig {
+                enabled: true,
+                booklet_fold_prob: 1.0,
+                ..BandFolderConfig::disabled()
+            };
+            let res = degrade_image(dot_img.clone(), &cfg).expect("degrade_image must succeed");
+            let p = &res.params;
+            let has_stage0 = p.crease_kinks.iter().any(|k| k.stage == 0);
+            let has_stage1 = p.crease_kinks.iter().any(|k| k.stage == 1);
+            if !(p.crumple_geom_amp_px > 0.0
+                && p.crumple_geom_grid == morph_warp::DEFAULT_SVF_GRID
+                && has_stage0
+                && has_stage1
+                && p.lens_warp_applied)
+            {
+                continue;
+            }
+            let ctx = ReprojectContext::new(p);
+            let mut errs = Vec::new();
+            for &(cx, cy) in &centers {
+                let (px, py) = ctx.forward(cx as f64, cy as f64);
+                let ix = px.round() as i32;
+                let iy = py.round() as i32;
+                let rad = 6i32;
+                if ix - rad < 2
+                    || iy - rad < 2
+                    || ix + rad >= p.width as i32 - 2
+                    || iy + rad >= p.height as i32 - 2
+                {
+                    continue;
+                }
+                let mut bg_sum = 0.0f64;
+                let mut bg_n = 0usize;
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        if dx.abs() == rad || dy.abs() == rad {
+                            let rgb = res.image.get_pixel((ix + dx) as u32, (iy + dy) as u32).0;
+                            bg_sum += (rgb[0] as f64 + rgb[1] as f64 + rgb[2] as f64) / 3.0;
+                            bg_n += 1;
+                        }
+                    }
+                }
+                let bg = bg_sum / bg_n as f64;
+                if bg < 160.0 {
+                    continue;
+                }
+                let thresh = bg * 0.50;
+                let (mut wx, mut wy, mut wsum, mut dark_n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+                for dy in -(rad - 1)..=(rad - 1) {
+                    for dx in -(rad - 1)..=(rad - 1) {
+                        let gx = ix + dx;
+                        let gy = iy + dy;
+                        let rgb = res.image.get_pixel(gx as u32, gy as u32).0;
+                        let luma = (rgb[0] as f64 + rgb[1] as f64 + rgb[2] as f64) / 3.0;
+                        if luma < thresh {
+                            let wv = (thresh - luma).max(0.0);
+                            wx += gx as f64 * wv;
+                            wy += gy as f64 * wv;
+                            wsum += wv;
+                            dark_n += 1;
+                        }
+                    }
+                }
+                if (3..=60).contains(&dark_n) && wsum > 0.0 {
+                    errs.push((wx / wsum - px).hypot(wy / wsum - py));
+                }
+            }
+            if errs.len() >= 5 {
+                errs.sort_by(|a, b| a.total_cmp(b));
+                let med = errs[errs.len() / 2];
+                let tmax = errs[errs.len() - 2];
+                assert!(
+                    med < 0.30 && tmax < 0.50,
+                    "seed={seed} all-warps centroid err med={med:.4} trimmed_max={tmax:.4} px"
+                );
+                verified = true;
+                break;
+            }
+        }
+        assert!(
+            verified,
+            "expected at least one seed with SVF + stage0 crease + stage1 booklet + lens active"
         );
     }
 }

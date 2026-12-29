@@ -322,9 +322,27 @@ pub fn apply_band_folder_distractors(
     cfg: &BandFolderConfig,
     ctx: &BandFolderContext,
 ) -> BandFolderParams {
+    apply_band_folder_distractors_with_kink(buf, w, h, file_seed, cfg, ctx, false, None).0
+}
+
+/// Same as [`apply_band_folder_distractors`], optionally applying a coupled
+/// piecewise-linear [`crate::morph_warp::CreaseKinkParam`] (`stage == 1`) on
+/// the 2-up booklet fold crease and returning it when active.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_band_folder_distractors_with_kink(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    cfg: &BandFolderConfig,
+    ctx: &BandFolderContext,
+    enable_kink: bool,
+    kink_fill_rgb: Option<[f32; 3]>,
+) -> (BandFolderParams, Option<crate::morph_warp::CreaseKinkParam>) {
     let mut out = BandFolderParams::default();
+    let mut booklet_kink = None;
     if !cfg.enabled || w < 24 || h < 24 || buf.len() < (w as usize) * (h as usize) * 3 {
-        return out;
+        return (out, None);
     }
 
     // 1. Faded purple ditto / spirit-duplicator copy tint (ink + subtle paper cast).
@@ -343,13 +361,15 @@ pub fn apply_band_folder_distractors(
 
     // 2. 2-up booklet center-gutter fold crease shadow (vertical or horizontal).
     if cfg.booklet_fold_prob > 0.0 {
-        apply_booklet_fold_crease(
+        booklet_kink = apply_booklet_fold_crease_with_kink(
             buf,
             w,
             h,
             file_seed,
             cfg.booklet_fold_prob,
             ctx.strength,
+            enable_kink,
+            kink_fill_rgb,
             &mut out,
         );
     }
@@ -478,7 +498,7 @@ pub fn apply_band_folder_distractors(
         );
     }
 
-    out
+    (out, booklet_kink)
 }
 
 /// 1. Spiral / comb-binding punch holes along `left` OR `top` quiet paper margin.
@@ -869,14 +889,34 @@ pub fn apply_booklet_fold_crease(
     strength: f32,
     out: &mut BandFolderParams,
 ) {
+    let _ = apply_booklet_fold_crease_with_kink(
+        buf, w, h, file_seed, prob, strength, false, None, out,
+    );
+}
+
+/// Variant of [`apply_booklet_fold_crease`] that optionally warps `buf` with a
+/// coupled piecewise-linear dihedral kink (`stage == 1`) registered at `0.0 px`
+/// to the center-gutter shadow line (`wobble == 0.0` when `enable_kink == true`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_booklet_fold_crease_with_kink(
+    buf: &mut [f32],
+    w: u32,
+    h: u32,
+    file_seed: u64,
+    prob: f32,
+    strength: f32,
+    enable_kink: bool,
+    fill_rgb: Option<[f32; 3]>,
+    out: &mut BandFolderParams,
+) -> Option<crate::morph_warp::CreaseKinkParam> {
     let prob = prob.clamp(0.0, 1.0);
     let s = strength.clamp(0.25, 1.0);
     if prob <= 0.0 || w < 24 || h < 24 || buf.len() < (w as usize) * (h as usize) * 3 {
-        return;
+        return None;
     }
     let mut rng = ChaCha8Rng::seed_from_u64(file_seed ^ TAG_BOOKLET_FOLD);
     if rng.gen::<f32>() >= prob {
-        return;
+        return None;
     }
 
     // 72% vertical center gutter (2-up folded band booklet), 28% horizontal half-fold.
@@ -885,6 +925,26 @@ pub fn apply_booklet_fold_crease(
     let fold_str = rng.gen_range(0.14..0.30f32) * s;
     let phase = rng.gen_range(0.0..std::f32::consts::TAU);
     let sign = if rng.gen_bool(0.5) { 1.0f32 } else { -1.0f32 };
+
+    let kink = if enable_kink {
+        let mut krng = ChaCha8Rng::seed_from_u64(file_seed ^ crate::morph_warp::TAG_BOOKLET_KINK);
+        let (px, py, nx, ny) = if is_vertical {
+            (pos as f64 * w as f64, 0.5 * h as f64, sign as f64, 0.0)
+        } else {
+            (0.5 * w as f64, pos as f64 * h as f64, 0.0, sign as f64)
+        };
+        let c_pos = (1.0 + krng.gen_range(0.0..0.18f64) * s as f64).clamp(0.65, 1.25);
+        let c_neg = (1.0 + krng.gen_range(0.0..0.18f64) * s as f64).clamp(0.65, 1.25);
+        let gamma_pos = (krng.gen_range(-0.12..0.12f64) * s as f64).clamp(-0.32, 0.32);
+        let gamma_neg = (krng.gen_range(-0.12..0.12f64) * s as f64).clamp(-0.32, 0.32);
+        let k = crate::morph_warp::CreaseKinkParam::normalized(
+            px, py, nx, ny, c_pos, c_neg, gamma_pos, gamma_neg, 1,
+        );
+        k.apply_backward(buf, w, h, fill_rgb);
+        Some(k)
+    } else {
+        None
+    };
 
     let min_dim = w.min(h) as f32;
     let valley_w = (min_dim * rng.gen_range(0.004..0.009)).clamp(1.4, 8.0);
@@ -897,8 +957,11 @@ pub fn apply_booklet_fold_crease(
         let x1 = ((cx + lim + 2.0).ceil() as u32).min(w.saturating_sub(1));
         for y in 0..h {
             let fy = y as f32;
-            let wobble =
-                (0.65 * (fy * 0.022 + phase).sin() + 0.35 * (fy * 0.071 + phase).sin()) * 0.85;
+            let wobble = if enable_kink {
+                0.0
+            } else {
+                (0.65 * (fy * 0.022 + phase).sin() + 0.35 * (fy * 0.071 + phase).sin()) * 0.85
+            };
             for x in x0..=x1 {
                 let d = (x as f32 - cx + wobble) * sign;
                 let av = d.abs();
@@ -928,8 +991,12 @@ pub fn apply_booklet_fold_crease(
         let y1 = ((cy + lim + 2.0).ceil() as u32).min(h.saturating_sub(1));
         let wobbles: Vec<f32> = (0..w)
             .map(|x| {
-                let fx = x as f32;
-                (0.65 * (fx * 0.022 + phase).sin() + 0.35 * (fx * 0.071 + phase).sin()) * 0.85
+                if enable_kink {
+                    0.0
+                } else {
+                    let fx = x as f32;
+                    (0.65 * (fx * 0.022 + phase).sin() + 0.35 * (fx * 0.071 + phase).sin()) * 0.85
+                }
             })
             .collect();
         for y in y0..=y1 {
@@ -966,6 +1033,7 @@ pub fn apply_booklet_fold_crease(
     .to_string();
     out.booklet_fold_pos = pos;
     out.booklet_fold_strength = fold_str;
+    kink
 }
 
 /// 4. Faded purple ditto / spirit-duplicator copy tint.
