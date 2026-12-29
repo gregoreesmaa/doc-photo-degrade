@@ -223,6 +223,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: false,
                     skip_bend: false,
+                    skip_rotation: false,
                     skip_chromatic: true,
                     skip_noise: false,
                     coarsen_ink: false,
@@ -252,6 +253,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: false,
                     skip_bend: false,
+                    skip_rotation: false,
                     skip_chromatic: false,
                     skip_noise: false,
                     coarsen_ink: false,
@@ -281,6 +283,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: false,
                     skip_bend: true,
+                    skip_rotation: false,
                     skip_chromatic: true,
                     skip_noise: true,
                     coarsen_ink: true,
@@ -297,6 +300,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: false,
                     skip_bend: true,
+                    skip_rotation: false,
                     skip_chromatic: true,
                     skip_noise: false,
                     coarsen_ink: false,
@@ -341,6 +345,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: false,
                     skip_bend: false,
+                    skip_rotation: false,
                     skip_chromatic: false,
                     skip_noise: false,
                     coarsen_ink: true,
@@ -368,6 +373,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: false,
                     skip_bend: true,
+                    skip_rotation: false,
                     skip_chromatic: true,
                     skip_noise: false,
                     coarsen_ink: false,
@@ -397,6 +403,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: false,
                     skip_bend: false,
+                    skip_rotation: false,
                     skip_chromatic: true,
                     skip_noise: false,
                     coarsen_ink: false,
@@ -437,6 +444,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles {
                     skip_grain: true,
                     skip_bend: false,
+                    skip_rotation: false,
                     skip_chromatic: false,
                     skip_noise: false,
                     coarsen_ink: true,
@@ -718,6 +726,7 @@ pub struct ConfigOverrides {
     pub reduced: bool,
     pub skip_grain: bool,
     pub skip_bend: bool,
+    pub skip_rotation: bool,
     pub skip_chromatic: bool,
     pub skip_noise: bool,
     pub coarsen_ink: bool,
@@ -769,6 +778,7 @@ impl ConfigOverrides {
         }
         cfg.toggles.skip_grain |= self.skip_grain;
         cfg.toggles.skip_bend |= self.skip_bend;
+        cfg.toggles.skip_rotation |= self.skip_rotation;
         cfg.toggles.skip_chromatic |= self.skip_chromatic;
         cfg.toggles.skip_noise |= self.skip_noise;
         cfg.toggles.coarsen_ink |= self.coarsen_ink;

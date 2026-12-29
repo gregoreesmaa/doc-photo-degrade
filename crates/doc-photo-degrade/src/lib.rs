@@ -153,6 +153,7 @@ pub enum BackendPreference {
 pub struct StageToggles {
     pub skip_grain: bool,
     pub skip_bend: bool,
+    pub skip_rotation: bool,
     pub skip_chromatic: bool,
     pub skip_noise: bool,
     pub coarsen_ink: bool,
@@ -172,6 +173,7 @@ impl StageToggles {
         Self {
             skip_grain: true,
             skip_bend: false,
+            skip_rotation: false,
             skip_chromatic: true,
             skip_noise: true,
             coarsen_ink: true,
@@ -183,12 +185,14 @@ impl StageToggles {
     /// Classify these toggles into a [`Preset`].
     pub fn preset(&self) -> Preset {
         let all = !self.skip_bend
+            && !self.skip_rotation
             && self.skip_grain
             && self.skip_chromatic
             && self.skip_noise
             && self.coarsen_ink
             && self.coarsen_aging;
         let any = self.skip_bend
+            || self.skip_rotation
             || self.skip_grain
             || self.skip_chromatic
             || self.skip_noise
@@ -2033,15 +2037,13 @@ fn degrade_image_inner(
     tick!("framing");
 
     // --- 3a. page rotation: up to +/-max_rotation_deg (default +/-10 deg, +/-15 deg in VarianceV4, +/-1.5 deg in flat_geometry), canvas expands to fit ---
-    let rotation_deg = if cfg.realism.flat_geometry {
+    let rotation_deg = if cfg.toggles.skip_rotation || cfg.realism.max_rotation_deg <= 0.0 {
+        0.0
+    } else if cfg.realism.flat_geometry {
         rng.gen_range(-1.5..1.5) * s
     } else {
         let max_rot = cfg.realism.max_rotation_deg.clamp(0.0, 45.0);
-        if max_rot > 0.0 {
-            rng.gen_range(-max_rot..max_rot) * s
-        } else {
-            0.0
-        }
+        rng.gen_range(-max_rot..max_rot) * s
     };
     let rot_active = rotation_deg.abs() > 0.05 && w > 4 && h > 4;
     #[cfg(feature = "gpu")]
@@ -5147,6 +5149,20 @@ mod tests {
         assert_eq!(t.preset(), Preset::Custom);
         assert_eq!(t.preset_name(), "custom");
         assert_eq!(StageToggles::default().preset(), Preset::Full);
+
+        let t_rot = StageToggles {
+            skip_rotation: true,
+            ..StageToggles::default()
+        };
+        assert_eq!(t_rot.preset(), Preset::Custom);
+        assert_eq!(t_rot.preset_name(), "custom");
+
+        let t_red_rot = StageToggles {
+            skip_rotation: true,
+            ..StageToggles::reduced()
+        };
+        assert_eq!(t_red_rot.preset(), Preset::Custom);
+        assert_eq!(StageToggles::reduced().preset(), Preset::Reduced);
     }
 
     #[test]
@@ -6524,5 +6540,106 @@ mod tests {
                 assert_eq!(res.params.micro_shake_curvature, 0.0);
             }
         }
+    }
+
+    #[test]
+    fn skip_rotation_zeroes_rotation_on_camera_and_flat_geometry_preserving_morph_and_reproject() {
+        let dir = test_dir("skip_rotation");
+        let (w, h) = (256u32, 320u32);
+        let mut page = RgbImage::from_pixel(w, h, image::Rgb([248, 246, 242]));
+        let box_px = [64u32, 110u32, 192u32, 150u32];
+        for y in box_px[1]..=box_px[3] {
+            for x in box_px[0]..=box_px[2] {
+                page.put_pixel(x, y, image::Rgb([16, 16, 18]));
+            }
+        }
+
+        // 1. Normal camera profile (PhonePhoto): skip_rotation=true forces rotation_deg==0.0
+        //    while keeping bend, perspective, SVF crumple, and ReprojectContext intact.
+        let mut saw_bend = false;
+        let mut saw_persp = false;
+        let mut saw_crumple = false;
+        for seed in 1..=12u64 {
+            let mut cfg_rot = DegradeConfig::default().with_seed(seed).with_strength(0.65);
+            DocumentProfile::PhonePhoto.apply_to_config(&mut cfg_rot);
+            cfg_rot.scale_min = 1.0;
+
+            let mut cfg_skip = cfg_rot.clone();
+            cfg_skip.toggles.skip_rotation = true;
+            assert_eq!(cfg_skip.toggles.preset(), Preset::Custom);
+
+            let res_rot = degrade_image(page.clone(), &cfg_rot).unwrap();
+            let res_skip = degrade_image(page.clone(), &cfg_skip).unwrap();
+
+            assert_eq!(res_skip.params.rotation_deg, 0.0);
+            assert!(
+                res_rot.params.rotation_deg.abs() > 0.0 || seed > 1,
+                "seed {seed}: control run sanity"
+            );
+            if res_skip.params.curl_px > 0.0 {
+                saw_bend = true;
+            }
+            if res_skip.params.perspective_max_frac > 0.0 {
+                saw_persp = true;
+            }
+            if res_skip.params.crumple_geom_amp_px > 0.0 {
+                saw_crumple = true;
+            }
+
+            // ReprojectContext round-trip & interior ink block alignment with rotation_deg == 0.0.
+            let ctx = ReprojectContext::new(&res_skip.params);
+            let box_norm = [
+                box_px[0] as f64 / w as f64,
+                box_px[1] as f64 / h as f64,
+                box_px[2] as f64 / w as f64,
+                box_px[3] as f64 / h as f64,
+            ];
+            let rb = ctx.reproject_bbox_norm(box_norm, 16);
+            assert!(rb.in_bounds && rb.visible_area_frac > 0.5);
+            let (out_w, out_h) = ctx.output_dims();
+            let cx_norm = (box_norm[0] + box_norm[2]) * 0.5;
+            let cy_norm = (box_norm[1] + box_norm[3]) * 0.5;
+            let (ox_norm, oy_norm) = ctx.forward_norm(cx_norm, cy_norm);
+            let (back_x, back_y) = ctx.unproject_norm(ox_norm, oy_norm).unwrap();
+            assert!((back_x - cx_norm).abs() < 5e-3, "seed {seed}: unproject x drift");
+            assert!((back_y - cy_norm).abs() < 5e-3, "seed {seed}: unproject y drift");
+            let px_x = ((ox_norm * out_w as f64).round() as i64).clamp(0, out_w as i64 - 1) as u32;
+            let px_y = ((oy_norm * out_h as f64).round() as i64).clamp(0, out_h as i64 - 1) as u32;
+            let px = res_skip.image.get_pixel(px_x, px_y).0;
+            let luma = (px[0] as f32 + px[1] as f32 + px[2] as f32) / 3.0;
+            assert!(
+                luma < 140.0,
+                "seed {seed}: reprojected center missed dark ink (luma={luma})"
+            );
+        }
+        assert!(saw_bend, "expected bend to stay active under skip_rotation");
+        assert!(saw_persp, "expected perspective to stay active under skip_rotation");
+        assert!(saw_crumple, "expected SVF crumple to stay active under skip_rotation");
+
+        // 2. Also verify max_rotation_deg <= 0.0 zeroes rotation, and flat_geometry profiles
+        //    (ArchivalFlatbedScan / OfficeScan) honor both skip_rotation=true and max_rotation_deg=0.0.
+        for profile in [
+            DocumentProfile::ArchivalFlatbedScan,
+            DocumentProfile::OfficeScan,
+        ] {
+            for seed in 1..=6u64 {
+                let mut cfg_flat = DegradeConfig::default().with_seed(seed).with_strength(0.65);
+                profile.apply_to_config(&mut cfg_flat);
+                cfg_flat.scale_min = 1.0;
+                assert!(cfg_flat.realism.flat_geometry);
+
+                let mut cfg_skip = cfg_flat.clone();
+                cfg_skip.toggles.skip_rotation = true;
+                let res_skip = degrade_image(page.clone(), &cfg_skip).unwrap();
+                assert_eq!(res_skip.params.rotation_deg, 0.0);
+
+                let mut cfg_zero_max = cfg_flat.clone();
+                cfg_zero_max.realism.max_rotation_deg = 0.0;
+                let res_zero = degrade_image(page.clone(), &cfg_zero_max).unwrap();
+                assert_eq!(res_zero.params.rotation_deg, 0.0);
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
