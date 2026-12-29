@@ -61,7 +61,10 @@ pub mod wear;
 pub use band_folder::{BandFolderConfig, BandFolderContext, BandFolderParams};
 pub use banks::{PaperWeaveProfile, WeaveStock};
 pub use capture::{CaptureParams, SpiralBindingParams};
-pub use codecs::{collect_inputs, decode_image, encode_jpeg, write_artifact};
+pub use codecs::{
+    collect_inputs, decode_cache_cap, decode_image, encode_jpeg, set_decode_cache_cap,
+    write_artifact,
+};
 pub use degrader::{
     ConfigOverrides, DegradeError, Degrader, DegraderBuilder, DocumentProfile, ProfileMix,
 };

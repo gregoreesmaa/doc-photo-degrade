@@ -4,6 +4,7 @@
 use image::RgbImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 // Caps matching the standard image-limits contract (40k px/dim, 4 GB alloc).
@@ -217,12 +218,14 @@ pub(crate) fn jpeg_roundtrip_shifted(
     RgbImage::from_raw(w, h, cropped)
 }
 
-/// Fast-codec input loader: PNG via `zune-png`, JPEG via `zune-jpeg`,
-/// anything else rejected. Any depth/layout becomes RGB8.
+/// Fast-codec input loader: PNG via `zune-png`, JPEG via `zune-jpeg`, or raw
+/// 12-byte-header `RGB8` (`b"RGB8" + u32_le(w) + u32_le(h) + w*h*3`), anything
+/// else rejected. Any depth/layout becomes RGB8.
 ///
-/// Uses a bounded 32-entry thread-safe decode-once cache keyed on
-/// `(path, mtime, len)` so batch runs that degrade the same clean page with
-/// multiple seeds only decode it once.
+/// Uses a bounded thread-safe decode-once cache (default capacity `32`,
+/// configurable via [`set_decode_cache_cap`]) keyed on `(path, mtime, len)` so
+/// batch runs that degrade the same clean page with multiple seeds only decode
+/// it once.
 pub fn decode_image(path: &Path) -> Result<RgbImage, String> {
     if let Some(hit) = decode_cached_get(path) {
         return Ok(hit);
@@ -246,6 +249,27 @@ fn decode_cache_key(path: &Path) -> Option<(PathBuf, u64, u64)> {
 
 type DecodeCache = Mutex<HashMap<(PathBuf, u64, u64), RgbImage>>;
 static DECODE_CACHE: OnceLock<DecodeCache> = OnceLock::new();
+static DECODE_CACHE_CAP: AtomicUsize = AtomicUsize::new(32);
+
+/// Set the maximum number of entries retained in the process-wide decode-once
+/// cache (default `32`). Setting `cap == 0` disables caching and clears any
+/// existing cached images immediately; lowering `cap` below the current entry
+/// count clears existing entries.
+pub fn set_decode_cache_cap(cap: usize) {
+    DECODE_CACHE_CAP.store(cap, Ordering::Relaxed);
+    if let Some(cache_mutex) = DECODE_CACHE.get() {
+        if let Ok(mut cache) = cache_mutex.lock() {
+            if cap == 0 || cache.len() > cap {
+                cache.clear();
+            }
+        }
+    }
+}
+
+/// Return the current process-wide decode-once cache capacity.
+pub fn decode_cache_cap() -> usize {
+    DECODE_CACHE_CAP.load(Ordering::Relaxed)
+}
 
 #[cfg(test)]
 static DECODE_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -256,6 +280,9 @@ fn decode_cache_hits() -> u64 {
 }
 
 fn decode_cached_get(path: &Path) -> Option<RgbImage> {
+    if decode_cache_cap() == 0 {
+        return None;
+    }
     let key = decode_cache_key(path)?;
     let hit = DECODE_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -271,6 +298,10 @@ fn decode_cached_get(path: &Path) -> Option<RgbImage> {
 }
 
 fn decode_cached_put(path: &Path, img: &RgbImage) {
+    let cap = decode_cache_cap();
+    if cap == 0 {
+        return;
+    }
     let Some(key) = decode_cache_key(path) else {
         return;
     };
@@ -281,7 +312,7 @@ fn decode_cached_put(path: &Path, img: &RgbImage) {
     else {
         return;
     };
-    if cache.len() >= 32 {
+    if cache.len() >= cap {
         cache.clear();
     }
     cache.insert(key, img.clone());
@@ -294,9 +325,38 @@ fn decode_input_image_uncached(path: &Path) -> Result<RgbImage, String> {
         decode_png_bytes(&raw, &what)
     } else if raw.starts_with(&[0xFF, 0xD8]) {
         decode_jpeg_bytes(&raw, &what)
+    } else if raw.starts_with(b"RGB8") {
+        decode_rgb8_bytes(&raw, &what)
     } else {
-        Err(format!("unsupported input (need PNG/JPEG): {what}"))
+        Err(format!("unsupported input (need PNG/JPEG/RGB8): {what}"))
     }
+}
+
+pub(crate) fn decode_rgb8_bytes(raw: &[u8], what: &str) -> Result<RgbImage, String> {
+    if raw.len() < 12 || !raw.starts_with(b"RGB8") {
+        return Err(format!("bad RGB8 header: {what}"));
+    }
+    let w = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let h = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    check_input_dims(w, h, what)?;
+    let expected_body = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| format!("input too large: {what}"))?;
+    let expected_len = 12usize
+        .checked_add(expected_body)
+        .ok_or_else(|| format!("input too large: {what}"))?;
+    if raw.len() != expected_len {
+        return Err(format!(
+            "bad RGB8 length (got {}, expected {} for {}x{}): {what}",
+            raw.len(),
+            expected_len,
+            w,
+            h
+        ));
+    }
+    RgbImage::from_raw(w as u32, h as u32, raw[12..].to_vec())
+        .ok_or_else(|| format!("bad RGB8 dims: {what}"))
 }
 
 pub(crate) fn decode_png_bytes(raw: &[u8], what: &str) -> Result<RgbImage, String> {
@@ -479,6 +539,10 @@ mod tests {
 
     #[test]
     fn decode_cache_hits_and_sees_rewrites() {
+        let _guard = DECODE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_decode_cache_cap(32);
         let dir = test_dir("deccache");
         let input = tiny_input(&dir, "in.png");
         let before = decode_cache_hits();
@@ -497,6 +561,122 @@ mod tests {
         let c = decode_image(&input).unwrap();
         assert_eq!((c.width(), c.height()), (48, 48));
         assert_ne!(a.as_raw(), c.as_raw(), "rewritten file must decode fresh");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    static DECODE_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct DecodeCacheCapResetGuard;
+    impl Drop for DecodeCacheCapResetGuard {
+        fn drop(&mut self) {
+            set_decode_cache_cap(32);
+        }
+    }
+
+    #[test]
+    fn set_decode_cache_cap_respects_cap_2_and_0() {
+        let _guard = DECODE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _reset = DecodeCacheCapResetGuard;
+
+        let dir = test_dir("deccap");
+        let p1 = tiny_input(&dir, "p1.png");
+        let p2 = tiny_input(&dir, "p2.png");
+        let p3 = tiny_input(&dir, "p3.png");
+
+        set_decode_cache_cap(0);
+        set_decode_cache_cap(2);
+        assert_eq!(decode_cache_cap(), 2);
+
+        // Insert 2 entries: both hit on re-read.
+        let _ = decode_image(&p1).unwrap();
+        let _ = decode_image(&p2).unwrap();
+        let hits0 = decode_cache_hits();
+        let _ = decode_image(&p1).unwrap();
+        let _ = decode_image(&p2).unwrap();
+        assert_eq!(decode_cache_hits(), hits0 + 2);
+
+        // 3rd entry clears the 2-entry cache before inserting p3; p1 misses, p3 hits.
+        let _ = decode_image(&p3).unwrap();
+        let hits1 = decode_cache_hits();
+        let _ = decode_image(&p3).unwrap();
+        assert_eq!(decode_cache_hits(), hits1 + 1);
+        let hits2 = decode_cache_hits();
+        let _ = decode_image(&p1).unwrap();
+        assert_eq!(decode_cache_hits(), hits2, "evicted p1 must miss");
+
+        // Setting cap=0 clears cache and skips all gets/puts.
+        set_decode_cache_cap(0);
+        assert_eq!(decode_cache_cap(), 0);
+        let hits3 = decode_cache_hits();
+        let _ = decode_image(&p3).unwrap();
+        let _ = decode_image(&p3).unwrap();
+        assert_eq!(decode_cache_hits(), hits3, "cap=0 must bypass cache");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rgb8_decoding_roundtrip_and_rejection() {
+        let dir = test_dir("rgb8");
+        let (w, h) = (17u32, 11u32);
+        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(((x * 13 + y * 7) % 256) as u8);
+                pixels.push(((x * 3 + y * 19) % 256) as u8);
+                pixels.push(((x * 29 + y * 5) % 256) as u8);
+            }
+        }
+        let mut raw = Vec::with_capacity(12 + pixels.len());
+        raw.extend_from_slice(b"RGB8");
+        raw.extend_from_slice(&w.to_le_bytes());
+        raw.extend_from_slice(&h.to_le_bytes());
+        raw.extend_from_slice(&pixels);
+
+        let valid_path = dir.join("valid.rgb8");
+        std::fs::write(&valid_path, &raw).unwrap();
+        let img = decode_input_image_uncached(&valid_path).unwrap();
+        assert_eq!((img.width(), img.height()), (w, h));
+        assert_eq!(img.as_raw(), &pixels);
+
+        // Truncated body rejected
+        let trunc_path = dir.join("trunc.rgb8");
+        std::fs::write(&trunc_path, &raw[..raw.len() - 1]).unwrap();
+        assert!(decode_input_image_uncached(&trunc_path).is_err());
+
+        // Trailing extra byte rejected
+        let mut extra = raw.clone();
+        extra.push(0);
+        let extra_path = dir.join("extra.rgb8");
+        std::fs::write(&extra_path, &extra).unwrap();
+        assert!(decode_input_image_uncached(&extra_path).is_err());
+
+        // Short header (< 12 bytes) rejected
+        let short_path = dir.join("short.rgb8");
+        std::fs::write(&short_path, b"RGB8\x01\x00").unwrap();
+        assert!(decode_input_image_uncached(&short_path).is_err());
+
+        // Zero dims rejected
+        let mut zero_dim = Vec::new();
+        zero_dim.extend_from_slice(b"RGB8");
+        zero_dim.extend_from_slice(&0u32.to_le_bytes());
+        zero_dim.extend_from_slice(&4u32.to_le_bytes());
+        let zero_path = dir.join("zero.rgb8");
+        std::fs::write(&zero_path, &zero_dim).unwrap();
+        assert!(decode_input_image_uncached(&zero_path).is_err());
+
+        // Oversized dims rejected before allocation
+        let mut huge_dim = Vec::new();
+        huge_dim.extend_from_slice(b"RGB8");
+        huge_dim.extend_from_slice(&45_000u32.to_le_bytes());
+        huge_dim.extend_from_slice(&10u32.to_le_bytes());
+        let huge_path = dir.join("huge.rgb8");
+        std::fs::write(&huge_path, &huge_dim).unwrap();
+        let err = decode_input_image_uncached(&huge_path).unwrap_err();
+        assert!(err.contains("input too large"), "got: {err}");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 
