@@ -2939,8 +2939,18 @@ fn degrade_image_inner(
                 let orig_luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
                 let blur_luma = 0.299 * br + 0.587 * bg + 0.114 * bb;
                 if orig_luma < interior_p90 - 8.0 && blur_luma > orig_luma {
-                    let max_blur_luma = interior_p90 - 0.40 * (interior_p90 - orig_luma);
-                    if blur_luma > max_blur_luma {
+                    let orig_drop = interior_p90 - orig_luma;
+                    // Preserve faint ink strokes (orig_drop < 110) while tapering sharp-ink
+                    // blend-back to 0.0 on strong dark ink (orig_drop >= 190) so blurred phone
+                    // photos remain genuinely optically soft rather than pinhole-ringed.
+                    let keep_frac = if orig_drop >= 110.0 {
+                        let t = ((orig_drop - 110.0) / 80.0).clamp(0.0, 1.0);
+                        0.40 * (1.0 - t)
+                    } else {
+                        0.40
+                    };
+                    let max_blur_luma = interior_p90 - keep_frac * orig_drop;
+                    if keep_frac > 0.0 && blur_luma > max_blur_luma {
                         let alpha_orig = ((blur_luma - max_blur_luma)
                             / (blur_luma - orig_luma).max(1e-4))
                         .clamp(0.0, 1.0);

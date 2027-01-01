@@ -212,6 +212,7 @@ impl DocumentProfile {
                 cfg.toggles = StageToggles::full();
                 cfg.realism = RealismConfig {
                     min_base_jpeg_quality: Some(72),
+                    defocus_tail_prob: 0.15,
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -242,6 +243,7 @@ impl DocumentProfile {
                     archival_paper_scale: 1.0,
                     iron_gall_prob: 0.45,
                     enable_plate_mark: true,
+                    defocus_tail_prob: 0.12,
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -362,6 +364,7 @@ impl DocumentProfile {
                     enable_stand_ledge: true,
                     spiral_prob: crate::capture::DEFAULT_SHEET_MUSIC_SPIRAL_PROB,
                     min_base_jpeg_quality: Some(72),
+                    defocus_tail_prob: 0.14,
                     ..RealismConfig::phone()
                 };
                 cfg.corner_detach = CornerDetachConfig::phone();
@@ -634,6 +637,11 @@ impl ProfileMix {
                     cfg.realism.max_rotation_deg = 15.0;
                     cfg.realism.structured_shadow_prob = 0.14;
                     cfg.realism.dual_cct_split_prob = 0.15;
+                    cfg.realism.defocus_tail_prob = match profile {
+                        DocumentProfile::PhonePhoto => 0.15,
+                        DocumentProfile::SheetMusic => 0.14,
+                        _ => 0.12,
+                    };
                 }
                 // G7 6-axis ink physics Φ (strictly bypassed whenever skip_ink_degrade == true).
                 cfg.realism.phi_ink = crate::ink::PhiInkConfig::variance_v5();
@@ -2485,6 +2493,94 @@ mod tests {
         assert!(
             lyre_hits > 0 && stand_room_hits > 0 && book_block_hits > 0,
             "expected all 3 v7.0 distractors to fire in VarianceV5: lyre={lyre_hits}, stand_room={stand_room_hits}, book_block={book_block_hits}"
+        );
+    }
+
+    #[test]
+    fn camera_profiles_and_variance_v5_enable_defocus_tail() {
+        let page = sample_doc(160, 200);
+        const N: usize = 200;
+
+        for (profile, expected_p) in [
+            (DocumentProfile::PhonePhoto, 0.15f32),
+            (DocumentProfile::SheetMusic, 0.14f32),
+            (DocumentProfile::ArchivalManuscript, 0.12f32),
+        ] {
+            let deg = Degrader::builder()
+                .backend(BackendPreference::Cpu)
+                .profile(profile)
+                .fast_banks(true)
+                .scale_min(1.0)
+                .build()
+                .unwrap();
+            assert!((deg.config().realism.defocus_tail_prob - expected_p).abs() < 1e-6);
+
+            let mut hits = 0usize;
+            for i in 0..N {
+                let seed = 55_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+                let res = deg.degrade_image(&page, seed).unwrap();
+                let p = &res.params;
+                if p.blur_sigma >= 1.1 && p.blur_sigma <= 1.9 && p.focus_mode == "uniform" && p.tilt_sigma == 0.0 {
+                    hits += 1;
+                }
+            }
+            let rate = hits as f64 / N as f64;
+            assert!(
+                rate >= 0.08,
+                "profile `{profile}` defocus tail rate {rate:.3} ({hits}/{N}) unexpectedly low"
+            );
+        }
+
+        // Scanner/overhead profiles remain sharp (defocus_tail_prob == 0.0)
+        for scanner_profile in [
+            DocumentProfile::ArchivalFlatbedScan,
+            DocumentProfile::LibraryOverhead,
+            DocumentProfile::PhotocopyXerox,
+            DocumentProfile::OfficeScan,
+        ] {
+            let deg = Degrader::builder()
+                .backend(BackendPreference::Cpu)
+                .profile(scanner_profile)
+                .fast_banks(true)
+                .scale_min(1.0)
+                .build()
+                .unwrap();
+            assert_eq!(
+                deg.config().realism.defocus_tail_prob,
+                0.0,
+                "scanner profile `{scanner_profile}` must keep defocus_tail_prob == 0.0"
+            );
+        }
+
+        // VarianceV5 activates defocus_tail on camera profiles (~12-15%) and keeps scanners at 0.0
+        let v5 = Degrader::builder()
+            .backend(BackendPreference::Cpu)
+            .profile_mix(ProfileMix::VarianceV5)
+            .fast_banks(true)
+            .scale_min(1.0)
+            .build()
+            .unwrap();
+        let mut cam_total = 0usize;
+        let mut cam_tail = 0usize;
+        for i in 0..300usize {
+            let seed = 71_000u64.wrapping_add((i as u64).wrapping_mul(GOLDEN_RATIO_U64));
+            let res = v5.degrade_image(&page, seed).unwrap();
+            let p = &res.params;
+            if matches!(
+                p.capture_profile.as_str(),
+                "sheet-music" | "phone-photo" | "book-gutter-bend"
+            ) {
+                cam_total += 1;
+                if p.blur_sigma >= 1.1 && p.blur_sigma <= 1.9 && p.focus_mode == "uniform" && p.tilt_sigma == 0.0 {
+                    cam_tail += 1;
+                }
+            }
+        }
+        assert!(cam_total > 100);
+        let cam_rate = cam_tail as f64 / cam_total as f64;
+        assert!(
+            cam_rate >= 0.08 && cam_rate <= 0.25,
+            "VarianceV5 camera defocus tail rate {cam_rate:.3} ({cam_tail}/{cam_total}) out of expected range"
         );
     }
 }
